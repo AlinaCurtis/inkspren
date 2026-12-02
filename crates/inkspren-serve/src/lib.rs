@@ -84,6 +84,8 @@ pub struct Request {
     pub sampling: Sampling,
     pub prefix_access: PrefixAccess,
     pub cache_marks: Vec<cache_control::Mark>,
+    /// Per-request thinking effort from `output_config.effort`; `None` uses the server's.
+    pub effort: Option<String>,
 }
 
 impl std::fmt::Debug for Request {
@@ -95,6 +97,7 @@ impl std::fmt::Debug for Request {
             .field("max_tokens", &self.max_tokens)
             .field("prefix_access", &self.prefix_access)
             .field("cache_marks", &self.cache_marks)
+            .field("effort", &self.effort)
             .finish_non_exhaustive()
     }
 }
@@ -946,9 +949,34 @@ fn decode_request(
             sampling: sampling(obj, defaults)?,
             prefix_access,
             cache_marks,
+            effort: request_effort(obj)?,
         },
         streaming,
     ))
+}
+
+/// `output_config.effort`: thinking effort for this request, in the Messages API's words
+/// (`low`, `medium`, `high`, `xhigh`, `max`), inkspren's (`none`, `minimal`), or a number
+/// in `0..1`. It replaces the server's `--effort` in this request's system header.
+fn request_effort(obj: &Map<String, Value>) -> Result<Option<String>, ApiError> {
+    let Some(effort) = obj.get("output_config").and_then(|config| config.get("effort")) else {
+        return Ok(None);
+    };
+    let in_range = |v: f64| (0.0..1.0).contains(&v);
+    match effort {
+        Value::String(level)
+            if matches!(
+                level.as_str(),
+                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+            ) || level.parse::<f64>().is_ok_and(in_range) =>
+        {
+            Ok(Some(level.clone()))
+        }
+        Value::Number(n) if n.as_f64().is_some_and(in_range) => Ok(Some(n.to_string())),
+        _ => Err(ApiError::invalid(
+            "output_config.effort must be none, minimal, low, medium, high, xhigh, max, or a number in 0..1",
+        )),
+    }
 }
 
 fn text(
@@ -1760,6 +1788,22 @@ mod tests {
         assert_eq!(error.status, StatusCode::PAYLOAD_TOO_LARGE);
     }
 
+    #[test]
+    fn output_config_effort_overrides_the_server_effort_per_request() {
+        let body = |effort: Value| json!({
+            "model": MODEL, "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hi"}],
+            "output_config": {"effort": effort},
+        });
+        let decode = |body: &Value| decode_request(body, 0, PrefixAccess::Cold, Sampling::default());
+        assert_eq!(decode(&body(json!("low"))).unwrap().0.effort.as_deref(), Some("low"));
+        assert_eq!(decode(&body(json!(0.35))).unwrap().0.effort.as_deref(), Some("0.35"));
+        assert!(decode(&body(json!("bogus"))).is_err());
+        assert!(decode(&body(json!(1.5))).is_err());
+        let plain = json!({"model": MODEL, "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]});
+        assert_eq!(decode(&plain).unwrap().0.effort, None);
+    }
+
     #[tokio::test]
     async fn stopped_worker_cannot_serve_readiness_or_messages() {
         let (sender, worker) = mpsc::channel(1);
@@ -2230,6 +2274,7 @@ mod tests {
             sampling: Sampling { temp: 1.0, top_k: 64, top_p: 0.95 },
             prefix_access: PrefixAccess::Scoped(scope),
             cache_marks: Vec::new(),
+            effort: None,
         };
         let debug = format!("{request:?}");
         assert!(debug.contains("PrefixScope(<opaque>)"), "{debug}");

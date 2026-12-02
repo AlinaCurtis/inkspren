@@ -176,6 +176,8 @@ impl Protocol {
                 None,
             )?;
         }
+        let request_effort = request.effort.as_deref().map(effort_str);
+        let effort = request_effort.as_deref().unwrap_or(effort);
         let effort_message = format!("Thinking effort level: {effort}");
         message(
             &mut tokens,
@@ -775,6 +777,7 @@ mod tests {
     #[test]
     fn text_only_template_preserves_completed_assistant_turns() {
         let request = Request {
+            effort: None,
             prefix_access: Default::default(),
             cache_marks: Vec::new(),
             system: Some(" stance ".into()),
@@ -827,6 +830,7 @@ mod tests {
             input: json!({}),
         };
         let request = Request {
+            effort: None,
             prefix_access: Default::default(),
             cache_marks: Vec::new(),
             system: Some("rules".into()),
@@ -911,6 +915,7 @@ mod tests {
         let name = "lookup";
         let body = "  lookup failed: café\n";
         let mut request = Request {
+            effort: None,
             prefix_access: Default::default(),
             cache_marks: vec![
                 Mark {
@@ -999,6 +1004,7 @@ mod tests {
 
         let marker = "<|content_model_end_sampling|>";
         let request = Request {
+            effort: None,
             prefix_access: Default::default(),
             cache_marks: Vec::new(),
             system: None,
@@ -1174,6 +1180,7 @@ mod cache_marker_tests {
     #[test]
     fn mark_never_includes_a_canonical_token_crossing_the_block_end() {
         let mut request = Request {
+            effort: None,
             prefix_access: Default::default(),
             cache_marks: vec![Mark {
                 site: Site::Text(0),

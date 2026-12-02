@@ -160,6 +160,41 @@ fn plan_capture(
     }
 }
 
+/// Like [`plan_capture`], but aware of how much of the prompt was just restored.
+///
+/// One request captures one checkpoint, and [`plan_capture`] picks the furthest marker.
+/// A client that marks nested prefixes (system prompt and tools, then an append-only
+/// history such as an agent's memory, then the end of the conversation) needs each level
+/// cached to share it: a new conversation reuses only the levels it has in common. So
+/// with several markers, capture the earliest one that extends what was just restored
+/// (`reused`). A new conversation then refreshes the shared levels one at a time, and a
+/// continuation, which restored everything up to its previous turn, follows the
+/// conversation to its end. The per-scope anchor keeps the earlier level alive.
+fn plan_capture_after(
+    reused: usize,
+    tokens: usize,
+    bounds: &Boundaries,
+    width: usize,
+    budget: u64,
+    state_bytes: impl Fn(usize) -> usize,
+) -> Capture {
+    if bounds.marks.len() > 1 {
+        for mark in &bounds.marks {
+            let (at, ttl) =
+                capture_boundary(tokens, std::slice::from_ref(mark), width, budget, &state_bytes);
+            if at > reused {
+                return Capture {
+                    at,
+                    ttl,
+                    anchor: ttl.is_some(),
+                    tool_start: None,
+                };
+            }
+        }
+    }
+    plan_capture(tokens, bounds, width, budget, state_bytes)
+}
+
 fn matches_anchor(saved: &Metadata, tip: &Metadata) -> bool {
     saved.anchor
         && saved.mode == tip.mode
@@ -291,7 +326,8 @@ pub(super) fn prefill(
         .filter(|_| reused != 0)
         .unwrap_or(0);
     if let Some(claim) = claim.as_mut().filter(|_| session.engine.can_capture_checkpoint()) {
-        let plan = plan_capture(
+        let plan = plan_capture_after(
+            reused,
             tokens.len(),
             bounds,
             session.engine.prefill_width,
@@ -575,7 +611,8 @@ pub(super) fn prepare_claim(
     let capture = claim.filter(|_| {
         !tool_request && tool_reused == 0 && session.engine.can_capture_checkpoint()
     }).and_then(|claim| {
-        let plan = plan_capture(
+        let plan = plan_capture_after(
+            reused,
             tokens.len(),
             bounds,
             session.engine.prefill_width,
@@ -813,6 +850,35 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_plan_seeds_the_shared_marker_before_following_the_conversation() {
+        // System/tools marker, an append-only history marker, and the conversation end.
+        let bounds = Boundaries {
+            marks: vec![
+                Bound { tokens: 700, ttl: Ttl::OneHour },
+                Bound { tokens: 2000, ttl: Ttl::OneHour },
+                Bound { tokens: 3000, ttl: Ttl::FiveMinutes },
+            ],
+            turns: vec![],
+            tool_bodies: vec![],
+            images: Vec::new(),
+        };
+        let plan = |reused| {
+            let p = plan_capture_after(reused, 3100, &bounds, 128, 1 << 20, |_| 0);
+            (p.at, p.anchor, p.ttl)
+        };
+        // Nothing restored: checkpoint the shared system prefix first.
+        assert_eq!(plan(0), (640, true, Some(Ttl::OneHour)));
+        // System prefix restored (or an older, shorter history): extend to this history.
+        assert_eq!(plan(640), (1920, true, Some(Ttl::OneHour)));
+        assert_eq!(plan(1792), (1920, true, Some(Ttl::OneHour)));
+        // History already restored (a continuation, or no new history): follow to the end.
+        assert_eq!(plan(1920), (2944, true, Some(Ttl::FiveMinutes)));
+        // A single marker behaves exactly like plan_capture.
+        let single = Boundaries { marks: bounds.marks[..1].to_vec(), ..bounds };
+        assert_eq!(plan_capture_after(0, 3100, &single, 128, 1 << 20, |_| 0).at, 640);
+    }
+
+    #[test]
     #[ignore = "requires the canonical GGUF; uses CPU tokenizer, no engine or GPU"]
     fn real_tokenizer_canonical_fork_turns() -> std::result::Result<(), Box<dyn std::error::Error>> {
         use super::super::{encode_request, Protocol, Request, Tokenizer, Turn};
@@ -822,6 +888,7 @@ mod tests {
         let user = "Read the sealed record: Indigo-39, transfer at Rowan Annex. ".repeat(80);
         let request = |prompt: &str, branch: Option<&str>| {
             let mut request = Request {
+                effort: None,
                 sampling: inkspren_serve::Sampling::default(),
                 system: Some("Use the recorded value.".into()),
                 messages: vec![Turn::User(prompt.into())],
