@@ -533,6 +533,31 @@ INK_CODEBOOK int8_t levels_iq4_nl[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 };
 
+#if defined(__HIPCC__) || defined(__CUDACC__)
+#define INK_CB_INLINE __host__ __device__ __forceinline__
+#else
+#define INK_CB_INLINE inline
+#endif
+
+// Same 16 int8 entries packed into two 64-bit immediates so CUDA nibble lookups
+// compile to register shifts without __constant__ cache warp serialization.
+INK_CB_INLINE constexpr int iq4_nl_level_fast(uint32_t idx) {
+    constexpr uint64_t lo = 0xf6eaddcfbfad9881ULL; // -127,-104,-83,-65,-49,-35,-22,-10
+    constexpr uint64_t hi = 0x7159453526190d01ULL; // 1,13,25,38,53,69,89,113
+    const uint64_t word = (idx & 8u) ? hi : lo;
+    return int(int8_t(uint8_t(word >> ((idx & 7u) * 8u))));
+}
+#undef INK_CB_INLINE
+
+static_assert(iq4_nl_level_fast(0) == -127 && iq4_nl_level_fast(1) == -104 &&
+              iq4_nl_level_fast(2) == -83 && iq4_nl_level_fast(3) == -65 &&
+              iq4_nl_level_fast(4) == -49 && iq4_nl_level_fast(5) == -35 &&
+              iq4_nl_level_fast(6) == -22 && iq4_nl_level_fast(7) == -10 &&
+              iq4_nl_level_fast(8) == 1 && iq4_nl_level_fast(9) == 13 &&
+              iq4_nl_level_fast(10) == 25 && iq4_nl_level_fast(11) == 38 &&
+              iq4_nl_level_fast(12) == 53 && iq4_nl_level_fast(13) == 69 &&
+              iq4_nl_level_fast(14) == 89 && iq4_nl_level_fast(15) == 113);
+
 // The ggml IQ1_S signed grid, with each level biased by one and packed in two bits.
 INK_CODEBOOK uint16_t grid_iq1_s[2048] = {
     0x0000, 0x0002, 0x0005, 0x0008, 0x000a, 0x0011, 0x0015, 0x0020, 0x0022, 0x0028, 0x002a, 0x0045,

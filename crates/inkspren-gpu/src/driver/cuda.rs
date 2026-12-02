@@ -187,6 +187,38 @@ pub(crate) type RawGraph = sys::CUgraph;
 pub(crate) type RawGraphExec = sys::CUgraphExec;
 pub(crate) type RawGraphNode = sys::CUgraphNode;
 
+#[cfg(feature = "iq3")]
+pub(crate) fn without_capture_waits<R>(_stream: &Stream, f: impl FnOnce() -> R) -> R {
+    // `new_context` disables cudarc automatic event tracking, so stream operations
+    // do not insert cross-stream event waits during graph capture.
+    f()
+}
+
+#[cfg(feature = "iq3")]
+pub(crate) fn begin_graph_capture(stream: &Stream) -> Result<(), Error> {
+    unsafe {
+        sys::cuStreamBeginCapture_v2(
+            stream.cu_stream(),
+            sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+        )
+        .result()
+    }
+}
+
+#[cfg(feature = "iq3")]
+pub(crate) fn end_graph_capture(stream: &Stream) -> Result<RawGraph, Error> {
+    let mut graph = std::ptr::null_mut();
+    unsafe { sys::cuStreamEndCapture(stream.cu_stream(), &mut graph).result()? };
+    Ok(graph)
+}
+
+#[cfg(feature = "iq3")]
+pub(crate) fn graph_nodes(graph: RawGraph) -> Result<usize, Error> {
+    let mut nodes = 0;
+    unsafe { sys::cuGraphGetNodes(graph, std::ptr::null_mut(), &mut nodes).result()? };
+    Ok(nodes)
+}
+
 pub(crate) fn new_graph() -> Result<RawGraph, Error> {
     let mut graph = std::ptr::null_mut();
     unsafe {
@@ -244,6 +276,10 @@ pub(crate) unsafe fn destroy_graph(graph: RawGraph) -> Result<(), Error> {
 }
 pub(crate) unsafe fn destroy_graph_exec(exec: RawGraphExec) -> Result<(), Error> {
     unsafe { result::graph::exec_destroy(exec) }
+}
+
+pub(crate) fn raw_stream_ptr(stream: &Stream) -> *mut std::ffi::c_void {
+    stream.cu_stream().cast()
 }
 
 pub(crate) fn new_context(ordinal: usize) -> Result<Arc<Context>, Error> {

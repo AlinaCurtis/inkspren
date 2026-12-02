@@ -30,7 +30,7 @@ impl GraphBuilder {
         Ok(Self::from_graph(stream, driver::new_graph()?))
     }
 
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(crate) fn capture(stream: &Arc<Stream>, body: impl FnOnce() -> Result<()>) -> Result<Self> {
         stream.synchronize()?;
         let (recorded, graph) = driver::without_capture_waits(stream, || -> Result<_> {
@@ -48,7 +48,7 @@ impl GraphBuilder {
         Ok(builder)
     }
 
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(crate) fn finish_captured(stream: &Arc<Stream>, graph: RawGraph) -> Result<DecodeGraph> {
         if graph.is_null() {
             return Err(crate::ScheduleError::HipGraphCaptureEmpty.into());

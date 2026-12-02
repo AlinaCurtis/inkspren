@@ -17,13 +17,13 @@ use std::sync::Arc;
 /// Verify-trial staging width; must equal `verify_graph::WIDTH` where the trial
 /// runs.
 pub(super) const STAGE_WIDTH: usize = 8;
-#[cfg(all(feature = "rocm", feature = "iq3"))]
+#[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
 const _: () = assert!(STAGE_WIDTH == crate::schedule::verify_graph::WIDTH);
 
 /// Trial receipt cutoff slot; must equal `verify_graph::DETECTOR` where the trial
 /// runs.
 const TRIAL_DETECTOR: usize = 8 + STAGE_WIDTH;
-#[cfg(all(feature = "rocm", feature = "iq3"))]
+#[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
 const _: () = assert!(TRIAL_DETECTOR == crate::schedule::verify_graph::DETECTOR);
 
 /// Snapshot row layout: `[eval, trigger]` per layer table, then amp bits per layer
@@ -37,7 +37,7 @@ pub(super) struct WriterTrial {
 }
 
 impl WriterTrial {
-    #[cfg_attr(not(all(feature = "rocm", feature = "iq3")), allow(dead_code))]
+    #[cfg_attr(not(all(any(feature = "rocm", feature = "cuda"), feature = "iq3")), allow(dead_code))]
     pub(super) fn bind(stream: &Arc<Stream>, writers: &[GpuSparseWriter]) -> Result<Option<Self>> {
         if writers.is_empty() {
             return Ok(None);
@@ -71,7 +71,7 @@ impl GpuPatchStack {
     /// Folds staged trial amplitudes into per-row snapshot planes. Called after the
     /// signal fold wrote the trial cutoff into `receipt`; no-op without a bound
     /// sidecar.
-    #[cfg_attr(not(all(feature = "rocm", feature = "iq3")), allow(dead_code))]
+    #[cfg_attr(not(all(any(feature = "rocm", feature = "cuda"), feature = "iq3")), allow(dead_code))]
     pub(crate) fn writer_trial_fold(
         &mut self,
         stream: &Arc<Stream>,
@@ -115,7 +115,7 @@ impl GpuPatchStack {
 
     /// Publishes the accepted row's writer diagnostics onto the live pair; keep 0
     /// and an unbound sidecar write nothing.
-    #[cfg_attr(not(all(feature = "rocm", feature = "iq3")), allow(dead_code))]
+    #[cfg_attr(not(all(any(feature = "rocm", feature = "cuda"), feature = "iq3")), allow(dead_code))]
     pub(crate) fn writer_trial_publish(&mut self, stream: &Arc<Stream>, keep: usize) -> Result<()> {
         let Some(tx) = self.writer_tx.as_ref() else {
             return Ok(());
@@ -247,7 +247,7 @@ mod tests {
     /// live amp on the same synthetic rows, and fold+publish with a fixed cut must
     /// land exactly the committed prefix (rows past the cutoff are poisoned) on the
     /// live diagnostic pair.
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     #[test]
     #[ignore = "requires GPU device"]
     fn trial_sidecar_matches_live_amp_and_publishes_only_the_kept_prefix() -> Result<()> {

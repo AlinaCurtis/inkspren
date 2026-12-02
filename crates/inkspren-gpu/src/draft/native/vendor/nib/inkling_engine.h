@@ -2,8 +2,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#if defined(INK_CUDA_DRAFT) || defined(__CUDACC__)
+#include "nib_arch.h"
+#else
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#endif
 #include <string>
 #include <vector>
 
@@ -115,8 +119,9 @@ struct SoaQ8Matrix {
     __half * d    = nullptr; // [rows, K/32] row-major
     int      rows = 0;
     int      K    = 0;
-    const uint8_t * packed = nullptr; // DSpark only: packed target source
+    const uint8_t * packed = nullptr; // DSpark/DFlash2: packed target source
     const int32_t * row_ids = nullptr;
+    uint32_t packed_type = 0;
 };
 
 struct SoaNVFP4Experts {

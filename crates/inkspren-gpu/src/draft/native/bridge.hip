@@ -11,7 +11,6 @@
 
 namespace {
 using namespace inkling;
-constexpr int embedding_bytes = 1296;
 
 void check(hipError_t code) {
     if (code != hipSuccess) throw std::runtime_error(hipGetErrorString(code));
@@ -37,11 +36,12 @@ int guard(char *error, size_t capacity, Submit submit) noexcept {
 
 struct InkDraft {
     explicit InkDraft(const InkDraftConfig &config)
-        : stream(static_cast<hipStream_t>(config.stream)), embedding(config.embedding) {}
+        : stream(static_cast<hipStream_t>(config.stream)), embedding(config.embedding),
+          embedding_bytes(config.embedding_type == NIB_IQ4XS_GGML_TYPE ? 1224 : 1296) {}
 
     explicit InkDraft(const InkDraft &owner)
         : stream(owner.stream), embedding(owner.embedding), packed_row(owner.packed_row),
-          owns_operands(false) {}
+          embedding_bytes(owner.embedding_bytes), owns_operands(false) {}
 
     ~InkDraft() {
         (void)hipStreamSynchronize(stream);
@@ -65,7 +65,9 @@ struct InkDraft {
         weights.tok_embd.rows = weights.lm_head.rows = VOCAB_UNPADDED;
         weights.tok_embd.K = weights.lm_head.K = N_EMBD;
         weights.tok_embd.packed = packed_row;
+        weights.tok_embd.packed_type = config.embedding_type;
         weights.lm_head.packed = config.head;
+        weights.lm_head.packed_type = config.head_type;
         if (config.kind == INK_DRAFT_DSPARK) {
             auto &d = producer.emplace<DSparkDrafter>();
             if (!d.init(config.weights_path, config.shortlist_path, weights,
@@ -123,6 +125,7 @@ struct InkDraft {
     ModelWeights weights{};
     std::variant<std::monostate, DSparkDrafter, DFlash2Drafter> producer;
     uint8_t *packed_row = nullptr;
+    size_t embedding_bytes = 1296;
     size_t operand_bytes = 0;
     bool owns_operands = true;
 

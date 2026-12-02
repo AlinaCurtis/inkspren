@@ -152,11 +152,11 @@ pub(crate) fn validate(command: &str, parsed: &startup::Parsed) -> std::result::
         if !matches!(command, "run" | "chat" | "serve") && c.kv_v8_on_spill {
             return Err(UsageError::SpillFlagCommand);
         }
-        #[cfg(feature = "rocm")]
+        #[cfg(any(feature = "rocm", feature = "cuda"))]
         if !matches!(command, "run" | "chat" | "serve" | "fork-exact") && c.kv_exact {
             return Err(UsageError::ExactFlagCommand);
         }
-        #[cfg(feature = "rocm")]
+        #[cfg(any(feature = "rocm", feature = "cuda"))]
         if c.kv_exact && (c.kv8 || c.kv4.is_some() || c.kv_v8_on_spill) {
             return Err(UsageError::ExactWithLossy);
         }
@@ -251,9 +251,9 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> std::r
         None => c.prompt.clone(),
     };
     let webui = matches!(command, "serve" | "multistream");
-    #[cfg(all(target_os = "linux", feature = "rocm"))]
+    #[cfg(all(target_os = "linux", any(feature = "rocm", feature = "cuda")))]
     let (kv4, kv_exact) = (c.kv4.map(Kv4Selection::from), c.kv_exact);
-    #[cfg(not(all(target_os = "linux", feature = "rocm")))]
+    #[cfg(not(all(target_os = "linux", any(feature = "rocm", feature = "cuda"))))]
     let (kv4, kv_exact) = (None, false);
     let selected_guidance = if cfg!(all(
         target_os = "linux",
@@ -443,7 +443,7 @@ pub(crate) fn resolve_model_path(value: &str) -> Result<(String, bool)> {
     let choice = target_choice(value, default);
     let registered_iq3 = matches!(
         choice,
-        TargetChoice::Registered(TargetKind::Iq3)
+        TargetChoice::Registered(TargetKind::Iq3 | TargetKind::Iq2)
     );
     let is_registered = matches!(choice, TargetChoice::Registered(_));
     let path = assets::resolve_target(choice)
@@ -502,7 +502,7 @@ pub(crate) fn resolve_startup(command: &str, options: &mut Opts) -> Result<()> {
         );
     }
     if options.drafter.explicit() {
-        if !cfg!(all(target_os = "linux", feature = "rocm", feature = "iq3")) {
+        if !cfg!(all(target_os = "linux", any(feature = "rocm", feature = "cuda"), feature = "iq3")) {
             return Err(startup::StartupError::DrafterBackendBuild.into());
         }
         if !matches!(command, "run" | "chat" | "serve") {

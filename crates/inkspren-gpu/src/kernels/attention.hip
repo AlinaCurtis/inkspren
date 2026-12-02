@@ -806,7 +806,7 @@ INK_KERNEL(k_attn) {
     attn_partial<false>(arg<AttnArgs>(packed_args), blockIdx.x, blockIdx.y, PB, A, KV, CS, lds);
 }
 
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__) || defined(__CUDACC__)
 struct WholeAttentionArgs { AttnArgs attn; uint meta_lo, meta_hi; };
 static_assert(sizeof(WholeAttentionArgs) == 144);
 
@@ -910,7 +910,7 @@ INK_KERNEL(k_attn_combine) {
     attn_combine(A, arg<CombineArgs>(packed_args), blockIdx.x, threadIdx.x);
 }
 
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__) || defined(__CUDACC__)
 struct WholeCombineArgs { CombineArgs combine; uint ring, meta_lo, meta_hi; };
 static_assert(sizeof(WholeCombineArgs) == 28);
 

@@ -54,6 +54,8 @@ INK_LAYOUT uint32_t le16(Ptr p) {
     uint16_t v;
     __builtin_memcpy(&v, p, sizeof(v));
     return uint32_t(v);
+#elif defined(__CUDA_ARCH__)
+    return uint32_t(*reinterpret_cast<const uint16_t *>(p));
 #else
     return uint32_t(p[0]) | uint32_t(p[1]) << 8;
 #endif
@@ -154,11 +156,9 @@ INK_LAYOUT float nvfp4_scale(uint8_t bits) {
 
 INK_LAYOUT int nvfp4_level(uint32_t code) {
     // Twice the E2M1 magnitude; nvfp4_scale includes the reciprocal factor.
-    constexpr int8_t table[16] = {
-        0, 1, 2, 3, 4, 6, 8, 12,
-        0, -1, -2, -3, -4, -6, -8, -12,
-    };
-    return table[code & 15u];
+    // Magnitudes for 0..7 are {0, 1, 2, 3, 4, 6, 8, 12}; bit 3 negates (-0 == 0).
+    const int mag = int((0x0c08060403020100ull >> ((code & 7u) * 8u)) & 0xffu);
+    return (code & 8u) ? -mag : mag;
 }
 
 template <class Ptr>

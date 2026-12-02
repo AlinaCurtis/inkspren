@@ -14,6 +14,10 @@ use facet_error as error;
 use figue::{self as args, Driver, DriverError, MockEnv};
 use std::path::{Path, PathBuf};
 
+#[cfg(any(
+    all(target_os = "linux", feature = "rocm"),
+    all(target_os = "macos", feature = "metal")
+))]
 use super::multistream::MultistreamArgs;
 use super::policy::PolicyArgs;
 
@@ -811,10 +815,13 @@ impl From<&'static str> for UsageError {
 pub(crate) fn unsupported(setting: &str, backend: Backend, value: &str) -> Option<UsageError> {
     match (backend, setting) {
         (Backend::Metal, "kv_v8_on_spill" | "kv_exact") => Some(UsageError::PagerOptionOnMetal { flag: UsageError::flag(setting) }),
-        (Backend::Metal | Backend::Cuda, "kv4") => Some(UsageError::Kv4Backend),
+        (Backend::Metal, "kv4") => Some(UsageError::Kv4Backend),
+        (Backend::Cuda, "kv4") if !cfg!(feature = "iq3") => Some(UsageError::Kv4Backend),
         (Backend::Metal, "local_slots" | "reuse_prefix_tokens") => Some(UsageError::GpuChatMode { flag: UsageError::flag(setting) }),
         (_, "drafter") if value == "dspark" || value == "dflash2" => {
-            if backend == Backend::Rocm && cfg!(all(feature = "rocm", feature = "iq3")) {
+            if matches!(backend, Backend::Rocm | Backend::Cuda)
+                && cfg!(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))
+            {
                 None
             } else {
                 Some(UsageError::DrafterBackend { value: value.into() })
@@ -1069,7 +1076,8 @@ mod tests {
             unsupported("kv_exact", Backend::Metal, "true"),
             Some(UsageError::PagerOptionOnMetal { flag: "kv-exact".into() })
         );
-        assert_eq!(unsupported("kv4", Backend::Cuda, "full"), Some(UsageError::Kv4Backend));
+        assert_eq!(unsupported("kv4", Backend::Metal, "full"), Some(UsageError::Kv4Backend));
+        assert_eq!(unsupported("kv4", Backend::Cuda, "full"), (!cfg!(feature = "iq3")).then_some(UsageError::Kv4Backend));
         assert_eq!(unsupported("local_slots", Backend::Metal, "true"), Some(UsageError::GpuChatMode { flag: "local-slots".into() }));
         assert_eq!(unsupported("drafter", Backend::Metal, "dspark"), Some(UsageError::DrafterBackend { value: "dspark".into() }));
         assert_eq!(unsupported("drafter", Backend::Rocm, "auto"), None);

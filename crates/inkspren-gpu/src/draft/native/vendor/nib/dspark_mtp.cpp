@@ -410,9 +410,9 @@ bool DSparkDrafter::init(const std::string & mtp_path, const std::string &shortl
     if (std::getenv("INKLING_MTP_NO_GRAPH") == nullptr) {
         capture_draft_graphs();
     }
-    std::printf("[dspark] drafter ready: layers=3 inter=%d ctx=%d short_K=%d vocab=%d vram=%.0f MiB\n",
-                inter_, ctx_, short_K_, vocab_, (double)vram_bytes_ / 1048576.0);
-    std::fflush(stdout);
+    std::fprintf(stderr, "[dspark] drafter ready: layers=3 inter=%d ctx=%d short_K=%d vocab=%d vram=%.0f MiB\n",
+                 inter_, ctx_, short_K_, vocab_, (double)vram_bytes_ / 1048576.0);
+    std::fflush(stderr);
     return true;
 }
 
@@ -446,6 +446,7 @@ void DSparkDrafter::allocate_context() {
     short_map_ = static_cast<int32_t *>(dsg_alloc(allocs_, (size_t)rows * 4, vram_bytes_, stream_));
     short_ids_ = static_cast<int32_t *>(dsg_alloc(allocs_, (size_t)rows * 4, vram_bytes_, stream_));
     short_head_.packed = w_->lm_head.packed;
+    short_head_.packed_type = w_->lm_head.packed_type;
     short_head_.row_ids = short_map_;
     if (hipMemsetAsync(short_map_, 0, (size_t)rows * 4, stream_) != hipSuccess) {
         throw std::runtime_error("mtp: short map memset failed");
@@ -740,7 +741,7 @@ void DSparkDrafter::commit(const uint16_t * d_feats, int n, int start) {
                 if (hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal) == hipSuccess) {
                     run_commit_piece(d_feats, BLOCK, start, /*last=*/true, d_dp_);
                     if (hipStreamEndCapture(stream_, &g) == hipSuccess) {
-                        if (hipGraphInstantiate(&commit_graph_exec_, g, nullptr, nullptr, 0) != hipSuccess) {
+                        if (nib_graph_instantiate(&commit_graph_exec_, g) != hipSuccess) {
                             commit_graph_exec_ = nullptr;
                         }
                         (void)hipGraphDestroy(g);
@@ -802,6 +803,9 @@ void DSparkDrafter::debug_base_copy(float * host_out) const {
 }
 
 double DSparkDrafter::debug_gemv_check() {
+#if defined(INK_CUDA_DRAFT)
+    return -1.0;
+#else
     const int m = 8;
     std::vector<uint16_t> hx((size_t)m * N_EMBD);
     for (int r = 0; r < m; ++r) {
@@ -836,10 +840,14 @@ double DSparkDrafter::debug_gemv_check() {
     std::printf("[dspark] gemv differential (m=8 rows vs engine 1-row GEMV): max |d| = %.6g\n", worst);
     std::fflush(stdout);
     return worst;
+#endif
 }
 
 // Verify that the shortlist head's row i really is lm_head row short_map[i].
 double DSparkDrafter::debug_shortlist_check() {
+#if defined(INK_CUDA_DRAFT)
+    return -1.0;
+#else
     const int m = 1;
     std::vector<uint16_t> hx((size_t)N_EMBD);
     for (int i = 0; i < N_EMBD; ++i) {
@@ -878,6 +886,7 @@ double DSparkDrafter::debug_shortlist_check() {
                 worst, bad_row, bad_row >= 0 ? map[(size_t)bad_row] : -1, short_K_);
     std::fflush(stdout);
     return worst;
+#endif
 }
 
 void DSparkDrafter::run_draft_body(const DSparkDraftParams * dp, int anchor, int P) {
@@ -951,7 +960,7 @@ void DSparkDrafter::capture_draft_graphs() {
             return;
         }
         hipGraphExec_t ex = nullptr;
-        if (hipGraphInstantiate(&ex, g, nullptr, nullptr, 0) != hipSuccess) {
+        if (nib_graph_instantiate(&ex, g) != hipSuccess) {
             std::fprintf(stderr, "[dspark] graph instantiate failed (bucket %d)\n", b);
             (void)hipGraphDestroy(g);
             return;
@@ -960,9 +969,9 @@ void DSparkDrafter::capture_draft_graphs() {
         draft_buckets_.push_back(cap);
         draft_execs_.push_back(ex);
     }
-    std::printf("[dspark] captured %zu static draft HIP graphs\n",
-                draft_execs_.size());
-    std::fflush(stdout);
+    std::fprintf(stderr, "[dspark] captured %zu static draft HIP graphs\n",
+                 draft_execs_.size());
+    std::fflush(stderr);
 }
 
 DSparkDraft DSparkDrafter::draft(int32_t anchor, int P) {

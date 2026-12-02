@@ -326,7 +326,7 @@ impl Geometry {
         Ok(result)
     }
 
-    #[cfg(feature = "rocm")]
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
     pub(super) fn recent_candidate(
         &self, device: &Device, first: usize, pos: usize, cap: usize, pager_bytes: usize,
     ) -> Result<DenseKv> {
@@ -357,7 +357,7 @@ impl Geometry {
         Ok(recent)
     }
 
-    #[cfg(feature = "rocm")]
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
     pub(super) fn install_recent(&mut self, device: &mut Device, recent: DenseKv, cap: usize) {
         device.invalidate_decode_graphs();
         device.full = recent;

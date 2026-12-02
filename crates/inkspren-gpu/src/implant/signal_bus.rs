@@ -170,7 +170,7 @@ impl CycleEscape {
     }
 }
 
-#[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
+#[cfg(all(feature = "serve", all(any(feature = "rocm", feature = "cuda"), feature = "iq3")))]
 pub(crate) struct SignalState {
     values: Buffer<f32>,
     sensor_triggers: Buffer<u32>,
@@ -179,7 +179,7 @@ pub(crate) struct SignalState {
     pub(crate) cycle: CycleEscape,
 }
 
-#[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
+#[cfg(all(feature = "serve", all(any(feature = "rocm", feature = "cuda"), feature = "iq3")))]
 impl SignalState {
     pub(crate) const BASE_BYTES: usize = MAX_SLOTS * (size_of::<f32>() + 2 * size_of::<u32>());
 
@@ -210,12 +210,12 @@ impl SignalState {
 }
 
 impl SignalBus {
-    #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
+    #[cfg(all(feature = "serve", all(any(feature = "rocm", feature = "cuda"), feature = "iq3")))]
     pub(super) fn has_state(&self) -> bool {
         !(self.signal_slots.is_empty() && self.sensor_slots.is_empty() && self.actuator_slots.is_empty())
     }
 
-    #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
+    #[cfg(all(feature = "serve", all(any(feature = "rocm", feature = "cuda"), feature = "iq3")))]
     pub(super) fn swap_state(&mut self, state: &mut SignalState) {
         std::mem::swap(&mut self.values, &mut state.values);
         std::mem::swap(&mut self.sensor_triggers, &mut state.sensor_triggers);

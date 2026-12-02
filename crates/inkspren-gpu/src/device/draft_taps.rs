@@ -48,11 +48,12 @@ impl Device {
     pub(crate) fn remove_draft_taps(&mut self) -> Result<()> {
         if self.draft_taps.is_some() {
             self.stream.synchronize()?;
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             if let Some(graph) = self.prefill_graph_mut() {
                 graph.invalidate();
             }
             self.whole_decode.graphs[2..].fill_with(|| None);
-            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
             if let Some(v) = &mut self.whole_decode.verify {
                 v.clear_graphs();
             }
@@ -114,20 +115,36 @@ impl Device {
                 assert!(src_start >= words && src_start + words <= tap.rows.len());
                 // Disjoint device-to-device copy via raw pointers on the same stream.
                 let (ptr, _guard) = tap.rows.device_ptr_mut(&self.stream);
-                let dst = crate::driver::address(ptr) as *mut std::ffi::c_void;
-                let src = (crate::driver::address(ptr) + (src_start * size_of::<u16>()) as u64)
-                    as *const std::ffi::c_void;
-                let status = unsafe {
-                    rocmrc::hip::sys::hipMemcpyAsync(
-                        dst,
-                        src,
-                        words * size_of::<u16>(),
-                        rocmrc::hip::sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
-                        self.stream.hip_stream(),
-                    )
-                };
-                if status != rocmrc::hip::sys::hipError_t::hipSuccess {
-                    return Err(crate::driver::Error(status).into());
+                #[cfg(feature = "rocm")]
+                {
+                    let dst = crate::driver::address(ptr) as *mut std::ffi::c_void;
+                    let src = (crate::driver::address(ptr) + (src_start * size_of::<u16>()) as u64)
+                        as *const std::ffi::c_void;
+                    let status = unsafe {
+                        rocmrc::hip::sys::hipMemcpyAsync(
+                            dst,
+                            src,
+                            words * size_of::<u16>(),
+                            rocmrc::hip::sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                            self.stream.hip_stream(),
+                        )
+                    };
+                    if status != rocmrc::hip::sys::hipError_t::hipSuccess {
+                        return Err(crate::driver::Error(status).into());
+                    }
+                }
+                #[cfg(feature = "cuda")]
+                {
+                    let dst = crate::driver::address(ptr);
+                    let src = dst + (src_start * size_of::<u16>()) as u64;
+                    unsafe {
+                        cudarc::driver::result::memcpy_dtod_async(
+                            dst,
+                            src,
+                            words * size_of::<u16>(),
+                            self.stream.cu_stream(),
+                        )?;
+                    }
                 }
             }
             (tap.consume)(&self.stream, start, ids, &tap.rows)?;

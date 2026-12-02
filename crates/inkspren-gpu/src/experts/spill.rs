@@ -4,7 +4,9 @@ use crate::model::{
 };
 use crate::experts::ExpertAddress;
 use crate::Result;
-use crate::driver::{Buffer, DevicePtr, Function, LaunchConfig, PushKernelArg, Stream};
+use crate::driver::{
+    Buffer, DevicePtr, Function, HostBuffer, HostPrefix, LaunchConfig, PushKernelArg, Stream,
+};
 use std::{ops::Range, sync::Arc};
 
 const MASK_WORDS: usize = NEXP / u32::BITS as usize;
@@ -140,13 +142,180 @@ pub(crate) struct Traffic {
     pub bytes: u64,
 }
 
+fn host_mem_available_bytes() -> Option<usize> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kib = rest.split_whitespace().next()?.parse::<usize>().ok()?;
+            return kib.checked_mul(1024);
+        }
+    }
+    None
+}
+
+struct PinnedBank {
+    _owner: HostBuffer<u8>,
+    ptr: *const u8,
+    len: usize,
+}
+
+// SAFETY: `_owner` is page-locked host memory populated once in `PinnedBank::try_new`
+// and only read thereafter; `Spill::drop` synchronizes `self.stream` before `_owner` drops.
+unsafe impl Send for PinnedBank {}
+unsafe impl Sync for PinnedBank {}
+
+impl PinnedBank {
+    fn try_new(
+        stream: &Arc<Stream>,
+        model: &RuntimeModel,
+        layer: usize,
+        bank: &Bank,
+    ) -> Option<Self> {
+        const HOST_RAM_HEADROOM: usize = 2 << 30;
+        if let Some(avail) = host_mem_available_bytes() {
+            if avail < bank.size.saturating_add(HOST_RAM_HEADROOM) {
+                return None;
+            }
+        }
+        let mut owner =
+            unsafe { crate::driver::alloc_pinned::<u8>(stream.context(), bank.size) }.ok()?;
+        let ptr = owner.as_mut_ptr().ok()?;
+        unsafe { ptr.write_bytes(0, bank.size) };
+        let dst = unsafe { std::slice::from_raw_parts_mut(ptr, bank.size) };
+        model.weights[layer].pack_range(&model.g, bank.dense, dst);
+        Some(Self {
+            _owner: owner,
+            ptr: ptr.cast_const(),
+            len: bank.size,
+        })
+    }
+
+    fn span(&self, range: Range<usize>) -> &[u8] {
+        assert!(range.start <= range.end && range.end <= self.len);
+        unsafe { std::slice::from_raw_parts(self.ptr.add(range.start), range.len()) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CacheSlot {
+    entry: Option<(usize, usize)>,
+    last_used: u64,
+}
+
+#[derive(Clone, Debug)]
+struct LruCache {
+    slots: Vec<CacheSlot>,
+    lookup: [[Option<usize>; NEXP]; N_PHYS],
+    tick: u64,
+    table_layer: Option<usize>,
+    table_dirty: bool,
+}
+
+impl LruCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            slots: vec![
+                CacheSlot {
+                    entry: None,
+                    last_used: 0,
+                };
+                cap
+            ],
+            lookup: [[None; NEXP]; N_PHYS],
+            tick: 0,
+            table_layer: None,
+            table_dirty: true,
+        }
+    }
+
+    #[cfg(test)]
+    fn reset(&mut self) {
+        self.slots.fill(CacheSlot {
+            entry: None,
+            last_used: 0,
+        });
+        self.lookup = [[None; NEXP]; N_PHYS];
+        self.tick = 0;
+        self.table_layer = None;
+        self.table_dirty = true;
+    }
+
+    /// Pin all current-step hits before selecting victims, then allocate/evict LRU
+    /// slots for misses. Returns `(hits, misses, evicted_and_loaded_slots)` where
+    /// each entry in the returned Vec is `(expert_id, slot_index)` for a newly loaded miss.
+    fn step(&mut self, layer: usize, want: u128) -> (u64, u64, Vec<(usize, usize)>) {
+        self.tick += 1;
+        let tick = self.tick;
+        let mut hits = 0u64;
+        let mut misses = Vec::new();
+
+        // Pass 1: touch every hit first so none of this step's experts can be evicted.
+        let mut rem = want;
+        while rem != 0 {
+            let e = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            if let Some(slot) = self.lookup[layer][e] {
+                self.slots[slot].last_used = tick;
+                hits += 1;
+            } else {
+                misses.push(e);
+            }
+        }
+
+        // Pass 2: assign an empty or least-recently-used slot to each miss.
+        let miss_count = misses.len() as u64;
+        let mut to_load = Vec::with_capacity(misses.len());
+        for e in misses {
+            let victim = self
+                .slots
+                .iter()
+                .position(|s| s.entry.is_none())
+                .unwrap_or_else(|| {
+                    self.slots
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, s)| s.last_used)
+                        .map(|(idx, _)| idx)
+                        .expect("non-empty cache")
+                });
+            debug_assert!(self.slots[victim].entry.is_none() || self.slots[victim].last_used < tick);
+            if let Some((old_l, old_e)) = self.slots[victim].entry {
+                self.lookup[old_l][old_e] = None;
+            }
+            self.slots[victim] = CacheSlot {
+                entry: Some((layer, e)),
+                last_used: tick,
+            };
+            self.lookup[layer][e] = Some(victim);
+            self.table_dirty = true;
+            to_load.push((e, victim));
+        }
+
+        (hits, miss_count, to_load)
+    }
+}
+
+enum StageMode {
+    Bank {
+        layer: Option<usize>,
+        loaded: u128,
+    },
+    Cache(LruCache),
+}
+
 pub(crate) struct Spill {
+    stream: Arc<Stream>,
     banks: [Option<Bank>; N_PHYS],
+    pinned: [Option<PinnedBank>; N_PHYS],
     mask: Buffer<u32>,
     stage: Buffer<u8>,
     table: Buffer<ExpertAddress>,
-    layer: Option<usize>,
-    loaded: u128,
+    table_host: HostBuffer<ExpertAddress>,
+    gu_slot: usize,
+    slot_bytes: usize,
+    cache_cap: usize,
+    lru_enabled: bool,
+    mode: StageMode,
     pub(crate) traffic: Traffic,
 }
 
@@ -155,14 +324,61 @@ impl Spill {
         (MASK_WORDS + 1) * size_of::<u32>() + NEXP * size_of::<ExpertAddress>()
     }
 
-    pub(crate) fn new(stream: &Arc<Stream>, layout: Placement) -> Result<Self> {
+    pub(crate) fn new(
+        stream: &Arc<Stream>,
+        model: &RuntimeModel,
+        layout: Placement,
+    ) -> Result<Self> {
+        let pin_enabled = std::env::var("INK_PIN_COLD_EXPERTS").as_deref() != Ok("0");
+        let pinned = std::array::from_fn(|layer| {
+            layout.banks[layer]
+                .as_ref()
+                .filter(|_| pin_enabled)
+                .and_then(|bank| PinnedBank::try_new(stream, model, layer, bank))
+        });
+        let gu_slot = layout
+            .banks
+            .iter()
+            .flatten()
+            .map(|b| b.stacks[0].stride + b.stacks[0].guard.len())
+            .max()
+            .unwrap_or(0)
+            .next_multiple_of(128);
+        let down_slot = layout
+            .banks
+            .iter()
+            .flatten()
+            .map(|b| b.stacks[1].stride + b.stacks[1].guard.len())
+            .max()
+            .unwrap_or(0)
+            .next_multiple_of(128);
+        let slot_bytes = gu_slot + down_slot;
+        let cache_cap = if slot_bytes > 0 {
+            layout.stage_bytes / slot_bytes
+        } else {
+            0
+        };
+        let lru_enabled =
+            cache_cap >= TOPK && std::env::var("INK_SPILL_LRU").as_deref() != Ok("0");
+        let mut table_host =
+            unsafe { crate::driver::alloc_pinned::<ExpertAddress>(stream.context(), NEXP)? };
+        unsafe { table_host.as_mut_ptr()?.write_bytes(0, NEXP) };
         Ok(Self {
+            stream: stream.clone(),
             banks: layout.banks,
+            pinned,
             mask: stream.alloc_zeros(MASK_WORDS + 1)?,
             stage: unsafe { stream.alloc(layout.stage_bytes)? },
             table: unsafe { stream.alloc(NEXP)? },
-            layer: None,
-            loaded: 0,
+            table_host,
+            gu_slot,
+            slot_bytes,
+            cache_cap,
+            lru_enabled,
+            mode: StageMode::Bank {
+                layer: None,
+                loaded: 0,
+            },
             traffic: Traffic::default(),
         })
     }
@@ -172,6 +388,9 @@ impl Spill {
     }
     pub(crate) fn bytes(&self) -> usize {
         self.stage.len()
+    }
+    pub(crate) fn pinned_host_bytes(&self) -> usize {
+        self.pinned.iter().flatten().map(|p| p.len).sum()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -219,50 +438,181 @@ impl Spill {
             .fold(0u128, |all, (i, &word)| {
                 all | (u128::from(word) << (i * 32))
             });
-        let previous = if self.layer == Some(layer) {
-            self.loaded
+
+        let want_count = want.count_ones() as usize;
+        let use_cache =
+            self.lru_enabled && count <= 16 && want_count <= self.cache_cap && self.cache_cap > 0;
+
+        if use_cache {
+            if !matches!(self.mode, StageMode::Cache(_)) {
+                self.mode = StageMode::Cache(LruCache::new(self.cache_cap));
+            }
+            let StageMode::Cache(cache) = &mut self.mode else {
+                unreachable!()
+            };
+            let (hits, misses, to_load) = cache.step(layer, want);
+
+            if !to_load.is_empty() {
+                let stage_res: Result<()> = (|| {
+                    for &(e, slot) in &to_load {
+                        let slot_base = slot * self.slot_bytes;
+                        let offsets = [slot_base, slot_base + self.gu_slot];
+                        for (stack_idx, stack) in bank.stacks.iter().enumerate() {
+                            let start = stack.at + e * stack.stride;
+                            let end = start + stack.stride;
+                            let dst_off = offsets[stack_idx];
+                            let src = match &self.pinned[layer] {
+                                Some(pinned) => pinned.span(start..end),
+                                None => model.weights[layer].packed_span(
+                                    &model.g,
+                                    bank.dense + start,
+                                    stack.stride,
+                                ),
+                            };
+                            stream.memcpy_htod(
+                                src,
+                                &mut self.stage.slice_mut(dst_off..dst_off + stack.stride),
+                            )?;
+                            if !stack.guard.is_empty() {
+                                let g_start = dst_off + stack.stride;
+                                stream.memset_zeros(
+                                    &mut self.stage.slice_mut(g_start..g_start + stack.guard.len()),
+                                )?;
+                            }
+                            self.traffic.bytes += stack.stride as u64;
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(err) = stage_res {
+                    self.mode = StageMode::Bank {
+                        layer: None,
+                        loaded: 0,
+                    };
+                    return Err(err);
+                }
+            }
+
+            if cache.table_layer != Some(layer) || cache.table_dirty {
+                let stage_base = {
+                    let (base, _stage_borrow) = self.stage.device_ptr(stream);
+                    crate::driver::address(base)
+                };
+                let host_table = self.table_host.as_mut_slice()?;
+                for (expert, entry) in host_table.iter_mut().enumerate() {
+                    if want & (1u128 << expert) != 0 {
+                        let slot = cache.lookup[layer][expert].expect("loaded in cache");
+                        let slot_base = slot * self.slot_bytes;
+                        *entry = ExpertAddress {
+                            gu: stage_base + slot_base as u64,
+                            down: stage_base + (slot_base + self.gu_slot) as u64,
+                        };
+                    } else {
+                        *entry = ExpertAddress { gu: 0, down: 0 };
+                    }
+                }
+                stream.memcpy_htod(
+                    &HostPrefix(&mut self.table_host, NEXP),
+                    &mut self.table,
+                )?;
+                cache.table_layer = Some(layer);
+                cache.table_dirty = false;
+            }
+
+            self.traffic.calls += 1;
+            self.traffic.hits += hits;
+            self.traffic.misses += misses;
+            return Ok(&self.table);
+        }
+
+        let (prev_layer, previous) = match &self.mode {
+            StageMode::Bank { layer, loaded } => (*layer, *loaded),
+            StageMode::Cache(_) => (None, 0),
+        };
+        let previous = if prev_layer == Some(layer) {
+            previous
         } else {
             0
         };
         let missing = want & !previous;
         let loaded = previous | want;
-        if self.layer != Some(layer) || missing != 0 {
+        if prev_layer != Some(layer) || missing != 0 {
             // On an interrupted upload conservatively invalidate the whole stage.
-            self.layer = None;
-            self.loaded = 0;
+            self.mode = StageMode::Bank {
+                layer: None,
+                loaded: 0,
+            };
             for stack in &bank.stacks {
                 stream.memset_zeros(&mut self.stage.slice_mut(stack.guard.clone()))?;
                 for experts in crate::device::expert_runs(missing) {
                     let start = stack.at + experts.start * stack.stride;
                     let end = stack.at + experts.end * stack.stride;
-                    let src =
-                        model.weights[layer].packed_span(&model.g, bank.dense + start, end - start);
+                    let src = match &self.pinned[layer] {
+                        Some(pinned) => pinned.span(start..end),
+                        None => model.weights[layer].packed_span(
+                            &model.g,
+                            bank.dense + start,
+                            end - start,
+                        ),
+                    };
                     stream.memcpy_htod(src, &mut self.stage.slice_mut(start..end))?;
                     self.traffic.bytes += (end - start) as u64;
                 }
             }
-            let (base, _stage_borrow) = self.stage.device_ptr(stream);
-            let table: [ExpertAddress; NEXP] = std::array::from_fn(|expert| {
+            let stage_base = {
+                let (base, _stage_borrow) = self.stage.device_ptr(stream);
+                crate::driver::address(base)
+            };
+            let host_table = self.table_host.as_mut_slice()?;
+            for (expert, entry) in host_table.iter_mut().enumerate() {
                 let addr = |stack: &Stack| {
                     if loaded & (1u128 << expert) == 0 {
                         0
                     } else {
-                        crate::driver::address(base) + (stack.at + expert * stack.stride) as u64
+                        stage_base + (stack.at + expert * stack.stride) as u64
                     }
                 };
-                ExpertAddress {
+                *entry = ExpertAddress {
                     gu: addr(&bank.stacks[0]),
                     down: addr(&bank.stacks[1]),
-                }
-            });
-            stream.memcpy_htod(&table[..], &mut self.table)?;
-            self.layer = Some(layer);
-            self.loaded = loaded;
+                };
+            }
+            stream.memcpy_htod(
+                &HostPrefix(&mut self.table_host, NEXP),
+                &mut self.table,
+            )?;
+            self.mode = StageMode::Bank {
+                layer: Some(layer),
+                loaded,
+            };
         }
         self.traffic.calls += 1;
         self.traffic.hits += (want & previous).count_ones() as u64;
         self.traffic.misses += missing.count_ones() as u64;
         Ok(&self.table)
+    }
+}
+
+impl Drop for Spill {
+    fn drop(&mut self) {
+        let ctx = self.stream.context();
+        ctx.record_err(crate::driver::guard_cleanup(self.stream.synchronize()));
+        if std::env::var_os("INKSPREN_TRACE_SPILL").is_some() && self.traffic.calls > 0 {
+            let total = self.traffic.hits + self.traffic.misses;
+            let pct = if total > 0 {
+                self.traffic.hits as f64 * 100.0 / total as f64
+            } else {
+                0.0
+            };
+            eprintln!(
+                "[inkspren] spill: cap={} calls={} hits={} misses={} ({pct:.1}% hit), {:.2} MiB H2D",
+                self.cache_cap,
+                self.traffic.calls,
+                self.traffic.hits,
+                self.traffic.misses,
+                self.traffic.bytes as f64 / (1024.0 * 1024.0)
+            );
+        }
     }
 }
 
@@ -299,6 +649,39 @@ mod tests {
             select_banks([10, 20, 30], 100, 130),
             Some(([true, true, true], 30))
         );
+    }
+
+    #[test]
+    fn lru_cache_pins_hits_before_eviction_and_retains_across_layers() {
+        let mut cache = LruCache::new(4);
+        // Step 1: layer 18 loads experts {0, 1}
+        let (hits, misses, loaded) = cache.step(18, 0b11);
+        assert_eq!((hits, misses, loaded.len()), (0, 2, 2));
+        assert_eq!(cache.lookup[18][0], Some(0));
+        assert_eq!(cache.lookup[18][1], Some(1));
+
+        // Step 2: layer 19 loads experts {0, 2} (fills remaining 2 slots)
+        let (hits, misses, loaded) = cache.step(19, 0b101);
+        assert_eq!((hits, misses, loaded.len()), (0, 2, 2));
+        assert_eq!(cache.lookup[19][0], Some(2));
+        assert_eq!(cache.lookup[19][2], Some(3));
+
+        // Step 3: layer 18 hits expert 0 (pins slot 0 at tick=3) and misses experts 2, 3!
+        // Because slot 0 was touched in Pass 1 before evicting, slot 0 must NOT be evicted;
+        // instead slot 1 (18,1) and slot 2 (19,0) at tick=1,2 are evicted.
+        let (hits, misses, loaded) = cache.step(18, 0b1101);
+        assert_eq!((hits, misses, loaded.len()), (1, 2, 2));
+        assert_eq!(cache.lookup[18][0], Some(0));
+        assert_eq!(cache.lookup[18][1], None);
+        assert_eq!(cache.lookup[19][0], None);
+        assert_eq!(cache.lookup[19][2], Some(3));
+        assert!(cache.lookup[18][2].is_some());
+        assert!(cache.lookup[18][3].is_some());
+
+        // Reset clears everything cleanly
+        cache.reset();
+        assert!(cache.slots.iter().all(|s| s.entry.is_none()));
+        assert_eq!(cache.lookup[18][0], None);
     }
 
     #[test]

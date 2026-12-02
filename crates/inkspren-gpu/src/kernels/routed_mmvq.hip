@@ -43,9 +43,13 @@ __device__ __forceinline__ const T *as_global_ptr(const T *ptr) {
 #endif
 
 __device__ __forceinline__ uint2 load_q8_pair(const Q8_1 *__restrict__ qx, uint32_t idx, uint32_t part) {
+#if defined(__CUDACC__)
+    return make_uint2(qx[idx].q[2 * part], qx[idx].q[2 * part + 1]);
+#else
     uint2 v;
     ink_memcpy(&v, &qx[idx].q[2 * part], sizeof(v));
     return v;
+#endif
 }
 
 #if defined(__CUDACC__)
@@ -120,12 +124,49 @@ __device__ __forceinline__ int dot4(uint32_t a, uint32_t b, int sum = 0) {
 }
 
 template <Format F>
-struct CodebookLds {
-    __device__ __forceinline__ void load(uint32_t) {}
+struct CodebookLds;
+
+template <>
+struct CodebookLds<Format::iq2_xxs> {
+    alignas(16) uint64_t lut[256];
+    __device__ __forceinline__ void load(uint32_t tid) {
+        const uint4 *src = reinterpret_cast<const uint4 *>(grid_iq2_xxs);
+        uint4 *dst = reinterpret_cast<uint4 *>(lut);
+        dst[tid] = src[tid];
+        __syncthreads();
+    }
     __device__ __forceinline__ uint64_t lookup(uint32_t code) const {
-        if constexpr (F == Format::iq2_xxs) return grid_iq2_xxs[code];
-        if constexpr (F == Format::iq2_xs) return grid_iq2_xs[code];
-        return 0;
+        return lut[code];
+    }
+};
+
+template <>
+struct CodebookLds<Format::iq2_xs> {
+    alignas(16) uint64_t lut[512];
+    __device__ __forceinline__ void load(uint32_t tid) {
+        const uint4 *src = reinterpret_cast<const uint4 *>(grid_iq2_xs);
+        uint4 *dst = reinterpret_cast<uint4 *>(lut);
+        dst[tid] = src[tid];
+        dst[tid + 128u] = src[tid + 128u];
+        __syncthreads();
+    }
+    __device__ __forceinline__ uint64_t lookup(uint32_t code) const {
+        return lut[code];
+    }
+};
+
+template <>
+struct CodebookLds<Format::iq1_s> {
+    alignas(16) uint16_t lut[2048];
+    __device__ __forceinline__ void load(uint32_t tid) {
+        const uint4 *src = reinterpret_cast<const uint4 *>(grid_iq1_s);
+        uint4 *dst = reinterpret_cast<uint4 *>(lut);
+        dst[tid] = src[tid];
+        dst[tid + 128u] = src[tid + 128u];
+        __syncthreads();
+    }
+    __device__ __forceinline__ const uint16_t *table() const {
+        return lut;
     }
 };
 
@@ -159,6 +200,127 @@ struct CodebookLds<Format::iq2_s> {
     }
 };
 
+#if defined(__CUDACC__)
+template <Format F>
+__device__ __forceinline__ void gate_up(
+    const uint8_t *__restrict__ stack, const ExpertAddress *__restrict__ addresses,
+    const float *__restrict__ scales, const float *__restrict__ routes,
+    const Q8_1 *__restrict__ q, float *__restrict__ act,
+    float beta, float lbeta, float inv_beta, float inv_lbeta) {
+    __shared__ CodebookLds<F> cb;
+    cb.load(threadIdx.x);
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t part = lane & 3u;
+    const uint32_t row_base = (blockIdx.x * waves + (threadIdx.x >> 5)) * 4u;
+    const uint32_t slot = blockIdx.y;
+    const float id = routes[slot];
+    const auto base = valid_route(id)
+        ? (addresses
+            ? as_global_ptr<uint8_t>(addresses[uint32_t(id)].gu)
+            : as_global_ptr<uint8_t>(stack + uint32_t(id) * expert_bytes<F>))
+        : nullptr;
+    if (!base) {
+        if (lane == 0u) {
+            const float inv = invalid();
+            #pragma unroll
+            for (uint32_t r = 0u; r < 4u; ++r) act[slot * hidden + row_base + r] = inv;
+        }
+        return;
+    }
+    const float s = scales ? scales[uint32_t(id)] : 1.0f;
+    #pragma unroll 1
+    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+        const uint32_t r0 = row_base + pass * 2u;
+        const auto gate0 = base + r0 * row_bytes<F>;
+        const auto up0 = gate0 + hidden * row_bytes<F>;
+        float g[2] = {0.0f, 0.0f}, u[2] = {0.0f, 0.0f};
+        #pragma unroll 1
+        for (uint32_t b = 0; b < width / block_cols; ++b) {
+            const uint32_t g_idx = b * 8 + (lane >> 2);
+            const uint2 q01 = load_q8_pair(q, g_idx, part);
+            const float dq = q8_d(q[g_idx]);
+            #pragma unroll
+            for (uint32_t rr = 0u; rr < 2u; ++rr) {
+                const auto gb = gate0 + rr * row_bytes<F> + b * block_bytes<F>;
+                const auto ub = up0 + rr * row_bytes<F> + b * block_bytes<F>;
+                if constexpr (F == Format::iq1_s) {
+                    const float gd = __half2float(__ushort_as_half(uint16_t(le16(gb))));
+                    const float ud = __half2float(__ushort_as_half(uint16_t(le16(ub))));
+                    const auto gc = ink_quant::iq1_s_octet(gb, lane, gd, cb.table());
+                    const auto uc = ink_quant::iq1_s_octet(ub, lane, ud, cb.table());
+                    int gs = dot4(ink_quant::iq1_s_word(gc, 1), q01.y,
+                                  dot4(ink_quant::iq1_s_word(gc, 0), q01.x));
+                    int us = dot4(ink_quant::iq1_s_word(uc, 1), q01.y,
+                                  dot4(ink_quant::iq1_s_word(uc, 0), q01.x));
+                    gs += ink_subwarp_xor<4>(gs, 1);
+                    us += ink_subwarp_xor<4>(us, 1);
+                    const int go = ink_subwarp_xor<4>(gs, 2);
+                    const int uo = ink_subwarp_xor<4>(us, 2);
+                    if (part == 0) {
+                        g[rr] += (gc.scale * dq) * float(gs + go);
+                        u[rr] += (uc.scale * dq) * float(us + uo);
+                    }
+                } else {
+                    const auto gc = unpack<F>(gb, lane);
+                    const auto uc = unpack<F>(ub, lane);
+                    const uint64_t gp = cb.lookup(gc.grid);
+                    const uint64_t upk = cb.lookup(uc.grid);
+                    const uint32_t gw0 = signed_codebook_word(uint32_t(gp), gc.signs);
+                    const uint32_t gw1 = signed_codebook_word(uint32_t(gp >> 32), gc.signs >> 4);
+                    const uint32_t uw0 = signed_codebook_word(uint32_t(upk), uc.signs);
+                    const uint32_t uw1 = signed_codebook_word(uint32_t(upk >> 32), uc.signs >> 4);
+                    const int gls = int(gc.twice_scale >> 1);
+                    const int uls = int(uc.twice_scale >> 1);
+                    int gls1 = 0, uls1 = 0;
+                    if constexpr (F != Format::iq2_xxs && F != Format::iq3_xxs) {
+                        gls1 = ink_subwarp_xor<4>(gls, 2);
+                        uls1 = ink_subwarp_xor<4>(uls, 2);
+                    }
+                    int gs = dot4(gw1, q01.y, dot4(gw0, q01.x));
+                    int us = dot4(uw1, q01.y, dot4(uw0, q01.x));
+                    gs += ink_subwarp_xor<4>(gs, 1);
+                    us += ink_subwarp_xor<4>(us, 1);
+                    const int go = ink_subwarp_xor<4>(gs, 2);
+                    const int uo = ink_subwarp_xor<4>(us, 2);
+                    if (part == 0) {
+                        const float gd = __half2float(__ushort_as_half(uint16_t(le16(gb))));
+                        const float ud = __half2float(__ushort_as_half(uint16_t(le16(ub))));
+                        int ga, ua;
+                        if constexpr (F == Format::iq2_xxs) {
+                            ga = (gs + go) * (2 * gls + 1) / 8;
+                            ua = (us + uo) * (2 * uls + 1) / 8;
+                        } else if constexpr (F == Format::iq3_xxs) {
+                            const int gcomb = gs + go;
+                            const int ucomb = us + uo;
+                            ga = (gls * gcomb + gcomb / 2) / 2;
+                            ua = (uls * ucomb + ucomb / 2) / 2;
+                        } else {
+                            ga = (gs * gls + go * gls1 + (gs + go) / 2) / 4;
+                            ua = (us * uls + uo * uls1 + (us + uo) / 2) / 4;
+                        }
+                        g[rr] += (gd * dq) * float(ga);
+                        u[rr] += (ud * dq) * float(ua);
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (uint32_t rr = 0u; rr < 2u; ++rr) {
+            const float gr = simd_sum(g[rr]);
+            const float ur = simd_sum(u[rr]);
+            if (lane == 0u) {
+                float value = invalid();
+                const float gs_v = gr * s, us_v = ur * s;
+                if (isfinite(gs_v) && isfinite(us_v)) {
+                    const float sigmoid = 1.0f / (1.0f + expf(-gs_v));
+                    value = (beta * tanhf(gs_v * inv_beta) * sigmoid) * (lbeta * tanhf(us_v * inv_lbeta));
+                }
+                act[slot * hidden + r0 + rr] = value;
+            }
+        }
+    }
+}
+#else
 template <Format F>
 __device__ __forceinline__ void gate_up(
     const uint8_t *__restrict__ stack, const ExpertAddress *__restrict__ addresses,
@@ -192,8 +354,8 @@ __device__ __forceinline__ void gate_up(
                     const auto ub = up + b * block_bytes<F>;
                     const float gd = __half2float(__ushort_as_half(uint16_t(le16(gb))));
                     const float ud = __half2float(__ushort_as_half(uint16_t(le16(ub))));
-                    const auto gc = ink_quant::iq1_s_octet(gb, lane, gd);
-                    const auto uc = ink_quant::iq1_s_octet(ub, lane, ud);
+                    const auto gc = ink_quant::iq1_s_octet(gb, lane, gd, cb.table());
+                    const auto uc = ink_quant::iq1_s_octet(ub, lane, ud, cb.table());
                     int gs = dot4(ink_quant::iq1_s_word(gc, 1), q01.y,
                                   dot4(ink_quant::iq1_s_word(gc, 0), q01.x));
                     int us = dot4(ink_quant::iq1_s_word(uc, 1), q01.y,
@@ -213,12 +375,10 @@ __device__ __forceinline__ void gate_up(
                     const auto uc = unpack<F>(ub, lane);
                     const float gd = __half2float(__ushort_as_half(uint16_t(le16(gb))));
                     const float ud = __half2float(__ushort_as_half(uint16_t(le16(ub))));
-                    const uint64_t gp = cb.lookup(gc.grid);
-                    const uint64_t upk = cb.lookup(uc.grid);
-                    const uint32_t gw0 = signed_codebook_word(uint32_t(gp), gc.signs);
-                    const uint32_t gw1 = signed_codebook_word(uint32_t(gp >> 32), gc.signs >> 4);
-                    const uint32_t uw0 = signed_codebook_word(uint32_t(upk), uc.signs);
-                    const uint32_t uw1 = signed_codebook_word(uint32_t(upk >> 32), uc.signs >> 4);
+                    const uint32_t gw0 = signed_codebook_word(cb.lookup_lo(gc.grid), gc.signs);
+                    const uint32_t gw1 = signed_codebook_word(cb.lookup_hi(gc.grid), gc.signs >> 4);
+                    const uint32_t uw0 = signed_codebook_word(cb.lookup_lo(uc.grid), uc.signs);
+                    const uint32_t uw1 = signed_codebook_word(cb.lookup_hi(uc.grid), uc.signs >> 4);
                     const int gls = int(gc.twice_scale >> 1);
                     const int uls = int(uc.twice_scale >> 1);
                     int gls1 = 0, uls1 = 0;
@@ -266,6 +426,7 @@ __device__ __forceinline__ void gate_up(
     }
     if (lane == 0) act[slot * hidden + row] = value;
 }
+#endif
 } // namespace
 
 extern "C" __global__ __launch_bounds__(128) void k_mmvq_quantize_x(
@@ -316,8 +477,8 @@ __device__ __forceinline__ void gate_up_block_multi(
     if constexpr (F == Format::iq1_s) {
         const float gd = __half2float(__ushort_as_half(uint16_t(le16(gb))));
         const float ud = __half2float(__ushort_as_half(uint16_t(le16(ub))));
-        const auto gc = ink_quant::iq1_s_octet(gb, lane, gd);
-        const auto uc = ink_quant::iq1_s_octet(ub, lane, ud);
+        const auto gc = ink_quant::iq1_s_octet(gb, lane, gd, cb.table());
+        const auto uc = ink_quant::iq1_s_octet(ub, lane, ud, cb.table());
         const uint32_t gw0 = ink_quant::iq1_s_word(gc, 0);
         const uint32_t gw1 = ink_quant::iq1_s_word(gc, 1);
         const uint32_t uw0 = ink_quant::iq1_s_word(uc, 0);
@@ -527,13 +688,33 @@ GROUPED_GU(iq1_s)
 
 
 namespace {
+#if defined(__CUDACC__)
+__device__ __forceinline__ uint32_t nvfp4_pack4(uint32_t raw_shifted) {
+    const uint32_t t = raw_shifted & 0x07070707u;
+    const uint32_t t0 = (t | (t >> 4)) & 0x00770077u;
+    const uint32_t sel = t0 | (t0 >> 8);
+    const uint32_t pos = __byte_perm(0x03020100u, 0x0c080604u, sel);
+    const uint32_t neg = __byte_perm(0xfdfeff00u, 0xf4f8fafcu, sel);
+    const uint32_t mask = ((raw_shifted & 0x08080808u) >> 3) * 0xFFu;
+    return (pos & ~mask) | (neg & mask);
+}
+#endif
+
 template <Down F>
 __device__ __forceinline__ float down_group(const uint8_t *w, const Q8_1 &q, uint32_t group) {
-#if defined(__GFX11__) || defined(__GFX12__)
+#if defined(__GFX11__) || defined(__GFX12__) || defined(__CUDACC__)
     if constexpr (F == Down::q2_0) {
         const uint8_t *block = w + (group / 2) * down_block_bytes<F>;
+#if defined(__CUDACC__)
+        const uint16_t *p16 = reinterpret_cast<const uint16_t *>(block + 2 + (group % 2) * 8);
+        const uint32_t packed[2] = {
+            uint32_t(p16[0]) | (uint32_t(p16[1]) << 16),
+            uint32_t(p16[2]) | (uint32_t(p16[3]) << 16),
+        };
+#else
         uint32_t packed[2];
         ink_memcpy(packed, block + 2 + (group % 2) * 8, sizeof(packed));
+#endif
         int low = 0, high = 0;
         #pragma unroll
         for (uint32_t i = 0; i < 4; ++i) {
@@ -542,6 +723,27 @@ __device__ __forceinline__ float down_group(const uint8_t *w, const Q8_1 &q, uin
         }
         const float d = __half2float(__ushort_as_half(uint16_t(le16(block))));
         return (d * q8_d(q)) * float(low + high);
+    }
+#endif
+#if defined(__CUDACC__)
+    if constexpr (F == Down::nvfp4) {
+        const uint8_t *block = w + (group >> 1) * down_block_bytes<F>;
+        const uint32_t first = (group & 1u) * 32u;
+        const uint32_t *p32 = reinterpret_cast<const uint32_t *>(block + 4u + (first / 16u) * 8u);
+        const uint32_t r0 = p32[0], r1 = p32[1], r2 = p32[2], r3 = p32[3];
+        int low = dot4(nvfp4_pack4(r0), q.q[0], 0);
+        low = dot4(nvfp4_pack4(r1), q.q[1], low);
+        low = dot4(nvfp4_pack4(r0 >> 4), q.q[2], low);
+        low = dot4(nvfp4_pack4(r1 >> 4), q.q[3], low);
+        int high = dot4(nvfp4_pack4(r2), q.q[4], 0);
+        high = dot4(nvfp4_pack4(r3), q.q[5], high);
+        high = dot4(nvfp4_pack4(r2 >> 4), q.q[6], high);
+        high = dot4(nvfp4_pack4(r3 >> 4), q.q[7], high);
+        const uint16_t s16 = *reinterpret_cast<const uint16_t *>(block + (first >> 4));
+        const float d0 = nvfp4_scale(uint8_t(s16 & 0xFFu));
+        const float d1 = nvfp4_scale(uint8_t(s16 >> 8));
+        const float d = q8_d(q);
+        return (d0 * d) * float(low) + (d1 * d) * float(high);
     }
 #endif
     const uint8_t *block = w + (group * 32 / down_block_cols<F>) * down_block_bytes<F>;
@@ -607,10 +809,68 @@ __device__ __forceinline__ void project_down_post(const uint8_t *stack,
     const ExpertAddress *addresses, const float *scales, float *arena, uint32_t routes_off,
     uint32_t sum_off, const Q8_1 *q, uint32_t *failed, const uint8_t *pb, float *cs,
     PostOffsets post) {
+    const float *routes = arena + routes_off;
+#if defined(__CUDACC__)
+    constexpr uint32_t groups = hidden / 32u;
+    static_assert(slots * groups == 288u);
+    const uint32_t tid = threadIdx.x;
+    const uint32_t slot = tid / groups;
+    const uint32_t grp = tid % groups;
+    const uint32_t row0 = blockIdx.x * 2u;
+    const float id = routes[slot];
+    float s0 = invalid(), s1 = invalid();
+    if (valid_route(id)) {
+        const auto expert = uint32_t(id);
+        const auto base = addresses
+            ? as_global_ptr<uint8_t>(addresses[expert].down)
+            : as_global_ptr<uint8_t>(stack + expert * width * down_row_bytes<F>);
+        if (base) {
+            const auto w0 = base + row0 * down_row_bytes<F>;
+            const auto w1 = w0 + down_row_bytes<F>;
+            const auto &planes = *reinterpret_cast<const DownQ8Planes *>(q + slot * groups);
+            const Q8_1 qv = load_down_group(planes, grp);
+            s0 = down_group<F>(w0, qv, grp);
+            s1 = down_group<F>(w1, qv, grp);
+        }
+    }
+    __shared__ float partials[2][slots][groups];
+    __shared__ float values[2][slots];
+    partials[0][slot][grp] = s0;
+    partials[1][slot][grp] = s1;
+    __syncthreads();
+    if (tid < 256u) {
+        const uint32_t s = tid >> 5;
+        const uint32_t lane = tid & 31u;
+        float a0 = partials[0][s][lane];
+        float a1 = partials[1][s][lane];
+        if (lane < groups - 32u) {
+            a0 += partials[0][s][lane + 32u];
+            a1 += partials[1][s][lane + 32u];
+        }
+        a0 = simd_sum(a0);
+        a1 = simd_sum(a1);
+        if (lane == 0u) {
+            values[0][s] = a0;
+            values[1][s] = a1;
+        }
+    }
+    __syncthreads();
+    if (tid < 2u) {
+        const uint32_t row = row0 + tid;
+        float sum;
+        if (!routed_fold<1>(scales, values[tid], routes, sum)) {
+            atomicOr(failed, 1u);
+            sum = invalid();
+        }
+        arena[sum_off + row] = sum;
+        moe_post_channel(cs + post.history + 3 * row,
+                         reinterpret_cast<const float *>(pb + post.convw) + 4 * row,
+                         arena[post.residual + row], arena + post.out + row, sum);
+    }
+#else
     const uint32_t lane = threadIdx.x % 32;
     const uint32_t slot = threadIdx.x / 32;
     const uint32_t row = blockIdx.x;
-    const float *routes = arena + routes_off;
     __shared__ float values[slots];
     const float raw = down_wave<F>(stack, addresses, routes[slot],
                                   q + slot * (hidden / 32), row, lane);
@@ -627,6 +887,7 @@ __device__ __forceinline__ void project_down_post(const uint8_t *stack,
                          reinterpret_cast<const float *>(pb + post.convw) + 4 * row,
                          arena[post.residual + row], arena + post.out + row, sum);
     }
+#endif
 }
 } // namespace
 
@@ -650,8 +911,14 @@ DOWN(iq4_nl)
 DOWN(nvfp4)
 DOWN(q2_0)
 
+#if defined(__CUDACC__)
+#define DOWN_POST_THREADS 288
+#else
+#define DOWN_POST_THREADS 256
+#endif
+
 #define DOWN_POST(F) \
-extern "C" __global__ __launch_bounds__(256) void k_mmvq_down_post_##F( \
+extern "C" __global__ __launch_bounds__(DOWN_POST_THREADS) void k_mmvq_down_post_##F( \
     const uint8_t *stack, const ExpertAddress *table, const float *scales, float *arena, \
     uint32_t routes, uint32_t sum, const Q8_1 *q, uint32_t *failed, const uint8_t *pb, \
     float *cs, PostOffsets post) { \
@@ -669,7 +936,7 @@ __device__ __forceinline__ void down_group_multi(
     INK_GLOBAL_ADDR(uint8_t) w, const Q8_1 *__restrict__ qx, const uint32_t (&tok_base)[TileW],
     uint32_t group, uint32_t count, float (&acc)[TileW]
 ) {
-#if defined(__GFX11__) || defined(__GFX12__)
+#if defined(__GFX11__) || defined(__GFX12__) || defined(__CUDACC__)
     if constexpr (F == Down::q2_0) {
         const auto block = w + (group / 2) * down_block_bytes<F>;
         uint32_t packed[2];
@@ -684,7 +951,11 @@ __device__ __forceinline__ void down_group_multi(
         #pragma unroll
         for (uint32_t t = 0; t < TileW; ++t) {
             if (t >= count) break;
+#if defined(__CUDACC__)
+            const Q8_1 q = load_down_group(*reinterpret_cast<const DownQ8Planes *>(qx + tok_base[t]), group);
+#else
             const Q8_1 &q = qx[tok_base[t] + group];
+#endif
             int low = 0, high = 0;
             #pragma unroll
             for (uint32_t i = 0; i < 4; ++i) {
@@ -733,6 +1004,46 @@ __device__ __forceinline__ void down_group_multi(
     }
 }
 
+template <Down F, uint32_t TileW>
+__device__ __forceinline__ void grouped_down_w(
+    const uint8_t *__restrict__ stack, const ExpertAddress *__restrict__ addresses,
+    const Q8_1 *__restrict__ q, float *__restrict__ out,
+    const uint32_t *__restrict__ perm, Tile tile, uint32_t row
+) {
+    const auto base = addresses
+        ? as_global_ptr<uint8_t>(addresses[tile.expert].down)
+        : as_global_ptr<uint8_t>(stack + tile.expert * width * down_row_bytes<F>);
+    const uint32_t lane = threadIdx.x & 31u;
+    uint32_t asgn[TileW];
+    uint32_t tok_base[TileW];
+    #pragma unroll
+    for (uint32_t i = 0; i < TileW; ++i) {
+        asgn[i] = perm[tile.first + i];
+        tok_base[i] = asgn[i] * (hidden / 32);
+    }
+    float sum[TileW]{};
+    if (base) {
+        const auto w = base + row * down_row_bytes<F>;
+        #pragma unroll 1
+        for (uint32_t g = lane; g < hidden / 32; g += 32) {
+            down_group_multi<F, TileW>(w, q, tok_base, g, TileW, sum);
+        }
+#if defined(__CUDACC__)
+        __syncwarp();
+#endif
+        #pragma unroll
+        for (uint32_t i = 0; i < TileW; ++i) {
+            sum[i] = simd_sum(sum[i]);
+        }
+    }
+    if (lane == 0u) {
+        #pragma unroll
+        for (uint32_t i = 0; i < TileW; ++i) {
+            out[asgn[i] * width + row] = base ? sum[i] : invalid();
+        }
+    }
+}
+
 template <Down F>
 __device__ __forceinline__ void grouped_down(
     const uint8_t *__restrict__ stack, const ExpertAddress *__restrict__ addresses,
@@ -743,39 +1054,13 @@ __device__ __forceinline__ void grouped_down(
     const uint32_t ti = blockIdx.y;
     if (ti >= *tile_count) return;
     const Tile tile = tiles[ti];
-    const uint32_t lane = threadIdx.x & 31;
-    const uint32_t row = blockIdx.x * waves + threadIdx.x / 32;
-    const auto base = addresses
-        ? as_global_ptr<uint8_t>(addresses[tile.expert].down)
-        : as_global_ptr<uint8_t>(stack + tile.expert * width * down_row_bytes<F>);
-    uint32_t asgn[4]{};
-    uint32_t tok_base[4]{};
-    #pragma unroll
-    for (uint32_t i = 0; i < 4; ++i) {
-        if (i < tile.count) {
-            asgn[i] = perm[tile.first + i];
-            tok_base[i] = asgn[i] * (hidden / 32);
-        }
-    }
-    float sum[4]{};
-    if (base) {
-        const auto w = base + row * down_row_bytes<F>;
-        down_group_multi<F, 4>(w, q, tok_base, lane, tile.count, sum);
-        if (lane < hidden / 32 - 32) {
-            down_group_multi<F, 4>(w, q, tok_base, lane + 32, tile.count, sum);
-        }
-        #pragma unroll
-        for (uint32_t i = 0; i < 4; ++i) {
-            if (i >= tile.count) break;
-            sum[i] = simd_sum(sum[i]);
-        }
-    }
-    if (lane == 0) {
-        #pragma unroll
-        for (uint32_t i = 0; i < 4; ++i) {
-            if (i >= tile.count) break;
-            out[asgn[i] * width + row] = base ? sum[i] : invalid();
-        }
+    if (tile.count == 0u) return;
+    const uint32_t row = blockIdx.x * waves + (threadIdx.x >> 5);
+    switch (tile.count) {
+        case 1: grouped_down_w<F, 1>(stack, addresses, q, out, perm, tile, row); return;
+        case 2: grouped_down_w<F, 2>(stack, addresses, q, out, perm, tile, row); return;
+        case 3: grouped_down_w<F, 3>(stack, addresses, q, out, perm, tile, row); return;
+        default: grouped_down_w<F, 4>(stack, addresses, q, out, perm, tile, row); return;
     }
 }
 } // namespace

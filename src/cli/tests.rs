@@ -230,7 +230,8 @@ fn warnings_are_typed_records_by_origin_backend_and_fallback() {
 #[test]
 fn exactness_requests_fail_before_anything_runs() {
     assert_eq!(startup::unsupported("kv_exact", Backend::Metal, "true"), Some(UsageError::PagerOptionOnMetal { flag: "kv-exact".into() }));
-    assert_eq!(startup::unsupported("kv4", Backend::Cuda, "full"), Some(UsageError::Kv4Backend));
+    assert_eq!(startup::unsupported("kv4", Backend::Metal, "full"), Some(UsageError::Kv4Backend));
+    assert_eq!(startup::unsupported("kv4", Backend::Cuda, "full"), (!cfg!(feature = "iq3")).then_some(UsageError::Kv4Backend));
     assert_eq!(startup::unsupported("local_slots", Backend::Metal, "true"), Some(UsageError::GpuChatMode { flag: "local-slots".into() }));
 }
 

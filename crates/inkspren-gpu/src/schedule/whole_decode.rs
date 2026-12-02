@@ -1,5 +1,6 @@
-use super::{full_tau, split_work, ArgmaxArgs, Argument, AttnArgs, CombineArgs, GraphBuilder,
-    Arena, Blocks, KernelId, MoeArgs, Result, Step, Visit, E, EXT, NH, NKV, SPLIT_TARGET};
+use super::{full_tau, split_work, Arena, ArgmaxArgs, Argument, AttnArgs, Blocks, CombineArgs, E,
+    GraphBuilder, KernelId, MoeArgs, Result, Step, Visit, EXT, LOOP_END, LOOP_START,
+    NH, NKV, N_PASS, SPLIT_TARGET};
 use std::ops::Range;
 
 #[repr(C)]
@@ -32,6 +33,7 @@ const _: () = assert!(size_of::<LiveAttention>() == 144);
 const _: () = assert!(size_of::<LiveCombine>() == 28);
 const _: () = assert!(size_of::<LiveArgmax>() == 40);
 
+#[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct DraftTapArgs {
@@ -41,7 +43,9 @@ struct DraftTapArgs {
     tap: u32,
     dst: [u32; 2],
 }
+#[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
 unsafe impl Argument for DraftTapArgs {}
+#[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
 const _: () = assert!(size_of::<DraftTapArgs>() == 24);
 
 pub(super) fn step_meta(pos: usize, tau: f32) -> [u32; 8] {
@@ -67,7 +71,55 @@ impl Step<'_> {
             token,
             step_meta(pos, full_tau(self.model, pos)),
         )?);
-        let index = usize::from(argmax) + usize::from(self.draft_rows != 0) * 2;
+        if let Some(cut) = self.device.first_cold_coda_layer().filter(|_| self.draft_rows == 0) {
+            if self.device.whole_decode.graphs[0].is_none()
+                || self.device.whole_decode.prefix_tail.is_none()
+            {
+                let stream = self.device.stream.clone();
+                let started = std::time::Instant::now();
+                let mut tail = None;
+                let captured = GraphBuilder::capture(&stream, || {
+                    tail = Some(self.decode_prefix_until(0, cut)?);
+                    Ok(())
+                })
+                .and_then(|builder| {
+                    let nodes = builder.node_count();
+                    builder
+                        .finish((0, MoeArgs::default()), 0)
+                        .map(|graph| (nodes, graph))
+                });
+                match captured {
+                    Ok((nodes, graph)) => {
+                        self.device.whole_decode.graphs[0] = Some(graph);
+                        self.device.whole_decode.prefix_tail = tail;
+                        self.device.whole_decode.builds += 1;
+                        if std::env::var_os("INKSPREN_TRACE_GRAPHS").is_some() {
+                            eprintln!(
+                                "\n[inkspren] whole B1 prefix graph (cut=L{cut}): nodes={nodes} build_ms={:.3}",
+                                started.elapsed().as_secs_f64() * 1000.
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        self.device.drain_whole_decode()?;
+                        self.whole_meta = None;
+                        eprintln!("[inkspren] whole B1 prefix capture failed, disabled: {error}");
+                        return self.decode_body(pos, true, argmax);
+                    }
+                }
+            }
+            self.device.whole_decode.graphs[0].as_ref().unwrap().launch()?;
+            self.device.whole_decode.replays += 1;
+            self.whole_meta = None;
+            let (cur, blocks, va_next) = self.device.whole_decode.prefix_tail.clone().unwrap();
+            self.visit = LOOP_START + N_PASS * (LOOP_END - LOOP_START) + (cut - LOOP_END);
+            return self.decode_coda_tail(pos, cut, cur, blocks, va_next, true, argmax);
+        }
+        #[cfg(any(feature = "rocm", feature = "cuda"))]
+        let taps = self.draft_rows != 0;
+        #[cfg(not(any(feature = "rocm", feature = "cuda")))]
+        let taps = false;
+        let index = usize::from(argmax) + usize::from(taps) * 2;
         if self.device.whole_decode.graphs[index].is_none() {
             let stream = self.device.stream.clone();
             let started = std::time::Instant::now();
@@ -87,8 +139,7 @@ impl Step<'_> {
                     self.device.whole_decode.builds += 1;
                     if std::env::var_os("INKSPREN_TRACE_GRAPHS").is_some() {
                         eprintln!(
-                            "\n[inkspren] whole B1 HIP graph: argmax={argmax} taps={} nodes={nodes} build_ms={:.3}",
-                            self.draft_rows != 0,
+                            "\n[inkspren] whole B1 HIP graph: argmax={argmax} taps={taps} nodes={nodes} build_ms={:.3}",
                             started.elapsed().as_secs_f64() * 1000.
                         );
                     }
@@ -105,10 +156,12 @@ impl Step<'_> {
         Ok(())
     }
 
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(crate) fn enable_draft_taps(&mut self, rows: usize) {
         self.draft_rows = rows;
     }
 
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(super) fn draft_enter(&mut self, visit: Visit, cur: usize) -> Result<()> {
         if self.draft_rows != 0 {
             let tap = match visit.slot {
@@ -122,6 +175,7 @@ impl Step<'_> {
         Ok(())
     }
 
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(super) fn draft_head(&mut self, cur: usize, blocks: &mut Blocks) -> Result<()> {
         if self.draft_rows != 0 {
             blocks.push(cur);
@@ -132,11 +186,13 @@ impl Step<'_> {
         Ok(())
     }
 
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(super) fn draft_tap(&mut self, tap: u32, src: u32) -> Result<()> {
         let rows = self.draft_rows;
         self.draft_tap_at(tap, src, rows, 0)
     }
 
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(super) fn draft_tap_at(
         &mut self,
         tap: u32,

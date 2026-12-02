@@ -11,10 +11,12 @@ static_assert(sizeof(block_iq3_xxs) == ink_routed_gu::block_bytes<ink_routed_gu:
 static_assert(sizeof(block_iq4_xs) == iq4_xs_bytes);
 
 template <class Block, uint N>
-__device__ __forceinline__ void lowbit_weights(const Block &b, uint start, float d, float (&w)[N]) {
+__device__ __forceinline__ void lowbit_weights(const Block &b, uint start, float d, float (&w)[N],
+                                               const uint32_t *iq3_lut = nullptr) {
     const auto *raw = reinterpret_cast<const uint8_t *>(&b);
     if constexpr (std::is_same_v<Block, block_iq3_xxs>) {
-        const auto q = iq3_xxs_octet(raw, start / 8, d);
+        const auto q = iq3_lut ? iq3_xxs_octet(raw, start / 8, d, iq3_lut)
+                               : iq3_xxs_octet(raw, start / 8, d);
         #pragma unroll
         for (uint i = 0; i < N; ++i) w[i] = q.scale * iq3_xxs_level(q, start % 8 + i);
     } else {
@@ -49,20 +51,11 @@ __device__ __forceinline__ ScaleMin q4k_scale_min(const block_q4_K &b, uint grou
     return {d * scale, dmin * min};
 }
 
-// Decode two adjacent Q4_K / Q5_K scale+min pairs from the 16-byte block header
-// (d, dmin, scales[12]) loaded as a single uint4 (wave-uniform scalar load on RDNA).
-__device__ __forceinline__ void qk_header_scales(const void *block_hdr, uint lane_g,
-                                                 ScaleMin &lo, ScaleMin &hi) {
-    uint4 hdr;
-    ink_memcpy(&hdr, block_hdr, sizeof(hdr));
-#if defined(__CUDACC__)
-    // CUDA's __half2 is not trivially copyable, so __builtin_bit_cast rejects it.
-    __half2 hdr_d;
-    memcpy(&hdr_d, &hdr.x, sizeof(hdr_d));
-    const float2 dd = __half22float2(hdr_d);
-#else
-    const float2 dd = __half22float2(__builtin_bit_cast(__half2, hdr.x));
-#endif
+// Decode two adjacent Q4_K / Q5_K scale+min pairs from a 16-byte block header.
+__device__ __forceinline__ void qk_header_scales_u4(uint4 hdr, uint lane_g,
+                                                    ScaleMin &lo, ScaleMin &hi) {
+    // as_type: __builtin_bit_cast on HIP, memcpy on CUDA (__half2 is not trivially copyable there).
+    const float2 dd = __half22float2(as_type<__half2>(hdr.x));
     const uint shift = (lane_g & 1u) * 16u;
     const uint y_lo = (hdr.y >> shift) & 0xFFu;
     const uint y_hi = (hdr.y >> (shift + 8u)) & 0xFFu;
@@ -82,6 +75,13 @@ __device__ __forceinline__ void qk_header_scales(const void *block_hdr, uint lan
     }
     lo = {dd.x * lo_sc, dd.y * lo_mn};
     hi = {dd.x * hi_sc, dd.y * hi_mn};
+}
+
+__device__ __forceinline__ void qk_header_scales(const void *block_hdr, uint lane_g,
+                                                 ScaleMin &lo, ScaleMin &hi) {
+    uint4 hdr;
+    ink_memcpy(&hdr, block_hdr, sizeof(hdr));
+    qk_header_scales_u4(hdr, lane_g, lo, hi);
 }
 
 // A wave32 lane owns four consecutive columns in each of two adjacent groups.

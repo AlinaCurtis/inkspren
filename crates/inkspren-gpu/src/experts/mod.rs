@@ -33,6 +33,7 @@ pub(super) struct ExpertAddress {
 }
 
 unsafe impl crate::driver::DeviceRepr for ExpertAddress {}
+unsafe impl crate::driver::ValidAsZeroBits for ExpertAddress {}
 
 const _: () = assert!(size_of::<ExpertAddress>() == 16 && align_of::<ExpertAddress>() == 8);
 
@@ -248,7 +249,7 @@ pub(super) struct NativeExperts {
 }
 
 impl NativeExperts {
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(super) fn activations(&self) -> &Buffer<f32> {
         &self.act
     }

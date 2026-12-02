@@ -29,7 +29,7 @@ fn recent_ring_covers_a_full_tile_past_256k() {
     assert!(far_pages(262_145) > 2_000);
 }
 
-#[cfg(any(test, feature = "rocm"))]
+#[cfg(any(test, feature = "rocm", feature = "cuda"))]
 pub(crate) const RECENT_ROWS: usize = EXT + 2 * PAGE_ROWS;
 // A legacy packed trial may write reserved suffix rows, but never expose them
 // to eviction. A rejected summary is overwritten when its page really seals.
@@ -524,7 +524,7 @@ impl Pool {
                 .sum::<usize>()
     }
 
-    #[cfg(feature = "rocm")]
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
     pub(crate) fn enable_recent(&mut self, device: &Device, overhead: usize) -> Result<()> {
         let words = super::super::super::paged_attention::MAX_QUERIES * PARTIAL_WORDS;
         let bytes = self.mode.page_bytes();
@@ -537,7 +537,7 @@ impl Pool {
         Ok(())
     }
 
-    #[cfg(all(test, feature = "rocm"))]
+    #[cfg(all(test, any(feature = "rocm", feature = "cuda")))]
     pub(crate) fn restrict_backing(&mut self, ram: Option<u64>, file: Option<u64>) {
         self.cold.restrict_backing(ram, file);
     }
@@ -554,9 +554,9 @@ impl Pool {
         assert!(previous <= end);
         if previous == end { return Ok(()); }
         let occupied = overhead + self.allocation();
-        #[cfg(feature = "rocm")]
+        #[cfg(any(feature = "rocm", feature = "cuda"))]
         let selection = self.selection.as_ref().expect("recent mode needs selection");
-        #[cfg(feature = "rocm")]
+        #[cfg(any(feature = "rocm", feature = "cuda"))]
         device.check_live_packed_growth(
             occupied,
             self.backing_bytes().into_iter().sum::<u64>() as usize + self.cold.workspace()[1],
@@ -656,7 +656,7 @@ impl Pool {
         self.cold.workspace()[1]
     }
 
-    #[cfg(feature = "rocm")]
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
     pub(crate) fn serving_backing_bytes(&self) -> usize {
         self.backing_bytes().into_iter().sum::<u64>() as usize + self.cold.workspace()[1]
     }
@@ -816,7 +816,7 @@ impl Pool {
         }
     }
 
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(crate) fn begin_trial(
         &mut self,
         device: &Device,
@@ -838,7 +838,7 @@ impl Pool {
         Ok(())
     }
 
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(crate) fn finish_trial(&mut self, keep: usize) {
         let trial = self.trial.take().expect("active packed trial");
         assert!(keep <= trial.end - trial.pos);

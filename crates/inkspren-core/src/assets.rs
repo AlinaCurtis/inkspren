@@ -156,13 +156,16 @@ pub fn resolve_target(choice: TargetChoice) -> io::Result<PathBuf> {
 pub fn is_draft_target(path: &Path) -> io::Result<bool> {
     let cache = Cache::from_env();
     let stamps = cache.stamp_dir();
-    verified_cached(
-        path,
-        IQ3,
-        stamps.as_deref(),
-        STAMP_MIN_BYTES,
-        enabled("INK_VERIFY_ASSETS"),
-    )
+    let check = |asset| {
+        verified_cached(
+            path,
+            asset,
+            stamps.as_deref(),
+            STAMP_MIN_BYTES,
+            enabled("INK_VERIFY_ASSETS"),
+        )
+    };
+    Ok(check(IQ3)? || check(IQ2)?)
 }
 
 pub fn resolve_draft(kind: DraftKind) -> io::Result<DraftAssets> {

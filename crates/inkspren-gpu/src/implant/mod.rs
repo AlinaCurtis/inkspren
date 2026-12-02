@@ -7,7 +7,7 @@
 pub(crate) mod persona;
 pub mod policy_head;
 pub(crate) mod signal_bus;
-#[cfg(all(feature = "rocm", feature = "iq3"))]
+#[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
 mod speculation;
 mod writer_trial;
 
@@ -27,7 +27,7 @@ const MAX_AMP_TOKENS: usize = 4096;
 /// Verify-trial staging width for the writer sidecar; must equal
 /// `verify_graph::WIDTH` (checked where the trial is compiled).
 const STAGE_WIDTH: usize = 8;
-#[cfg(all(feature = "rocm", feature = "iq3"))]
+#[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
 const _: () = assert!(STAGE_WIDTH == crate::schedule::verify_graph::WIDTH);
 
 fn build_head_scales(heads: &[(u8, u8)], scale: f32) -> ([f32; NL * NH], [u8; NL]) {
@@ -87,13 +87,13 @@ struct GpuAttnActuator {
 #[cfg_attr(not(feature = "iq3"), allow(dead_code))]
 struct SparseKernels {
     sensor_fn: Function,
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     excitation_fn: Function,
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     fold_trial_fn: Function,
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     publish_trial_fn: Function,
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     scale_trial_fn: Function,
     attn_fn: Function,
     amp_fn: Function,
@@ -120,13 +120,13 @@ impl SparseKernels {
         )?;
         Ok(Self {
             sensor_fn: module.load_function("k_implant_sparse_sensor")?,
-            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
             excitation_fn: module.load_function("k_implant_sparse_excitation")?,
-            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
             fold_trial_fn: module.load_function("k_implant_fold_trial")?,
-            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
             publish_trial_fn: module.load_function("k_implant_publish_trial")?,
-            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
             scale_trial_fn: module.load_function("k_implant_attn_scale_trial")?,
             attn_fn: module.load_function("k_implant_attn_scale")?,
             amp_fn: module.load_function("k_wsp_sparse_amp")?,
@@ -180,7 +180,7 @@ pub(crate) struct GpuPatchStack {
     cycle: signal_bus::CycleEscape,
     writer_diag: Option<WriterDiag>,
     writer_tx: Option<writer_trial::WriterTrial>,
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     transaction: Option<speculation::Transaction>,
 }
 
@@ -207,7 +207,7 @@ impl GpuPatchStack {
             cycle: signal_bus::CycleEscape::default(),
             writer_diag: None,
             writer_tx: None,
-            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
             transaction: None,
         };
         stack.set_plan(stream, None, plan)?;
@@ -218,7 +218,7 @@ impl GpuPatchStack {
         &self.plan
     }
 
-    #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
+    #[cfg(all(feature = "serve", all(any(feature = "rocm", feature = "cuda"), feature = "iq3")))]
     pub(crate) fn new_signal_state(&self, stream: &Arc<Stream>) -> Result<Option<signal_bus::SignalState>> {
         if !self.has_signal_state() {
             return Ok(None);
@@ -226,19 +226,19 @@ impl GpuPatchStack {
         signal_bus::SignalState::new(stream, !self.writers.is_empty()).map(Some)
     }
 
-    #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
+    #[cfg(all(feature = "serve", all(any(feature = "rocm", feature = "cuda"), feature = "iq3")))]
     pub(crate) fn swap_signal_state(&mut self, state: &mut signal_bus::SignalState) {
         self.bus.swap_state(state);
         std::mem::swap(&mut self.writer_diag, &mut state.writer_diag);
         std::mem::swap(&mut self.cycle, &mut state.cycle);
     }
 
-    #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
+    #[cfg(all(feature = "serve", all(any(feature = "rocm", feature = "cuda"), feature = "iq3")))]
     pub(crate) fn has_signal_state(&self) -> bool {
         self.bus.has_state() || !self.writers.is_empty()
     }
 
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     fn bind_transaction(&mut self, stream: &Arc<Stream>) -> Result<()> {
         self.writer_tx = writer_trial::WriterTrial::bind(stream, &self.writers)?;
         self.transaction = speculation::Transaction::bind(
@@ -482,7 +482,7 @@ impl GpuPatchStack {
                 self.sync_pb(stream, m, pb)?;
             }
         }
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         self.bind_transaction(stream)?;
         Ok(true)
     }
@@ -659,7 +659,7 @@ impl GpuPatchStack {
         self.plan = plan;
         self.refresh_cycle_target();
         self.cycle.reset();
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         self.bind_transaction(stream)?;
         Ok(())
     }
@@ -736,7 +736,7 @@ impl GpuPatchStack {
         })
     }
 
-    #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
+    #[cfg(all(feature = "serve", all(any(feature = "rocm", feature = "cuda"), feature = "iq3")))]
     pub(crate) fn has_writers(&self) -> bool {
         !self.writers.is_empty()
     }

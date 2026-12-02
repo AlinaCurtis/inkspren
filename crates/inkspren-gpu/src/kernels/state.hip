@@ -74,7 +74,7 @@ INK_KERNEL(k_embed) {
     embed_q4(a, W, PB, A, tok, toks[a.tok_index + tok], sh);
 }
 
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__) || defined(__CUDACC__)
 struct VerifyEmbed { EmbedArgs embed; uint meta[2], proposals[2], table[2]; };
 static_assert(sizeof(VerifyEmbed) == sizeof(EmbedArgs) + 24);
 
@@ -217,6 +217,152 @@ INK_KERNEL(k_embed_iq4_xs_batch) {
 // depth attention ("block attention residuals"): out_q = sum_i softmax_i(q . n_i / sqrt(E)) n_i, n_i = rmsnorm(s_i)
 // optionally followed by RMSNorm with a weight. q_off < 0: identity (out = raw s_0). One TG per job, 192 threads (3 x float4 = 12 ch/thread).
 
+#if defined(__CUDACC__)
+extern "C" __global__ __launch_bounds__(576) void k_mix(
+    [[maybe_unused]] const uchar *W, const uchar *PB, float *A, [[maybe_unused]] half *KV,
+    [[maybe_unused]] float *CS, [[maybe_unused]] int *toks, INK_PACK_PARAM
+) {
+    constexpr uint NWARPS = 18u;
+    const MixJob J = arg<MixJob>(packed_args, blockIdx.x);
+    const uint tid = threadIdx.x, sg = tid >> 5, lane = tid & 31u;
+    const uint toff = blockIdx.y * J.tstride;
+    __shared__ float part[NWARPS][32];
+    __shared__ float red[32];
+    __shared__ float sh2[NWARPS][4];
+    __shared__ float coefficients[4][6];
+    const uint nS = J.nS, nQ = J.nQ;
+    float4 s[6];
+    #pragma unroll
+    for (uint i = 0; i < 6; i++) {
+        if (i < nS) {
+            const float4 *sp = reinterpret_cast<const float4 *>(A + J.s_off[i] + toff);
+            s[i] = sp[tid];
+        } else {
+            s[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+    auto dot4 = [](float4 a, float4 b) -> float {
+        return fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, a.w * b.w)));
+    };
+    float4 o[4];
+    if (J.q_off < 0) {
+        o[0] = s[0];
+        o[1] = o[2] = o[3] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    } else {
+        const float4 *Q = reinterpret_cast<const float4 *>(PB + J.q_off);
+        float4 qv[4];
+        #pragma unroll
+        for (uint q = 0; q < 4; q++) {
+            qv[q] = (q < nQ) ? Q[q * (E / 4u) + tid] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        #pragma unroll
+        for (uint i = 0; i < 6; i++) {
+            if (i < nS) {
+                float ss = simd_sum(dot4(s[i], s[i]));
+                float d0 = simd_sum(dot4(s[i], qv[0]));
+                float d1 = nQ > 1 ? simd_sum(dot4(s[i], qv[1])) : 0.0f;
+                float d2 = nQ > 2 ? simd_sum(dot4(s[i], qv[2])) : 0.0f;
+                float d3 = nQ > 3 ? simd_sum(dot4(s[i], qv[3])) : 0.0f;
+                if (lane == 0u) {
+                    part[sg][i * 5u + 0u] = ss;
+                    part[sg][i * 5u + 1u] = d0;
+                    part[sg][i * 5u + 2u] = d1;
+                    part[sg][i * 5u + 3u] = d2;
+                    part[sg][i * 5u + 4u] = d3;
+                }
+            } else if (lane == 0u) {
+                part[sg][i * 5u + 0u] = 0.0f;
+                part[sg][i * 5u + 1u] = 0.0f;
+                part[sg][i * 5u + 2u] = 0.0f;
+                part[sg][i * 5u + 3u] = 0.0f;
+                part[sg][i * 5u + 4u] = 0.0f;
+            }
+        }
+        __syncthreads();
+        if (tid < 30u) {
+            float acc = 0.0f;
+            #pragma unroll
+            for (uint w = 0u; w < NWARPS; ++w) acc += part[w][tid];
+            red[tid] = acc;
+        }
+        __syncthreads();
+        if (tid < 4u) {
+            const uint q = tid;
+            float rr[6];
+            #pragma unroll
+            for (uint i = 0; i < 6; i++) rr[i] = rsqrtf(red[i * 5u] / E + 1e-6f);
+            float sc[6], mx = -INFINITY;
+            #pragma unroll
+            for (uint i = 0; i < 6; i++) {
+                sc[i] = i < nS ? rr[i] * red[i * 5u + 1u + q] * (1.0f / 48.0f) : -INFINITY;
+                mx = fmaxf(mx, sc[i]);
+            }
+            float den = 0.0f;
+            #pragma unroll
+            for (uint i = 0; i < 6; i++) {
+                sc[i] = i < nS ? expf(sc[i] - mx) : 0.0f;
+                den += sc[i];
+            }
+            const float inv_den = 1.0f / den;
+            #pragma unroll
+            for (uint i = 0; i < 6; i++) coefficients[q][i] = sc[i] * inv_den * rr[i];
+        }
+        __syncthreads();
+        #pragma unroll
+        for (uint q = 0; q < 4; q++) {
+            if (q >= nQ) {
+                o[q] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                continue;
+            }
+            float ax = 0.0f, ay = 0.0f, az = 0.0f, aw = 0.0f;
+            #pragma unroll
+            for (uint i = 0; i < 6; i++) {
+                const float c = coefficients[q][i];
+                ax = fmaf(c, s[i].x, ax);
+                ay = fmaf(c, s[i].y, ay);
+                az = fmaf(c, s[i].z, az);
+                aw = fmaf(c, s[i].w, aw);
+            }
+            o[q] = make_float4(ax, ay, az, aw);
+        }
+    }
+    const uint nOut = J.q_off < 0 ? 1u : nQ;
+    float ssq[4];
+    #pragma unroll
+    for (uint q = 0; q < 4; q++) {
+        ssq[q] = (q < nOut) ? simd_sum(dot4(o[q], o[q])) : 0.0f;
+    }
+    if (lane == 0u) {
+        #pragma unroll
+        for (int q = 0; q < 4; q++) sh2[sg][q] = ssq[q];
+    }
+    __syncthreads();
+    #pragma unroll
+    for (uint q = 0; q < 4; q++) {
+        if (q >= nOut) break;
+        float t = 0.0f;
+        #pragma unroll
+        for (uint w = 0u; w < NWARPS; ++w) t += sh2[w][q];
+        const float rn = rsqrtf(t / E + 1e-6f);
+        const float4 on = make_float4(o[q].x * rn, o[q].y * rn, o[q].z * rn, o[q].w * rn);
+        for (int c = 0; c < 3; c++) {
+            if (J.ncopy[q][c] >= 0) {
+                float4 *dp = reinterpret_cast<float4 *>(A + J.ncopy[q][c] + toff);
+                dp[tid] = on;
+            }
+        }
+        float4 *outp = reinterpret_cast<float4 *>(A + J.out_off[q] + toff);
+        if (J.norm_off[q] >= 0) {
+            const float r = rsqrtf(t / E + J.eps);
+            const float4 *wp = reinterpret_cast<const float4 *>(PB + J.norm_off[q]);
+            const float4 wv = wp[tid];
+            outp[tid] = make_float4(o[q].x * r * wv.x, o[q].y * r * wv.y, o[q].z * r * wv.z, o[q].w * r * wv.w);
+        } else {
+            outp[tid] = o[q];
+        }
+    }
+}
+#else
 INK_KERNEL(k_mix) {
     // jobs are packed contiguously in the ArgPack: one MixJob per grid.x block
     const MixJob J = arg<MixJob>(packed_args, blockIdx.x);
@@ -386,6 +532,7 @@ INK_KERNEL(k_mix) {
         }
     }
 }
+#endif
 
 // ---------------------------------------------------------------------------------------------
 // RMSNorm of up to 4 vectors from precomputed partial sums of squares (written by k_ctrl_apply). 256 threads,
@@ -516,7 +663,7 @@ INK_KERNEL(k_argmax2) {
     if (threadIdx.x == 0) toks[a.out_index] = c;
 }
 
-#ifdef __HIP_PLATFORM_AMD__
+#if defined(__HIP_PLATFORM_AMD__) || defined(__CUDACC__)
 struct DraftTapArgs { uint src, stride, rows, tap, dst_lo, dst_hi; };
 static_assert(sizeof(DraftTapArgs) == 24);
 
@@ -524,11 +671,17 @@ INK_KERNEL(k_draft_tap) {
     const auto a = arg<DraftTapArgs>(packed_args);
     auto *dst = reinterpret_cast<uint16_t *>((uint64_t(a.dst_hi) << 32) | a.dst_lo);
     const uint row = blockIdx.y, lane = blockIdx.x * blockDim.x + threadIdx.x;
+#ifdef __CUDACC__
+    const uint bits = __float_as_uint(A[a.src + (a.rows - 1 - row) * a.stride + lane]);
+#else
     const uint bits = as_type<uint>(A[a.src + (a.rows - 1 - row) * a.stride + lane]);
+#endif
     const uint rounded = bits + 0x7fffu + ((bits >> 16) & 1u);
     dst[(row * 4 + a.tap) * E + lane] = static_cast<uint16_t>(rounded >> 16);
 }
+#endif
 
+#if defined(__HIP_PLATFORM_AMD__) || defined(__CUDACC__)
 struct WholeArgmaxArgs { ArgmaxArgs argmax; uint meta_lo, meta_hi; };
 static_assert(sizeof(WholeArgmaxArgs) == 40);
 

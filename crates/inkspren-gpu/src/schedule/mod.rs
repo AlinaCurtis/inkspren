@@ -50,9 +50,9 @@ mod loopcd;
 mod multistream;
 mod packed_dense;
 mod tail;
-#[cfg(all(feature = "rocm", feature = "iq3"))]
+#[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
 mod whole_decode;
-#[cfg(all(feature = "rocm", feature = "iq3"))]
+#[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
 pub(super) mod verify_graph;
 #[cfg(all(feature = "rocm", feature = "iq3"))]
 pub(super) mod wavefront;
@@ -65,6 +65,12 @@ const TENSOR_QUERY_TILE: usize = 16;
 fn split_work(nkeys: usize) -> (usize, usize) {
     let kps = 32 * nkeys.div_ceil(32 * SPLIT_TARGET);
     (kps, nkeys.div_ceil(kps))
+}
+
+#[cfg(feature = "cuda")]
+fn cuda_dp4a_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("INK_CUDA_DP4A").is_none_or(|v| v != "0"))
 }
 
 fn image_row(images: &[ImageRows], pos: usize) -> Option<(&ImageRows, usize)> {
@@ -85,17 +91,17 @@ pub(super) struct Step<'a> {
     reuse_experts: bool,
     generation: bool,
     recording: Option<(GraphBuilder, DecodeBindings)>,
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     whole_meta: Option<[u32; 2]>,
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     draft_rows: usize,
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     verifier_prefix: [u32; 3],
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     verify_live: Option<verify_graph::LiveInputs>,
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     paged_capture: Option<verify_graph::PagedCapture>,
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     verify_patch_eager: bool,
     prefill: PrefillPolicy,
     ms_strict_width: Option<usize>,
@@ -109,11 +115,11 @@ pub(super) struct Step<'a> {
 
 impl<'a> Step<'a> {
     fn is_verify_live(&self) -> bool {
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         {
             self.verify_live.is_some()
         }
-        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+        #[cfg(not(all(any(feature = "rocm", feature = "cuda"), feature = "iq3")))]
         {
             false
         }
@@ -140,17 +146,17 @@ impl<'a> Step<'a> {
             reuse_experts: false,
             generation: false,
             recording: None,
-            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
             whole_meta: None,
-            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
             draft_rows: 0,
-            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
             verifier_prefix: [0; 3],
-            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
             verify_live: None,
-            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
             paged_capture: None,
-            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
             verify_patch_eager: false,
             prefill,
             ms_strict_width: None,
@@ -200,7 +206,7 @@ impl<'a> Step<'a> {
             return self.wht_attention(slot, args, pos, rows, act);
         }
         let pager = self.pager.as_deref_mut().expect("paged full attention");
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         let journal = self.verifier_prefix;
         let issue = |device: &mut Device,
                      name: KernelId,
@@ -213,7 +219,7 @@ impl<'a> Step<'a> {
                 shared_mem_bytes: 0,
             };
             let pack = ArgPack::new(std::slice::from_ref(args));
-            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
             let (name, pack) = if name == KernelId::PagedKvPrepare && journal != [0; 3] {
                 (KernelId::PagedKvPreparePrefix, ArgPack::with_prefix(args, journal))
             } else {
@@ -354,9 +360,9 @@ impl<'a> Step<'a> {
         let overhead = pager.allocated_workspace().0;
         let pool = pager.wht.as_mut().unwrap();
         let end = pos + rows;
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         let journal = self.verifier_prefix;
-        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+        #[cfg(not(all(any(feature = "rocm", feature = "cuda"), feature = "iq3")))]
         let journal = [0; 3];
         let independent = journal != [0; 3] && pool.mode == super::cache::pager::wht::Mode::Kv4;
         let hybrid = pool.recent.is_some();
@@ -407,7 +413,7 @@ impl<'a> Step<'a> {
         };
         let packed = |a| ArgPack::new(&[a]);
         let prepare = (KernelId::PagedKvPrepare, ArgPack::new(&[base]));
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         let prepare = if journal == [0; 3] { prepare } else {
             (KernelId::PagedKvPreparePrefix, ArgPack::with_prefix(&base, journal))
         };
@@ -716,16 +722,37 @@ impl<'a> Step<'a> {
         // Recorded graphs launch without rebinding; one bind covers the whole step.
         self.device.stream.context().bind_to_thread()?;
         self.generation = generation;
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
-        if logits
-            && generation
-            && (argmax || self.device.implants.has_verify_transaction())
-            && self.can_capture_whole()
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         {
-            return self.decode_whole(pos, token, argmax);
+            #[cfg(feature = "rocm")]
+            let whole_ok = argmax || self.device.implants.has_verify_transaction();
+            #[cfg(feature = "cuda")]
+            let whole_ok = true;
+            if logits && generation && whole_ok && self.can_capture_whole() {
+                return self.decode_whole(pos, token, argmax);
+            }
         }
         self.device.stage_embedding(self.model, &[token])?;
         self.decode_body(pos, logits, argmax)
+    }
+
+    fn decode_visit_b1(
+        &mut self,
+        pos: usize,
+        visit: Visit,
+        cur: usize,
+        blocks: &mut Blocks,
+        msg: Option<(usize, usize)>,
+        va: &mut VecAlloc,
+        pinned: &[usize],
+    ) -> Result<usize> {
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
+        self.draft_enter(visit, cur)?;
+        self.loopcd_before(visit, 1, blocks, cur)?;
+        let (out, moe) = self.layer_inputs(pos, visit, cur, blocks, msg, va, pinned)?;
+        self.experts(visit.slot, &moe)?;
+        self.loopcd_after(visit, 1, blocks, out)?;
+        Ok(out)
     }
 
     fn decode_body(&mut self, pos: usize, logits: bool, argmax: bool) -> Result<()> {
@@ -733,21 +760,118 @@ impl<'a> Step<'a> {
         let mut va = VecAlloc { next: 1, n: N_VEC };
         let (cur, mut blocks) =
             inkspren_core::traversal::execute(|visit, cur, blocks, msg, pinned| -> Result<usize> {
-                #[cfg(all(feature = "rocm", feature = "iq3"))]
-                self.draft_enter(visit, cur)?;
-                self.loopcd_before(visit, 1, blocks, cur)?;
-                let (out, moe) =
-                    self.layer_inputs(pos, visit, cur, blocks, msg, &mut va, pinned)?;
-                self.experts(visit.slot, &moe)?;
-                self.loopcd_after(visit, 1, blocks, out)?;
-                Ok(out)
+                self.decode_visit_b1(pos, visit, cur, blocks, msg, &mut va, pinned)
             })?;
         if logits {
             self.output(pos, cur, &mut blocks, argmax)?;
         } else {
             debug_assert!(!argmax);
-            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
             self.draft_head(cur, &mut blocks)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
+    pub(super) fn decode_prefix_until(
+        &mut self,
+        pos: usize,
+        cut_coda_layer: usize,
+    ) -> Result<(usize, Blocks, usize)> {
+        self.embed(pos, 0)?;
+        let mut va = VecAlloc { next: 1, n: N_VEC };
+        let mut blocks = Blocks::new();
+        let mut current = 0;
+        for layer in 0..LOOP_START {
+            current = self.decode_visit_b1(
+                pos,
+                Visit { layer, slot: layer },
+                current,
+                &mut blocks,
+                None,
+                &mut va,
+                &[],
+            )?;
+        }
+        let prelude = current;
+        let prelude_blocks = blocks.clone();
+        let mut message: Option<(usize, usize)> = None;
+        for pass in 0..N_PASS {
+            if message.is_some() {
+                current = prelude;
+                blocks.clone_from(&prelude_blocks);
+            }
+            let pin;
+            let pinned: &[_] = if let Some((first, last)) = message {
+                pin = [prelude, first, last];
+                &pin
+            } else {
+                std::slice::from_ref(&prelude)
+            };
+            let first = if pass == 0 {
+                LOOP_START
+            } else {
+                N_PHYS + (pass - 1) * (LOOP_END - LOOP_START)
+            };
+            for (offset, layer) in (LOOP_START..LOOP_END).enumerate() {
+                current = self.decode_visit_b1(
+                    pos,
+                    Visit {
+                        layer,
+                        slot: first + offset,
+                    },
+                    current,
+                    &mut blocks,
+                    message,
+                    &mut va,
+                    pinned,
+                )?;
+            }
+            message = Some((blocks[prelude_blocks.len() + 1], current));
+        }
+        for layer in LOOP_END..cut_coda_layer {
+            current = self.decode_visit_b1(
+                pos,
+                Visit { layer, slot: layer },
+                current,
+                &mut blocks,
+                None,
+                &mut va,
+                &[],
+            )?;
+        }
+        Ok((current, blocks, va.next))
+    }
+
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn decode_coda_tail(
+        &mut self,
+        pos: usize,
+        from_layer: usize,
+        mut cur: usize,
+        mut blocks: Blocks,
+        va_next: usize,
+        logits: bool,
+        argmax: bool,
+    ) -> Result<()> {
+        let mut va = VecAlloc {
+            next: va_next,
+            n: N_VEC,
+        };
+        for layer in from_layer..N_PHYS {
+            cur = self.decode_visit_b1(
+                pos,
+                Visit { layer, slot: layer },
+                cur,
+                &mut blocks,
+                None,
+                &mut va,
+                &[],
+            )?;
+        }
+        if logits {
+            self.output(pos, cur, &mut blocks, argmax)?;
         }
         Ok(())
     }
@@ -791,14 +915,81 @@ impl<'a> Step<'a> {
             None => self.prefill_trunk(positions.clone(), first_readout, cancel, images)?,
         };
         let last = positions.end - 1;
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         self.draft_head(cur, &mut blocks)?;
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         if let Some(live) = self.verify_live {
             blocks.push(cur);
             return self.verify_output(live, positions, &blocks);
         }
         if all_argmax || first_readout.is_some_and(|first| first <= last) {
+            #[cfg(all(feature = "cuda", feature = "iq3"))]
+            if all_argmax
+                && first_readout.is_none()
+                && (2..=8).contains(&count)
+                && self.prefill.is_fast()
+                && cuda_dp4a_enabled()
+                && self.model.output.ty == T_IQ4_XS
+                && self.model.output.k.is_multiple_of(256)
+                && (self.model.output.k as usize / 32) * 10 * count <= TOPK * FF
+                && (self.model.output.off as u32).is_multiple_of(4)
+                && self.model.output.row_bytes.is_multiple_of(4)
+                && self.ar.fout.is_multiple_of(4)
+                && self.ar.stride.is_multiple_of(4)
+                && !self.device.has_policy()
+            {
+                if self.draft_rows != count {
+                    blocks.push(cur);
+                    self.mix_head(0..count, &blocks)?;
+                    blocks.pop();
+                }
+                let ar = self.ar;
+                let head = &self.model.output;
+                let args = VerifyIq4ArgmaxArgs {
+                    weight: [head.off as u32, (head.off >> 32) as u32],
+                    row_bytes: head.row_bytes,
+                    nrows: head.rows as u32,
+                    k: head.k as u32,
+                    input: ar.fout,
+                    stride: ar.stride,
+                    q8_off: ar.act,
+                    part_off: ar.logits,
+                    width: count as u32,
+                };
+                let nb = (head.k as usize) / 32;
+                self.go_in(
+                    KernelId::QuantX8Batch,
+                    &args,
+                    (nb.div_ceil(16), count, 1),
+                    128,
+                    0..ar.allocation_words(),
+                    0,
+                )?;
+                self.go_in(
+                    KernelId::VerifyIq4XsArgmax,
+                    &args,
+                    (ARGMAX_PARTS, 1, 1),
+                    128,
+                    0..ar.allocation_words(),
+                    0,
+                )?;
+                let act = 0..ar.allocation_words();
+                for pos in start..=last {
+                    let am = ArgmaxArgs {
+                        logits_off: ar.logits,
+                        n: self.model.n_vocab as u32,
+                        part_off: ar.logits + (last - pos) as u32 * (2 * ARGMAX_PARTS as u32),
+                        nparts: ARGMAX_PARTS as u32,
+                        out_index: pos as u32 + 1,
+                        ..Default::default()
+                    };
+                    self.go_in(KernelId::Argmax2, &am, (1, 1, 1), 32, act.clone(), 0)?;
+                }
+                if emit {
+                    self.output(last, cur, &mut blocks, true)?;
+                }
+                return Ok(());
+            }
             let mut readout = readout;
             let first = if all_argmax {
                 start
@@ -895,9 +1086,9 @@ impl<'a> Step<'a> {
         let group_ffn_prep = self.prefill.is_fast();
         let last = positions.end - 1;
         self.reuse_experts = true;
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         let batched_embed = images.is_empty() && self.verify_live.is_none() && positions.len() > 1;
-        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+        #[cfg(not(all(any(feature = "rocm", feature = "cuda"), feature = "iq3")))]
         let batched_embed = images.is_empty() && positions.len() > 1;
         if batched_embed {
             self.arena_index = 0;
@@ -913,13 +1104,13 @@ impl<'a> Step<'a> {
                     // reaches the embedding table.
                     self.media_residual(image, row)?;
                 } else {
-                    #[cfg(all(feature = "rocm", feature = "iq3"))]
+                    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
                     if let Some(live) = self.verify_live {
                         self.verify_embed(tile, live)?;
                     } else {
                         self.embed(pos, tile)?;
                     }
-                    #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+                    #[cfg(not(all(any(feature = "rocm", feature = "cuda"), feature = "iq3")))]
                     self.embed(pos, tile)?;
                 }
                 if (tile + 1).is_multiple_of(super::prefill::FAST_PREFILL_WIDTH) || pos == last {
@@ -933,7 +1124,7 @@ impl<'a> Step<'a> {
         let grouped = self.prefill.batches_experts();
         let mut routed = Vec::with_capacity(if grouped && !group_ffn_prep { positions.len() } else { 0 });
         inkspren_core::traversal::execute(|visit, cur, blocks, msg, pinned| -> Result<usize> {
-                #[cfg(all(feature = "rocm", feature = "iq3"))]
+                #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
                 self.draft_enter(visit, cur)?;
                 self.loopcd_before(visit, positions.len(), blocks, cur)?;
                 if group_ffn_prep {
@@ -1014,7 +1205,7 @@ impl<'a> Step<'a> {
             ..Default::default()
         };
         self.go_in(KernelId::Argmax1, &am, (ARGMAX_PARTS, 1, 1), 1024, act.clone(), 0)?;
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         if let Some(live) = self.verify_live {
             return self.whole_argmax(am, live.meta_at(pos), act);
         }
@@ -1036,11 +1227,11 @@ impl<'a> Step<'a> {
     ) -> Result<usize> {
         self.bind_attention(visit.layer)?;
         let xin = self.attention_prep(cur, blocks, msg, positions.len())?;
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         let first_readout = if self.draft_rows != 0 { Some(positions.start) } else { first_readout };
         let query_start = self.final_tail_start(visit, &positions, first_readout);
         let tokens = positions.end - query_start;
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         let first_readout = if self.draft_rows != 0 { Some(positions.start) } else { first_readout };
         let post_rows = self
             .native_final_post_rows(visit, &positions, first_readout)
@@ -1102,7 +1293,7 @@ impl<'a> Step<'a> {
                 ..Default::default()
             };
             self.go_in(KernelId::Argmax1, &am, (ARGMAX_PARTS, 1, 1), 1024, act.clone(), 0)?;
-            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
             if let Some(meta) = self.whole_meta {
                 return self.whole_argmax(am, meta, act);
             }
@@ -1138,7 +1329,7 @@ impl<'a> Step<'a> {
         let ar = self.ar;
         let fout = ar.rows(row..row + 1).start as u32 + ar.fout;
         self.mix_head(row..row + 1, states)?;
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         if self.draft_rows == 1 {
             self.draft_tap(3, fout)?;
         }
@@ -1149,7 +1340,7 @@ impl<'a> Step<'a> {
         let model = self.model;
         let ar = self.ar;
         self.device.project_policy(fout as usize)?;
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         if model.output.ty == inkspren_core::gguf::T_Q5_K {
             let head = &model.output;
             return self.go_in(
@@ -1166,6 +1357,36 @@ impl<'a> Step<'a> {
                     width: 1,
                 },
                 ((head.rows as usize).div_ceil(8), 1, 1),
+                128,
+                0..ar.allocation_words(),
+                0,
+            );
+        }
+        #[cfg(feature = "cuda")]
+        if self.prefill.is_fast()
+            && cuda_dp4a_enabled()
+            && model.output.ty == T_IQ4_XS
+            && model.output.k.is_multiple_of(256)
+            && fout.is_multiple_of(4)
+            && (model.output.off as u32).is_multiple_of(4)
+            && model.output.row_bytes.is_multiple_of(4)
+            && (model.output.k as usize / 32) * 10 <= TOPK * FF
+        {
+            let mut seg = Self::seg(&model.output, fout, ar.logits);
+            seg.in2_off = ar.act as i32;
+            let (args, blocks) = self.mv_args(&[seg], 0, 16);
+            self.go_in(
+                KernelId::QuantX8B1,
+                &args,
+                ((model.output.k as usize / 32).div_ceil(16), 1, 1),
+                128,
+                0..ar.allocation_words(),
+                0,
+            )?;
+            return self.go_in(
+                KernelId::MvIq4XsDp4aPreq,
+                &args,
+                (blocks, 1, 1),
                 128,
                 0..ar.allocation_words(),
                 0,
@@ -1199,7 +1420,7 @@ impl<'a> Step<'a> {
         threads: u32,
         act: Range<usize>,
     ) -> Result<()> {
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         if self.verifier_prefix != [0; 3] {
             return self.go_packed(
                 names[1],
@@ -1332,6 +1553,152 @@ impl<'a> Step<'a> {
         arenas: Range<usize>,
         tstride: u32,
     ) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if tokens == 1 && self.prefill.is_fast() && cuda_dp4a_enabled() {
+            let mut q8: ArrayVec<Seg, 12> = ArrayVec::new();
+            let mut iq4: ArrayVec<Seg, 12> = ArrayVec::new();
+            let mut q6k: ArrayVec<Seg, 12> = ArrayVec::new();
+            let mut q5k: ArrayVec<Seg, 12> = ArrayVec::new();
+            let mut q4k: ArrayVec<Seg, 12> = ArrayVec::new();
+            let mut bf16: ArrayVec<Seg, 12> = ArrayVec::new();
+            let mut other: ArrayVec<Seg, 12> = ArrayVec::new();
+            let mut dp4a_count = 0usize;
+            let act_limit = (TOPK * FF) as u32;
+            let act_end = self.ar.act + act_limit;
+            let disjoint_act = |off: u32, len: u32| off + len <= self.ar.act || off >= act_end;
+            let mut can_preq = true;
+            let mut unique_q: ArrayVec<Seg, 12> = ArrayVec::new();
+            let mut q_cursor = 0u32;
+            let mut push_dp4a = |dst: &mut ArrayVec<Seg, 12>, mut s: Seg| {
+                dp4a_count += 1;
+                if can_preq
+                    && disjoint_act(s.in_off, s.k)
+                    && disjoint_act(s.out_off, s.nrows)
+                    && (s.res_off < 0 || disjoint_act(s.res_off as u32, s.nrows))
+                {
+                    if let Some(slot) = unique_q
+                        .iter()
+                        .find(|u| u.in_off == s.in_off && u.k == s.k)
+                        .map(|u| u.in2_off)
+                    {
+                        s.in2_off = slot;
+                    } else {
+                        let words = (s.k / 32) * 10;
+                        if q_cursor + words <= act_limit {
+                            let slot = (self.ar.act + q_cursor) as i32;
+                            q_cursor += words;
+                            s.in2_off = slot;
+                            unique_q.push(s);
+                        } else {
+                            can_preq = false;
+                        }
+                    }
+                } else {
+                    can_preq = false;
+                }
+                dst.push(s);
+            };
+            for &s in segs {
+                if s.wtype == T_Q8_0
+                    && s.k.is_multiple_of(32)
+                    && s.in_off.is_multiple_of(4)
+                    && s.w_lo.is_multiple_of(2)
+                    && s.row_bytes.is_multiple_of(2)
+                {
+                    push_dp4a(&mut q8, s);
+                } else if s.wtype == T_IQ4_XS
+                    && s.k.is_multiple_of(256)
+                    && s.in_off.is_multiple_of(4)
+                    && s.w_lo.is_multiple_of(4)
+                    && s.row_bytes.is_multiple_of(4)
+                {
+                    push_dp4a(&mut iq4, s);
+                } else if s.wtype == T_Q6_K
+                    && s.k.is_multiple_of(256)
+                    && s.in_off.is_multiple_of(4)
+                    && s.w_lo.is_multiple_of(2)
+                    && s.row_bytes.is_multiple_of(2)
+                {
+                    push_dp4a(&mut q6k, s);
+                } else if s.wtype == T_Q5_K
+                    && s.k.is_multiple_of(256)
+                    && s.in_off.is_multiple_of(4)
+                    && s.w_lo.is_multiple_of(16)
+                    && s.row_bytes.is_multiple_of(16)
+                {
+                    push_dp4a(&mut q5k, s);
+                } else if s.wtype == T_Q4_K
+                    && s.k.is_multiple_of(256)
+                    && s.in_off.is_multiple_of(4)
+                    && s.w_lo.is_multiple_of(16)
+                    && s.row_bytes.is_multiple_of(16)
+                {
+                    push_dp4a(&mut q4k, s);
+                } else if s.wtype == T_BF16
+                    && s.k.is_multiple_of(8)
+                    && s.in_off.is_multiple_of(4)
+                    && s.w_lo.is_multiple_of(16)
+                    && s.row_bytes.is_multiple_of(16)
+                {
+                    bf16.push(s);
+                } else {
+                    other.push(s);
+                }
+            }
+            let use_preq = can_preq && dp4a_count > 0 && !unique_q.is_empty();
+            if use_preq {
+                let (qargs, _) = self.mv_args(&unique_q, tstride, 8);
+                let max_groups = unique_q.iter().map(|s| (s.k / 32) as usize).max().unwrap_or(0);
+                self.go_in(
+                    KernelId::QuantX8B1,
+                    &qargs,
+                    (max_groups.div_ceil(16), unique_q.len(), 1),
+                    128,
+                    arenas.clone(),
+                    0,
+                )?;
+            }
+            let (k_q8, q8_tile, k_iq4, k_q6k, k_q5k, k_q4k) = if use_preq {
+                let q8_rows: u32 = q8.iter().map(|s| s.nrows).sum();
+                let (kq, kt) = if q8_rows <= 256 {
+                    (KernelId::MvQ8Dp4aPreq1r, 1u32)
+                } else {
+                    (KernelId::MvQ8Dp4aPreq, 4u32)
+                };
+                (
+                    kq,
+                    kt,
+                    KernelId::MvIq4XsDp4aPreq,
+                    KernelId::MvQ6kDp4aPreq,
+                    KernelId::MvQ5kDp4aPreq,
+                    KernelId::MvQ4kDp4aPreq,
+                )
+            } else {
+                (
+                    KernelId::MvQ8Dp4a,
+                    8u32,
+                    KernelId::MvIq4XsDp4a,
+                    KernelId::MvQ6kDp4a,
+                    KernelId::MvQ5kDp4a,
+                    KernelId::MvQ4kDp4a,
+                )
+            };
+            for (kernel, row_tile, group) in [
+                (k_q8, q8_tile, &q8[..]),
+                (k_iq4, 16, &iq4[..]),
+                (k_q6k, 8, &q6k[..]),
+                (k_q5k, 8, &q5k[..]),
+                (k_q4k, 8, &q4k[..]),
+                (KernelId::MvBf161r, 1, &bf16[..]),
+                (KernelId::Mv, 8, &other[..]),
+            ] {
+                if !group.is_empty() {
+                    let (args, blocks) = self.mv_args(group, tstride, row_tile);
+                    self.go_in(kernel, &args, (blocks, 1, 1), 128, arenas.clone(), 0)?;
+                }
+            }
+            return Ok(());
+        }
         let (args, blocks) = self.mv_args(segs, tstride, 8);
         self.go_in(
             if tokens == 1 { KernelId::Mv } else { KernelId::MvFfnCtrl },
@@ -1362,6 +1729,9 @@ impl<'a> Step<'a> {
             kernel,
             &ArgPack::new(jobs),
             (jobs.len(), tokens, 1),
+            #[cfg(feature = "cuda")]
+            576,
+            #[cfg(not(feature = "cuda"))]
             192,
             arenas,
             0,
@@ -1553,7 +1923,7 @@ impl<'a> Step<'a> {
         let recordable = self.generation && self.device.can_record_decode(self.weight);
         #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
         let recordable = recordable && self.shared_history.is_none();
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         let recordable = recordable && self.whole_meta.is_none();
         let hit = recordable && self.device.decode_graphs().unwrap()[visit.slot].is_some();
         if hit {
@@ -1569,7 +1939,11 @@ impl<'a> Step<'a> {
             self.after_attention(pos, visit, (mid, output), blocks, msg.is_some(), va, pinned);
         if let Some((builder, _)) = self.recording.take() {
             let routed = submitted?;
-            assert_eq!(builder.node_count(), if msg.is_some() { 6 } else { 4 });
+            let expected = if msg.is_some() { 6 } else { 4 };
+            #[cfg(feature = "cuda")]
+            assert!(builder.node_count() >= expected);
+            #[cfg(not(feature = "cuda"))]
+            assert_eq!(builder.node_count(), expected);
             let graph = builder.finish(routed, va.next)?;
             let routed = graph.route;
             let graph = self.device.decode_graphs().unwrap()[visit.slot].insert(graph);
@@ -1608,18 +1982,18 @@ impl<'a> Step<'a> {
     }
 
     /// This step runs inside a patch-transaction verify trial.
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     fn patch_trial(&self) -> bool {
         self.verify_patch_eager || self.verify_live.is_some_and(|live| live.patch_transaction)
     }
 
-    #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+    #[cfg(not(all(any(feature = "rocm", feature = "cuda"), feature = "iq3")))]
     fn patch_trial(&self) -> bool {
         false
     }
 
     fn pre_attn_out_rows(&mut self, visit: Visit, base_off: u32, stride: u32, width: u32) -> Result<()> {
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         if self.patch_trial() {
             return self.device.scale_verify_heads(visit.layer, visit.slot, base_off, stride, width);
         }
@@ -1852,7 +2226,7 @@ impl<'a> Step<'a> {
         let act_end = self.ar.act + act_limit;
         let disjoint_act = |off: u32, len: u32| off + len <= self.ar.act || off >= act_end;
         let total_nrows: u32 = segs.iter().map(|s| s.nrows).sum();
-        let can_prequant = cfg!(feature = "rocm")
+        let can_prequant = cfg!(any(feature = "rocm", feature = "cuda"))
             && covered >= 64
             && total_nrows >= 512
             && segs.iter().all(|s| {
@@ -1938,8 +2312,9 @@ impl<'a> Step<'a> {
             mv,
             tokens: tokens as u32,
         };
-        let token_tile = if cfg!(feature = "rocm")
-            && matches!(kernel, KernelId::MvQ8Wmma | KernelId::MvQkWmma)
+        let token_tile = if (cfg!(feature = "rocm")
+            && matches!(kernel, KernelId::MvQ8Wmma | KernelId::MvQkWmma))
+            || (cfg!(feature = "cuda") && matches!(kernel, KernelId::MvQ8Wmma))
         {
             64
         } else {
@@ -2038,7 +2413,7 @@ impl<'a> Step<'a> {
         if !self.sliding && self.pager.is_some() {
             return self.paged_attention(visit.slot, self.attention_args(pos, visit), 1, 1);
         }
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         if let Some(meta) = self.whole_meta {
             return self.whole_attention(visit, meta);
         }
@@ -2221,9 +2596,9 @@ impl<'a> Step<'a> {
             self.pre_attn_out_rows(visit, base_off, arena_stride, tokens as u32)?;
         }
         let (mid, so) = self.attention_output_layout(visit, cur, blocks, va, pinned);
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         let no_prefix = self.verifier_prefix == [0; 3];
-        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+        #[cfg(not(all(any(feature = "rocm", feature = "cuda"), feature = "iq3")))]
         let no_prefix = true;
         let par_post = self.prefill.is_fast() && tokens >= 16 && no_prefix;
         let fused_post = self.prefill.is_fast()
@@ -2335,7 +2710,7 @@ impl<'a> Step<'a> {
             (remaining - 1) as u32 * arena_stride,
             arena_stride,
         );
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         if self.verify_live.is_some() {
             return self.verify_prepare_full(&args, arenas);
         }
@@ -2358,7 +2733,7 @@ impl<'a> Step<'a> {
         let tokens = positions.len();
         self.arena_index = 0;
         if !self.sliding && self.pager.is_some() {
-            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
             if let Some(cap) = &mut self.paged_capture {
                 return cap.cut(visit.slot, visit.layer, self.weight, remaining);
             }
@@ -2379,7 +2754,7 @@ impl<'a> Step<'a> {
             nsplit: [0; super::prefill::ATTENTION_PREFILL_WIDTH],
         };
         let swa = self.model.layers[visit.layer].swa;
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         if self.verify_live.is_some() {
             self.verify_attention(positions, visit, arenas.clone(), &args, swa, kv_prepared)?;
             return self.verify_combine(&args, tokens, arenas, swa);
@@ -2477,9 +2852,9 @@ impl<'a> Step<'a> {
             let max_splits = *combine.nsplit[..tokens].iter().max().unwrap() as usize;
             (tokens, max_splits, NKV)
         };
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         let par_kv = rocm_tensor && self.verifier_prefix == [0; 3];
-        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+        #[cfg(not(all(any(feature = "rocm", feature = "cuda"), feature = "iq3")))]
         let par_kv = rocm_tensor;
         if swa {
             debug_assert!(!kv_prepared && tokens <= args.attn.cap as usize);
@@ -2710,6 +3085,13 @@ impl<'a> Step<'a> {
                 norm_w: l.ffn_norm,
                 expert_x_off: self.ar.fin,
             };
+            #[cfg(feature = "cuda")]
+            if cuda_dp4a_enabled() {
+                self.go(KernelId::FfnNormRouterDp4a, &args, (NEXP, 1, 1), 128)?;
+            } else {
+                self.go(KernelId::FfnNormRouter, &args, (NEXP / 8, 1, 1), 128)?;
+            }
+            #[cfg(not(feature = "cuda"))]
             self.go(KernelId::FfnNormRouter, &args, (NEXP / 8, 1, 1), 128)?;
             args.expert_x_off
         } else {
@@ -2923,15 +3305,15 @@ impl<'a> Step<'a> {
         };
         let oldest = first_arena * stride;
         let first = *routed.at(0);
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         let trial = self.patch_trial();
-        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+        #[cfg(not(all(any(feature = "rocm", feature = "cuda"), feature = "iq3")))]
         let trial = false;
         // A grouped persona MoE down needs the unbundled post so its delta lands
         // on the reduced row before the post convolution reads it.
         let wsp_active = self.device.moe_hook_active(self.weight, slot, self.generation)
             || (trial && self.device.has_persona_moe(self.weight));
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         let wsp_active = if trial && self.device.implants.trial_writers_active(self.weight, slot) {
             // A firing trial writer needs the unbundled post-MoE path so its staging
             // runs; sensor-only visits keep the established grouped post arithmetic.
@@ -2939,9 +3321,9 @@ impl<'a> Step<'a> {
         } else {
             wsp_active
         };
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         let verifier_prefix = self.verifier_prefix;
-        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+        #[cfg(not(all(any(feature = "rocm", feature = "cuda"), feature = "iq3")))]
         let verifier_prefix = [0u32; 3];
         let bundle_multi = count >= 2
             && count <= 8
@@ -3000,7 +3382,7 @@ impl<'a> Step<'a> {
             trial,
             post_rows,
         )?;
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         if trial {
             self.device.stage_verify_sensors(
                 self.weight, slot, oldest + first.sel_off as usize, -(stride as i32), count,
@@ -3051,9 +3433,9 @@ impl<'a> Step<'a> {
         }
         self.arena_index = 0;
         let arenas = self.act_rows(args.token_count as usize).0;
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         let no_prefix = self.verifier_prefix == [0; 3];
-        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+        #[cfg(not(all(any(feature = "rocm", feature = "cuda"), feature = "iq3")))]
         let no_prefix = true;
         if self.prefill.is_fast() && args.token_count >= 16 && no_prefix {
             self.go_in(
@@ -3075,6 +3457,25 @@ impl<'a> Step<'a> {
         )
     }
 }
+
+#[cfg(all(feature = "cuda", feature = "iq3"))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VerifyIq4ArgmaxArgs {
+    weight: [u32; 2],
+    row_bytes: u32,
+    nrows: u32,
+    k: u32,
+    input: u32,
+    stride: u32,
+    q8_off: u32,
+    part_off: u32,
+    width: u32,
+}
+#[cfg(all(feature = "cuda", feature = "iq3"))]
+const _: () = assert!(std::mem::size_of::<VerifyIq4ArgmaxArgs>() == 40);
+#[cfg(all(feature = "cuda", feature = "iq3"))]
+unsafe impl Argument for VerifyIq4ArgmaxArgs {}
 
 fn full_tau(model: &RuntimeModel, pos: usize) -> f32 {
     1.0 + model.log_alpha * (((pos + 1) as f32 / model.log_floor).max(1.0)).ln()

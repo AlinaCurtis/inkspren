@@ -96,7 +96,17 @@ impl RoutedMmvq {
                 .arg(&linear_beta)
                 .arg(&beta.recip())
                 .arg(&linear_beta.recip())
-                .launch(grid(FF / 4, TOPK))?;
+                .launch(grid(
+                    #[cfg(feature = "cuda")]
+                    {
+                        FF / 16
+                    },
+                    #[cfg(not(feature = "cuda"))]
+                    {
+                        FF / 4
+                    },
+                    TOPK,
+                ))?;
         }
         Ok(())
     }
@@ -157,7 +167,13 @@ impl RoutedMmvq {
                 .arg(cs)
                 .arg(&post)
                 .launch(LaunchConfig {
+                    #[cfg(feature = "cuda")]
+                    grid_dim: ((E / 2) as u32, 1, 1),
+                    #[cfg(not(feature = "cuda"))]
                     grid_dim: (E as u32, 1, 1),
+                    #[cfg(feature = "cuda")]
+                    block_dim: ((TOPK * (FF / GROUP_COLS)) as u32, 1, 1),
+                    #[cfg(not(feature = "cuda"))]
                     block_dim: (TOPK as u32 * 32, 1, 1),
                     shared_mem_bytes: 0,
                 })?;
@@ -462,6 +478,24 @@ mod tests {
 
     fn down_row(bytes: &[u8], q: &[Group], ty: usize) -> f64 {
         let mut sum = 0.0;
+        if ty == 2 {
+            for g in 0..q.len() / 2 {
+                let b = &bytes[g * 18..(g + 1) * 18];
+                let d = half(b);
+                for sub in 0..2 {
+                    let rhs = &q[g * 2 + sub];
+                    let dot: i32 = (0..32)
+                        .map(|i| {
+                            let j = sub * 32 + i;
+                            let lv = (((b[2 + j / 4] >> (2 * (j % 4))) & 3) as i32) - 1;
+                            lv * rhs.q[i]
+                        })
+                        .sum();
+                    sum += f64::from(dot) * d * from_half(rhs.ds as u16);
+                }
+            }
+            return sum;
+        }
         for (g, rhs) in q.iter().enumerate() {
             if ty == 1 {
                 let b = &bytes[g * 18..g * 18 + 18];
@@ -737,6 +771,128 @@ mod tests {
                         .map(f32::to_bits),
                     [h1.to_bits(), h2.to_bits(), sum.to_bits()]
                 );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an exclusive supported GPU lease"]
+    fn grouped_down_oracle_on_device() -> Result<()> {
+        let ctx = crate::driver::new_context(crate::driver::device_ordinal()?)?;
+        crate::driver::validate_device(&ctx)?;
+        let stream = ctx.default_stream();
+        let mut op = RoutedMmvq::new(&stream)?;
+        // Cover tile counts 1, 2, 3, and 4 across multiple tokens and experts.
+        // Experts:
+        //   0 -> 4 assignments (tile count 4)
+        //   1 -> 3 assignments (tile count 3)
+        //   2 -> 2 assignments (tile count 2)
+        //   3 -> 1 assignment  (tile count 1)
+        //   4..8 -> 2..4 assignments across tokens=2..4
+        let n_experts = 8usize;
+        let sample_rows = [0, 1, 17, E / 2, E - 1];
+        for tokens in [2usize, 3, 4] {
+            let assignments = tokens * TOPK;
+            let mut perm = Vec::with_capacity(assignments);
+            let mut tiles_u32 = Vec::<u32>::new();
+            let mut expert_buckets: Vec<Vec<u32>> = vec![Vec::new(); n_experts];
+            for tok in 0..tokens {
+                for slot in 0..TOPK {
+                    let a = (tok * TOPK + slot) as u32;
+                    let ex = match tok {
+                        0 => slot,                 // 0..7
+                        1 => [0, 1, 2, 0, 1, 4, 5, 6][slot],
+                        2 => [0, 1, 0, 2, 4, 5, 6, 7][slot],
+                        _ => [0, 1, 4, 5, 6, 7, 2, 0][slot],
+                    };
+                    expert_buckets[ex].push(a);
+                }
+            }
+            let mut tile_count_val = 0u32;
+            for (ex, list) in expert_buckets.iter().enumerate() {
+                let first = perm.len() as u32;
+                perm.extend_from_slice(list);
+                for chunk in list.chunks(4).enumerate() {
+                    let (ci, c) = chunk;
+                    tiles_u32.push(ex as u32);
+                    tiles_u32.push(first + (ci * 4) as u32);
+                    tiles_u32.push(c.len() as u32);
+                    tile_count_val += 1;
+                }
+            }
+            let dev_perm = stream.clone_htod(&perm)?;
+            let dev_tiles = stream.clone_htod(&tiles_u32)?;
+            let dev_count = stream.clone_htod(&[tile_count_val])?;
+            let input: Vec<f32> = (0..assignments * FF)
+                .map(|i| (((i * 19 + i / FF * 7) % 263) as f32 - 131.0) / 16384.0)
+                .collect();
+            let q = quantize(&input);
+            let act = stream.clone_htod(&input)?;
+            let mut out = stream.alloc_zeros(assignments * E)?;
+            for ty in 0..3 {
+                let (block, rb) = match ty {
+                    0 => (36usize, 648usize),
+                    1 => (18usize, 648usize),
+                    _ => (18usize, 324usize),
+                };
+                let mut data = vec![0u8; n_experts * E * rb];
+                for id in 0..n_experts {
+                    for &r in &sample_rows {
+                        let p = (id * E + r) * rb;
+                        pattern(&mut data[p..p + rb], block, r, id, ty == 0);
+                    }
+                }
+                let dev = stream.clone_htod(&data)?;
+                let stack = dev.device_ptr(&stream).0 as u64;
+                // Build an indirect ExpertAddress table too ([gu=0, down=stack + id*expert_bytes]).
+                let expert_bytes = E * rb;
+                let mut addrs = Vec::with_capacity(n_experts * 2);
+                for id in 0..n_experts {
+                    addrs.push(0u64);
+                    addrs.push(stack + (id * expert_bytes) as u64);
+                }
+            let dev_table = stream.clone_htod(&addrs)?;
+            let table = dev_table.device_ptr(&stream).0 as u64;
+            for &use_table in &[false, true] {
+                    stream.memset_zeros(&mut out)?;
+                    unsafe {
+                        op.grouped_down(
+                            ty,
+                            MmvqWeights {
+                                stack,
+                                table: if use_table { table } else { 0 },
+                                scale: 0,
+                            },
+                            assignments,
+                            tile_count_val as usize,
+                            &act,
+                            &mut out,
+                            &dev_perm,
+                            &dev_tiles,
+                            &dev_count,
+                        )?;
+                    }
+                    let observed = stream.clone_dtoh(&out)?;
+                    for (ex, list) in expert_buckets.iter().enumerate() {
+                        for &a in list {
+                            let slot = a as usize;
+                            for &r in &sample_rows {
+                                let p = (ex * E + r) * rb;
+                                let expected = down_row(
+                                    &data[p..p + rb],
+                                    &q[slot * (FF / 32)..(slot + 1) * (FF / 32)],
+                                    ty,
+                                );
+                                let seen = f64::from(observed[slot * E + r]);
+                                assert!(
+                                    (seen - expected).abs() <= 3e-6 + expected.abs() * 3e-5,
+                                    "grouped_down ty={ty} tokens={tokens} table={use_table} ex={ex} asgn={slot} row={r}: {seen} != {expected}"
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
         Ok(())

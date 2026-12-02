@@ -329,6 +329,8 @@ unsafe impl crate::driver::DeviceRepr for ArgPack {}
 // ArgPack contains only bytes, so zero is a valid initialized value.
 #[cfg(all(feature = "rocm", feature = "iq3"))]
 unsafe impl rocmrc::ValidAsZeroBits for ArgPack {}
+#[cfg(all(feature = "cuda", feature = "iq3"))]
+unsafe impl crate::driver::ValidAsZeroBits for ArgPack {}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -358,7 +360,7 @@ arguments!(EmbedBatchArgs:24, AttnPostArgs:24, AttnPostParArgs:28, CombineChunkA
 arguments!(SharedAttentionArgs:152);
 
 impl ArgPack {
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(crate) fn with_prefix<T: Argument>(arg: &T, prefix: [u32; 3]) -> Self {
         assert!(size_of::<T>() <= 1008);
         let mut pack = Self::new(std::slice::from_ref(arg));
@@ -368,7 +370,7 @@ impl ArgPack {
         pack
     }
 
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(crate) fn with_verify<T: Argument>(arg: &T, meta: [u32; 2], ring: bool, prefix: [u32; 3]) -> Self {
         assert!(size_of::<T>() <= 984);
         let mut pack = Self::with_prefix(arg, prefix);

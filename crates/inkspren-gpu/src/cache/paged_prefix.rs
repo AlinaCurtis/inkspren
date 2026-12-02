@@ -19,21 +19,21 @@ pub(crate) struct CheckpointShape {
 pub(crate) struct Checkpoint {
     dense: PrefixState,
     pages: Box<[u16]>,
-    #[cfg(feature = "rocm")]
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
     wht: Option<crate::cache::pager::wht::WhtSnapshot>,
 }
 
 impl Checkpoint {
     pub(crate) fn bytes(&self) -> usize {
-        #[cfg(feature = "rocm")]
+        #[cfg(any(feature = "rocm", feature = "cuda"))]
         let wht_bytes = self.wht.as_ref().map_or(0, |w| w.bytes());
-        #[cfg(not(feature = "rocm"))]
+        #[cfg(not(any(feature = "rocm", feature = "cuda")))]
         let wht_bytes = 0;
         self.dense.bytes() + size_of_val(&*self.pages) + wht_bytes
     }
 
     pub(crate) fn write_parked(&self, out: &mut PageBacking) -> io::Result<()> {
-        #[cfg(feature = "rocm")]
+        #[cfg(any(feature = "rocm", feature = "cuda"))]
         if self.wht.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -70,18 +70,18 @@ impl Engine {
         if self.device.implants.prefill_mutates_signal_state() {
             return false;
         }
-        #[cfg(feature = "rocm")]
+        #[cfg(any(feature = "rocm", feature = "cuda"))]
         {
             true
         }
-        #[cfg(not(feature = "rocm"))]
+        #[cfg(not(any(feature = "rocm", feature = "cuda")))]
         {
             self.pager.as_ref().is_none_or(|pager| pager.wht.is_none())
         }
     }
 
     pub(crate) fn checkpoint_size(&self, pos: usize) -> usize {
-        #[cfg(feature = "rocm")]
+        #[cfg(any(feature = "rocm", feature = "cuda"))]
         if let Some(pool) = self.pager.as_ref().and_then(|p| p.wht.as_ref()) {
             let dense_rows = self.snapshot_dense_rows(pos).unwrap_or(0);
             let shape = self.device.prefix_shape_at(&self.cache, pos, dense_rows);
@@ -99,7 +99,7 @@ impl Engine {
         if !self.can_capture_checkpoint() {
             return Ok(None);
         }
-        #[cfg(feature = "rocm")]
+        #[cfg(any(feature = "rocm", feature = "cuda"))]
         if let Some(pool) = self.pager.as_ref().and_then(|p| p.wht.as_ref()) {
             let Some(dense_rows) = self.snapshot_dense_rows(pos) else {
                 return Ok(None);
@@ -166,7 +166,7 @@ impl Engine {
             Checkpoint {
                 dense,
                 pages,
-                #[cfg(feature = "rocm")]
+                #[cfg(any(feature = "rocm", feature = "cuda"))]
                 wht: None,
             },
         )))
@@ -176,12 +176,12 @@ impl Engine {
         let policy = self.pager_policy;
         let shape = &checkpoint.dense;
         if checkpoint.has_wht {
-            #[cfg(feature = "rocm")]
+            #[cfg(any(feature = "rocm", feature = "cuda"))]
             return !self.device.implants.prefill_mutates_signal_state()
                 && shape.encoding() == self.cache.encoding()
                 && shape.pos <= self.position_limit()
                 && !policy.contiguous_only;
-            #[cfg(not(feature = "rocm"))]
+            #[cfg(not(any(feature = "rocm", feature = "cuda")))]
             return false;
         }
         !self.device.implants.prefill_mutates_signal_state()
@@ -204,7 +204,7 @@ impl Engine {
         if !self.checkpoint_compatible(checkpoint) {
             return Ok(Restored::Incompatible);
         }
-        #[cfg(feature = "rocm")]
+        #[cfg(any(feature = "rocm", feature = "cuda"))]
         if checkpoint.has_wht {
             let Restore::Ram(state) = source else {
                 return Ok(Restored::Unreadable);

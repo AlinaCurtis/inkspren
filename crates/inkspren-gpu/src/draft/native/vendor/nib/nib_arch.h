@@ -15,9 +15,42 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
 #include <string>
+
+#if defined(INK_CUDA_DRAFT) || defined(__CUDACC__)
+#  include <cuda_fp16.h>
+#  include <cuda_runtime.h>
+#  define hipError_t                    cudaError_t
+#  define hipSuccess                    cudaSuccess
+#  define hipGetErrorString             cudaGetErrorString
+#  define hipGetLastError               cudaGetLastError
+#  define hipStream_t                   cudaStream_t
+#  define hipStreamSynchronize          cudaStreamSynchronize
+#  define hipStreamBeginCapture         cudaStreamBeginCapture
+#  define hipStreamEndCapture           cudaStreamEndCapture
+#  define hipStreamCaptureModeThreadLocal cudaStreamCaptureModeThreadLocal
+#  define hipMalloc                     cudaMalloc
+#  define hipFree                       cudaFree
+#  define hipHostMalloc                 cudaMallocHost
+#  define hipHostFree                   cudaFreeHost
+#  define hipMemsetAsync                cudaMemsetAsync
+#  define hipMemcpy                     cudaMemcpy
+#  define hipMemcpyAsync                cudaMemcpyAsync
+#  define hipMemcpyHostToDevice         cudaMemcpyHostToDevice
+#  define hipMemcpyDeviceToHost         cudaMemcpyDeviceToHost
+#  define hipMemcpyDeviceToDevice       cudaMemcpyDeviceToDevice
+#  define hipGraph_t                    cudaGraph_t
+#  define hipGraphExec_t                cudaGraphExec_t
+#  define hipGraphDestroy               cudaGraphDestroy
+#  define hipGraphExecDestroy           cudaGraphExecDestroy
+#  define hipGraphLaunch                cudaGraphLaunch
+#  define hipGetDevice                  cudaGetDevice
+#  define hipGetDeviceProperties        cudaGetDeviceProperties
+#  define hipDeviceProp_t               cudaDeviceProp
+#else
+#  include <hip/hip_fp16.h>
+#  include <hip/hip_runtime.h>
+#endif
 
 // ----------------------------------------------------------------------------
 // Compile-time target architecture classification (device pass)
@@ -38,7 +71,7 @@
 
 #define NIB_ARCH_RDNA (NIB_ARCH_RDNA3 || NIB_ARCH_RDNA4)
 
-#if defined(__HIP_DEVICE_COMPILE__) && !NIB_ARCH_RDNA
+#if defined(__HIP_DEVICE_COMPILE__) && !NIB_ARCH_RDNA && !defined(__CUDACC__)
 #  error "Nib device kernels require AMD RDNA3/3.5 (gfx1100-gfx1103, gfx1150-gfx1151) or RDNA4 (gfx1200-gfx1201)."
 #endif
 
@@ -86,6 +119,14 @@ inline const NibDeviceInfo & nib_device_info(int dev = -1) {
         if (hipGetDeviceProperties(&prop, dev) == hipSuccess) {
             std::snprintf(info.name, sizeof(info.name), "%s", prop.name);
 
+            info.mp_count = (prop.multiProcessorCount > 0) ? prop.multiProcessorCount : 48;
+            info.warp_size = (prop.warpSize > 0) ? prop.warpSize : 32;
+            info.total_vram_bytes = prop.totalGlobalMem;
+
+#if defined(INK_CUDA_DRAFT) || defined(__CUDACC__)
+            std::snprintf(info.gcn_arch, sizeof(info.gcn_arch), "sm_%d%d", prop.major, prop.minor);
+            std::strcpy(info.arch_family, "CUDA");
+#else
             // Copy gcnArchName up to first ':' (strip :sramecc- / :xnack- feature tags)
             size_t len = 0;
             while (len + 1 < sizeof(info.gcn_arch) &&
@@ -96,10 +137,6 @@ inline const NibDeviceInfo & nib_device_info(int dev = -1) {
             }
             info.gcn_arch[len] = '\0';
 
-            info.mp_count = (prop.multiProcessorCount > 0) ? prop.multiProcessorCount : 48;
-            info.warp_size = (prop.warpSize > 0) ? prop.warpSize : 32;
-            info.total_vram_bytes = prop.totalGlobalMem;
-
             if (std::strncmp(info.gcn_arch, "gfx12", 5) == 0) {
                 info.is_rdna4 = true;
                 std::strcpy(info.arch_family, "RDNA4");
@@ -109,6 +146,7 @@ inline const NibDeviceInfo & nib_device_info(int dev = -1) {
             } else {
                 std::strcpy(info.arch_family, "AMD GPU");
             }
+#endif
         } else {
             (void)hipGetLastError();
             std::strcpy(info.name, "AMD Radeon GPU");
@@ -180,10 +218,91 @@ inline bool nib_check_runtime_device(const char * compiled_targets, bool verbose
     return true;
 }
 
+inline hipError_t nib_graph_instantiate(hipGraphExec_t * exec, hipGraph_t graph) {
+#if defined(INK_CUDA_DRAFT) || defined(__CUDACC__)
+    return cudaGraphInstantiate(exec, graph, 0);
+#else
+    return hipGraphInstantiate(exec, graph, nullptr, nullptr, 0);
+#endif
+}
+
+template <typename To, typename From>
+__device__ __host__ __forceinline__ To nib_bit_cast(const From & src) {
+    static_assert(sizeof(To) == sizeof(From), "nib_bit_cast size mismatch");
+    To dst;
+    std::memcpy(&dst, &src, sizeof(To));
+    return dst;
+}
+
+#ifdef __CUDACC__
+template <typename T>
+__device__ __forceinline__ T nib_shfl_xor(T v, int lane_mask, int width = 32) {
+    return __shfl_xor_sync(0xffffffffu, v, lane_mask, width);
+}
+
+__device__ __forceinline__ uint64_t nib_ballot(int pred) {
+    return (uint64_t)__ballot_sync(0xffffffffu, pred);
+}
+
+__device__ __forceinline__ float nib_fdot2(__half2 a, __half2 b, float c) {
+    const float2 fa = __half22float2(a);
+    const float2 fb = __half22float2(b);
+    return fmaf(fa.x, fb.x, fmaf(fa.y, fb.y, c));
+}
+
+__device__ __forceinline__ void nib_q8_word_to_h2(uint32_t w, __half2 & h01, __half2 & h23) {
+    const uint32_t u = w ^ 0x80808080u;
+    const __half2 b = nib_bit_cast<__half2>(0x64806480u);
+    h01 = __hsub2(nib_bit_cast<__half2>(__byte_perm(u, 0x64646464u, 0x4140u)), b);
+    h23 = __hsub2(nib_bit_cast<__half2>(__byte_perm(u, 0x64646464u, 0x4342u)), b);
+}
+#elif defined(__HIPCC__)
+template <typename T>
+__device__ __forceinline__ T nib_shfl_xor(T v, int lane_mask, int width = 32) {
+    return __shfl_xor(v, lane_mask, width);
+}
+
+__device__ __forceinline__ uint64_t nib_ballot(int pred) {
+    return (uint64_t)__ballot(pred);
+}
+
+__device__ __forceinline__ float nib_fdot2(__half2 a, __half2 b, float c) {
+    return __builtin_amdgcn_fdot2(a, b, c, false);
+}
+
+__device__ __forceinline__ void nib_q8_word_to_h2(uint32_t w, __half2 & h01, __half2 & h23) {
+    const uint32_t u = w ^ 0x80808080u;
+    const __half2 b = __builtin_bit_cast(__half2, 0x64806480u);
+    h01 = __hsub2(__builtin_bit_cast(__half2, __builtin_amdgcn_perm(0x64646464u, u, 0x04010400u)), b);
+    h23 = __hsub2(__builtin_bit_cast(__half2, __builtin_amdgcn_perm(0x64646464u, u, 0x04030402u)), b);
+}
+#endif
+
+static constexpr uint32_t NIB_IQ4XS_GGML_TYPE = 23u;
+
+#if defined(__HIPCC__) || defined(__CUDACC__)
+static __device__ __forceinline__ float nib_iq4xs_elem(const uint8_t * blk, int in_blk) {
+    static constexpr int8_t lut[16] = {
+        -127, -104, -83, -65, -49, -35, -22, -10,
+           1,   13,  25,  38,  53,  69,  89, 113
+    };
+    const uint16_t d_bits = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+    const float d = __half2float(__ushort_as_half(d_bits));
+    const uint16_t sh = (uint16_t)blk[2] | ((uint16_t)blk[3] << 8);
+    const int group = in_blk >> 5;
+    const uint32_t lo = (blk[4 + (group >> 1)] >> (4 * (group & 1))) & 15u;
+    const uint32_t hi = (sh >> (2 * group)) & 3u;
+    const float scale = d * float(int(lo | (hi << 4)) - 32);
+    const uint32_t q = blk[8 + group * 16 + (in_blk & 15)];
+    const uint32_t code = (q >> (4 * ((in_blk >> 4) & 1))) & 15u;
+    return scale * float(lut[code]);
+}
+#endif
+
 // ============================================================================
 // Device-side ISA & WMMA primitives (HIP compilation only)
 // ============================================================================
-#ifdef __HIPCC__
+#if defined(__HIPCC__) && !defined(INK_CUDA_DRAFT) && !defined(__CUDACC__)
 
 // ----------------------------------------------------------------------------
 // 1. Cross-workgroup memory ordering & cache coherence (RDNA3 & RDNA4)
@@ -408,6 +527,6 @@ inline bool nib_grid_coresident(const void * kernel_ptr, int block_threads, int 
     return eff * nib_device_mp_count(dev) >= grid_blocks;
 }
 
-#endif // __HIPCC__
+#endif // __HIPCC__ && !INK_CUDA_DRAFT && !__CUDACC__
 
 } // namespace inkling

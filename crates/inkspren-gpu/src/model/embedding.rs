@@ -48,7 +48,7 @@ impl EmbeddingStage {
         };
         Ok(Self {
             scalar: pinned(row_bytes.next_multiple_of(4)
-                + if cfg!(all(feature = "rocm", feature = "iq3")) { 32 } else { 0 })?,
+                + if cfg!(all(any(feature = "rocm", feature = "cuda"), feature = "iq3")) { 32 } else { 0 })?,
             batch: pinned(batch_bytes)?,
             tile: tile()?,
         })
@@ -77,7 +77,7 @@ impl EmbeddingStage {
         self.upload_inner(stream, model, ids, &[]).map(|_| ())
     }
 
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(crate) fn upload_step(
         &mut self,
         stream: &Arc<Stream>,

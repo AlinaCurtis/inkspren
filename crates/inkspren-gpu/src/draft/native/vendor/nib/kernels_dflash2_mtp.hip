@@ -43,7 +43,11 @@ static constexpr float DF2_KQ_SCALE   = 0.08838834764831845f; // 1/sqrt(128)
 static constexpr float DF2_SOFTCAP    = 30.0f;
 static constexpr float DF2_INV_SCAP   = 1.0f / 30.0f;
 
+#ifdef __CUDACC__
+typedef int4 v4i_df2;
+#else
 typedef int v4i_df2 __attribute__((ext_vector_type(4)));
+#endif
 
 // ---------------------------------------------------------------------------
 // BF16 / reduction / argmax helpers
@@ -67,21 +71,21 @@ static __device__ __forceinline__ float df2_bfr(float x) {
 
 static __device__ __forceinline__ float df2_warp_sum(float v) {
     #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
+    for (int o = 16; o > 0; o >>= 1) v += nib_shfl_xor(v, o, 32);
     return v;
 }
 
 static __device__ __forceinline__ float df2_warp_max(float v) {
     #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor(v, o, 32));
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, nib_shfl_xor(v, o, 32));
     return v;
 }
 
 static __device__ __forceinline__ uint64_t df2_warp_max_u64(uint64_t v) {
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        const uint32_t lo = __shfl_xor((uint32_t)v, o, 32);
-        const uint32_t hi = __shfl_xor((uint32_t)(v >> 32), o, 32);
+        const uint32_t lo = nib_shfl_xor((uint32_t)v, o, 32);
+        const uint32_t hi = nib_shfl_xor((uint32_t)(v >> 32), o, 32);
         const uint64_t other = ((uint64_t)hi << 32) | (uint64_t)lo;
         if (other > v) v = other;
     }
@@ -150,10 +154,16 @@ static __device__ __forceinline__ float df2_rms_scale(const float (&x)[8], Df2Sc
 
 // Exact unbiased int8 -> half2 unpack (hoisted once across all m output rows).
 static __device__ __forceinline__ void df2_q8_word_to_h2(uint32_t w, __half2 & h01, __half2 & h23) {
-    const uint32_t u = w ^ 0x80808080u;
-    const __half2  b = __builtin_bit_cast(__half2, 0x64806480u);
-    h01 = __hsub2(__builtin_bit_cast(__half2, __builtin_amdgcn_perm(0x64646464u, u, 0x04010400u)), b);
-    h23 = __hsub2(__builtin_bit_cast(__half2, __builtin_amdgcn_perm(0x64646464u, u, 0x04030402u)), b);
+    nib_q8_word_to_h2(w, h01, h23);
+}
+
+static __device__ __forceinline__ void df2_load_iq4xs_8(const uint8_t * packed, int c, float (&v)[8]) {
+    const uint8_t * blk = packed + (c >> 8) * 136;
+    const int base = c & 255;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        v[j] = nib_iq4xs_elem(blk, base + j);
+    }
 }
 
 static __device__ __forceinline__ void df2_load_q4k_8(const uint8_t * packed, int c, float (&v)[8]) {
@@ -218,12 +228,14 @@ void launch_dflash2_repack_q8(const uint16_t * bf16, int rows, int K,
 static __global__ __launch_bounds__(DF2_ROW_TH) void df2_precompute_mask_embed_kernel(
         const int8_t * __restrict__ emb_q, const __half * __restrict__ emb_d,
         const float * __restrict__ tok_norm, int32_t mask_token_id,
-        uint16_t * __restrict__ mask_embed_out, const uint8_t * __restrict__ packed) {
+        uint16_t * __restrict__ mask_embed_out, const uint8_t * __restrict__ packed,
+        uint32_t packed_type) {
     __shared__ Df2Scratch sc;
     const int c = 8 * threadIdx.x;
     float v[8];
     if (packed != nullptr) {
-        df2_load_q4k_8(packed, c, v);
+        if (packed_type == NIB_IQ4XS_GGML_TYPE) df2_load_iq4xs_8(packed, c, v);
+        else df2_load_q4k_8(packed, c, v);
     } else {
         const int nb = DF2_H >> 5;
         const int b = c >> 5;
@@ -246,7 +258,8 @@ void launch_dflash2_precompute_mask_embed(const SoaQ8Matrix & tok_embd,
                                           uint16_t * mask_embed_out,
                                           hipStream_t stream) {
     df2_precompute_mask_embed_kernel<<<1, DF2_ROW_TH, 0, stream>>>(
-        tok_embd.qs, tok_embd.d, tok_norm, mask_token_id, mask_embed_out, tok_embd.packed);
+        tok_embd.qs, tok_embd.d, tok_norm, mask_token_id, mask_embed_out,
+        tok_embd.packed, tok_embd.packed_type);
 }
 
 // ---------------------------------------------------------------------------
@@ -315,10 +328,17 @@ static __global__ __launch_bounds__(NW * 32) void df2_gemv_q8_kernel(
             const v4i_df2 * wp = reinterpret_cast<const v4i_df2 *>(wr + (size_t)kb * 32);
             const v4i_df2 w0 = wp[0];
             const v4i_df2 w1 = wp[1];
+#ifdef __CUDACC__
+            const uint32_t qw[8] = {
+                (uint32_t)w0.x, (uint32_t)w0.y, (uint32_t)w0.z, (uint32_t)w0.w,
+                (uint32_t)w1.x, (uint32_t)w1.y, (uint32_t)w1.z, (uint32_t)w1.w,
+            };
+#else
             const uint32_t qw[8] = {
                 (uint32_t)w0[0], (uint32_t)w0[1], (uint32_t)w0[2], (uint32_t)w0[3],
                 (uint32_t)w1[0], (uint32_t)w1[1], (uint32_t)w1[2], (uint32_t)w1[3],
             };
+#endif
 
             float p[ACC_N];
             #pragma unroll
@@ -333,15 +353,15 @@ static __global__ __launch_bounds__(NW * 32) void df2_gemv_q8_kernel(
                     #pragma unroll
                     for (int r = 0; r < M_STATIC; ++r) {
                         const uint2 xv = *reinterpret_cast<const uint2 *>(&s_x[r][loff]);
-                        p[r] = __builtin_amdgcn_fdot2(h01, __builtin_bit_cast(__half2, xv.x), p[r], false);
-                        p[r] = __builtin_amdgcn_fdot2(h23, __builtin_bit_cast(__half2, xv.y), p[r], false);
+                        p[r] = nib_fdot2(h01, nib_bit_cast<__half2>(xv.x), p[r]);
+                        p[r] = nib_fdot2(h23, nib_bit_cast<__half2>(xv.y), p[r]);
                     }
                 } else {
                     #pragma unroll 1
                     for (int r = 0; r < m; ++r) {
                         const uint2 xv = *reinterpret_cast<const uint2 *>(&s_x[r][loff]);
-                        p[r] = __builtin_amdgcn_fdot2(h01, __builtin_bit_cast(__half2, xv.x), p[r], false);
-                        p[r] = __builtin_amdgcn_fdot2(h23, __builtin_bit_cast(__half2, xv.y), p[r], false);
+                        p[r] = nib_fdot2(h01, nib_bit_cast<__half2>(xv.x), p[r]);
+                        p[r] = nib_fdot2(h23, nib_bit_cast<__half2>(xv.y), p[r]);
                     }
                 }
             }
@@ -361,18 +381,18 @@ static __global__ __launch_bounds__(NW * 32) void df2_gemv_q8_kernel(
             #pragma unroll
             for (int r = 0; r < M_STATIC; ++r) {
                 float v = acc[r];
-                v += __shfl_xor(v, 4, LPR);
-                v += __shfl_xor(v, 2, LPR);
-                v += __shfl_xor(v, 1, LPR);
+                v += nib_shfl_xor(v, 4, LPR);
+                v += nib_shfl_xor(v, 2, LPR);
+                v += nib_shfl_xor(v, 1, LPR);
                 if (l == 0) y[(size_t)r * ystride + out_row] = v;
             }
         } else {
             #pragma unroll 1
             for (int r = 0; r < m; ++r) {
                 float v = acc[r];
-                v += __shfl_xor(v, 4, LPR);
-                v += __shfl_xor(v, 2, LPR);
-                v += __shfl_xor(v, 1, LPR);
+                v += nib_shfl_xor(v, 4, LPR);
+                v += nib_shfl_xor(v, 2, LPR);
+                v += nib_shfl_xor(v, 1, LPR);
                 if (l == 0) y[(size_t)r * ystride + out_row] = v;
             }
         }
@@ -494,7 +514,8 @@ static __global__ __launch_bounds__(DF2_ROW_TH) void df2_embed_block_kernel(
         const float * __restrict__ tok_norm, const uint16_t * __restrict__ mask_embed,
         const uint16_t * __restrict__ in_norm, int anchor,
         uint16_t * __restrict__ res, uint16_t * __restrict__ xn,
-        const DFlash2DraftParams * __restrict__ dp, const uint8_t * __restrict__ packed) {
+        const DFlash2DraftParams * __restrict__ dp, const uint8_t * __restrict__ packed,
+        uint32_t packed_type) {
     __shared__ Df2Scratch sc;
     if (dp != nullptr) anchor = dp->anchor;
     const int r = blockIdx.x;
@@ -503,7 +524,8 @@ static __global__ __launch_bounds__(DF2_ROW_TH) void df2_embed_block_kernel(
     if (r == 0) {
         float v[8];
         if (packed != nullptr) {
-            df2_load_q4k_8(packed, c, v);
+            if (packed_type == NIB_IQ4XS_GGML_TYPE) df2_load_iq4xs_8(packed, c, v);
+            else df2_load_q4k_8(packed, c, v);
         } else {
             const int nb = DF2_H >> 5;
             const int b = c >> 5;
@@ -535,7 +557,8 @@ void launch_dflash2_embed_block(const SoaQ8Matrix & tok_embd, const float * tok_
                                 int anchor, uint16_t * res, uint16_t * xn,
                                 hipStream_t stream, const DFlash2DraftParams * dp) {
     df2_embed_block_kernel<<<DF2_BLOCK, DF2_ROW_TH, 0, stream>>>(
-        tok_embd.qs, tok_embd.d, tok_norm, mask_embed, in_norm, anchor, res, xn, dp, tok_embd.packed);
+        tok_embd.qs, tok_embd.d, tok_norm, mask_embed, in_norm, anchor, res, xn, dp,
+        tok_embd.packed, tok_embd.packed_type);
 }
 
 // ---------------------------------------------------------------------------
@@ -595,7 +618,7 @@ static __global__ __launch_bounds__(256) void df2_q5k_lm_head_m7_kernel(
                 const uint8_t * blk = packed_head + (size_t)row * DF2_Q5K_ROW_BYTES + (size_t)ib * DF2_Q5K_BLK_BYTES;
                 uint4 hdr;
                 __builtin_memcpy(&hdr, blk, 16);
-                const float2 dd = __half22float2(__builtin_bit_cast(__half2, hdr.x));
+                const float2 dd = __half22float2(nib_bit_cast<__half2>(hdr.x));
                 const uint32_t y_lo = (hdr.y >> shift) & 0xFFu;
                 const uint32_t y_hi = (hdr.y >> (shift + 8u)) & 0xFFu;
                 const uint32_t z_lo = (hdr.z >> shift) & 0xFFu;
@@ -636,10 +659,10 @@ static __global__ __launch_bounds__(256) void df2_q5k_lm_head_m7_kernel(
                     const uint2 xl = *reinterpret_cast<const uint2 *>(&s_x[r][x_lo_off]);
                     const uint2 xh = *reinterpret_cast<const uint2 *>(&s_x[r][x_hi_off]);
                     float a = acc[rr][r];
-                    a = __builtin_amdgcn_fdot2(wl01, __builtin_bit_cast(__half2, xl.x), a, false);
-                    a = __builtin_amdgcn_fdot2(wl23, __builtin_bit_cast(__half2, xl.y), a, false);
-                    a = __builtin_amdgcn_fdot2(wh01, __builtin_bit_cast(__half2, xh.x), a, false);
-                    a = __builtin_amdgcn_fdot2(wh23, __builtin_bit_cast(__half2, xh.y), a, false);
+                    a = nib_fdot2(wl01, nib_bit_cast<__half2>(xl.x), a);
+                    a = nib_fdot2(wl23, nib_bit_cast<__half2>(xl.y), a);
+                    a = nib_fdot2(wh01, nib_bit_cast<__half2>(xh.x), a);
+                    a = nib_fdot2(wh23, nib_bit_cast<__half2>(xh.y), a);
                     acc[rr][r] = a;
                 }
             }
@@ -666,6 +689,111 @@ void launch_dflash2_lm_head_q5k(const uint8_t * packed_head, int vocab,
     if (vocab <= 0) return;
     const int grid = (vocab + 15) / 16;
     df2_q5k_lm_head_m7_kernel<<<grid, 256, 0, stream>>>(packed_head, vocab, x_f32, logits);
+}
+
+// ---------------------------------------------------------------------------
+// Direct IQ4_XS 7-row full-vocab lm_head GEMV over the target's resident head.
+// 8 warps x 2 rows/warp = 16 rows/CTA; 136 B/block, 1224 B/row for K=2304.
+// ---------------------------------------------------------------------------
+static constexpr int DF2_IQ4XS_BLK_BYTES = 136;
+static constexpr int DF2_IQ4XS_NB        = DF2_H >> 8;                  // 9
+static constexpr int DF2_IQ4XS_ROW_BYTES = DF2_IQ4XS_NB * DF2_IQ4XS_BLK_BYTES; // 1224
+
+static __global__ __launch_bounds__(256) void df2_iq4xs_lm_head_m7_kernel(
+        const uint8_t * __restrict__ packed_head, int vocab,
+        const float * __restrict__ x_f32, float * __restrict__ logits) {
+    static constexpr int8_t lut[16] = {
+        -127, -104, -83, -65, -49, -35, -22, -10,
+           1,   13,  25,  38,  53,  69,  89, 113
+    };
+    constexpr int NW  = 8;
+    constexpr int RPW = 2;
+    __shared__ float s_x[DF2_GAMMA][256]; // 7 * 256 * 4 = 7168 B
+
+    const int tid   = threadIdx.x;
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int group = lane >> 2;          // 0..7
+    const int sub   = (lane & 3) << 2;    // 0, 4, 8, 12
+
+    const int row0 = blockIdx.x * (NW * RPW) + warp * RPW;
+    float acc[RPW][DF2_GAMMA];
+    #pragma unroll
+    for (int rr = 0; rr < RPW; ++rr) {
+        #pragma unroll
+        for (int r = 0; r < DF2_GAMMA; ++r) acc[rr][r] = 0.0f;
+    }
+
+    for (int ib = 0; ib < DF2_IQ4XS_NB; ++ib) {
+        const int k0 = ib << 8;
+        #pragma unroll
+        for (int idx = tid; idx < DF2_GAMMA * 64; idx += 256) {
+            const int r = idx >> 6;
+            const int c4 = (idx & 63) << 2;
+            const float4 xf = *reinterpret_cast<const float4 *>(x_f32 + (size_t)r * DF2_H + k0 + c4);
+            *reinterpret_cast<float4 *>(&s_x[r][c4]) = xf;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int rr = 0; rr < RPW; ++rr) {
+            const int row = row0 + rr;
+            if (row < vocab) {
+                const uint8_t * blk = packed_head + (size_t)row * DF2_IQ4XS_ROW_BYTES + (size_t)ib * DF2_IQ4XS_BLK_BYTES;
+                const uint16_t d_bits = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
+                const float d = __half2float(__ushort_as_half(d_bits));
+                const uint16_t sh = (uint16_t)blk[2] | ((uint16_t)blk[3] << 8);
+                const uint32_t lo = (blk[4 + (group >> 1)] >> (4 * (group & 1))) & 15u;
+                const uint32_t hi = (sh >> (2 * group)) & 3u;
+                const float w_sc = d * float(int(lo | (hi << 4)) - 32);
+
+                uint32_t q4;
+                __builtin_memcpy(&q4, blk + 8 + group * 16 + sub, 4);
+                float w_lo[4], w_hi[4];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t byte_j = (q4 >> (8 * j)) & 0xffu;
+                    w_lo[j] = float(lut[byte_j & 15u]);
+                    w_hi[j] = float(lut[byte_j >> 4]);
+                }
+
+                const int x_lo = group * 32 + sub;
+                const int x_hi = x_lo + 16;
+                #pragma unroll
+                for (int r = 0; r < DF2_GAMMA; ++r) {
+                    const float4 x0 = *reinterpret_cast<const float4 *>(&s_x[r][x_lo]);
+                    const float4 x1 = *reinterpret_cast<const float4 *>(&s_x[r][x_hi]);
+                    float dot = w_lo[0] * x0.x + w_lo[1] * x0.y + w_lo[2] * x0.z + w_lo[3] * x0.w;
+                    dot = fmaf(w_hi[0], x1.x, dot);
+                    dot = fmaf(w_hi[1], x1.y, dot);
+                    dot = fmaf(w_hi[2], x1.z, dot);
+                    dot = fmaf(w_hi[3], x1.w, dot);
+                    acc[rr][r] = fmaf(dot, w_sc, acc[rr][r]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int rr = 0; rr < RPW; ++rr) {
+        const int row = row0 + rr;
+        if (row < vocab) {
+            #pragma unroll
+            for (int r = 0; r < DF2_GAMMA; ++r) {
+                const float v = df2_warp_sum(acc[rr][r]);
+                if (lane == 0) logits[(size_t)r * vocab + row] = v;
+            }
+        }
+    }
+}
+
+void launch_dflash2_lm_head_iq4xs(const uint8_t * packed_head, int vocab,
+                                  const float * x_f32, float * logits,
+                                  hipStream_t stream) {
+    if (vocab <= 0) return;
+    const int grid = (vocab + 15) / 16;
+    df2_iq4xs_lm_head_m7_kernel<<<grid, 256, 0, stream>>>(packed_head, vocab, x_f32, logits);
 }
 
 // Dynamic 2-tap grouped depthwise convolution (side 0 = input).
@@ -929,7 +1057,7 @@ static __global__ __launch_bounds__(512) void df2_attn_partial_kernel(
                 }
                 s_pos[lane] = cp;
             }
-            const uint64_t mask = __ballot(ok);
+            const uint64_t mask = nib_ballot(ok);
             if (lane == 0) s_any = (mask != 0ull) ? 1 : 0;
         }
         __syncthreads();

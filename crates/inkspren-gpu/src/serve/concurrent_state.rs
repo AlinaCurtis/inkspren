@@ -102,7 +102,7 @@ impl Engine {
         let draft_charge = self.draft_charge();
         let cache = self.live_geometry(extent);
         let mut buffers = self.device.new_sequence(cache.allocation(), extent + 1)?;
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         {
             buffers.whole.enabled = self.device.whole_decode.enabled;
         }

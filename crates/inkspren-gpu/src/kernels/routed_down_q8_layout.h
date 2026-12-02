@@ -43,7 +43,12 @@ INK_DOWN_LAYOUT uint32_t down_q8_word(Ptr block, uint32_t word) {
         if constexpr (F == Down::q2_0) {
             level = q2_0_level(block, col);
         } else {
-            level = levels_iq4_nl[iq4_nl_code(block, col)];
+            const uint32_t code = iq4_nl_code(block, col);
+#if defined(__CUDACC__)
+            level = iq4_nl_level_fast(code);
+#else
+            level = levels_iq4_nl[code];
+#endif
         }
         packed |= uint32_t(uint8_t(level)) << (8 * i);
     }

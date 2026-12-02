@@ -161,8 +161,8 @@ impl Engine {
             Some("drafting requires run, chat, or serve")
         } else if !self.prefill.is_fast() || self.guidance() != Guidance::Hidden {
             Some("drafting requires the Fast GPU profile and Hidden guidance")
-        } else if self.model.uses_mixed_iq() || !self.device.uses_native_iq3_prefill() {
-            Some("drafting requires native IQ3; use --model iq3")
+        } else if !self.device.uses_native_iq3_prefill() {
+            Some("drafting requires native IQ3/IQ2; use --model iq3 or --model iq2")
         } else {
             None
         };
@@ -249,8 +249,8 @@ impl Engine {
     ) -> Result<()> {
         let blocked = if !self.prefill.is_fast() || self.guidance() != Guidance::Hidden {
             Some("drafting requires the Fast GPU profile and Hidden guidance")
-        } else if self.model.uses_mixed_iq() || !self.device.uses_native_iq3_prefill() {
-            Some("drafting requires native IQ3; use --model iq3")
+        } else if !self.device.uses_native_iq3_prefill() {
+            Some("drafting requires native IQ3/IQ2; use --model iq3 or --model iq2")
         } else {
             None
         };

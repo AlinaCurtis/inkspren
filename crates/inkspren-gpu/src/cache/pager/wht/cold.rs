@@ -240,7 +240,7 @@ impl Cold {
         self.backing.bytes()
     }
 
-    #[cfg(all(test, feature = "rocm"))]
+    #[cfg(all(test, any(feature = "rocm", feature = "cuda")))]
     pub(super) fn restrict_backing(&mut self, ram: Option<u64>, file: Option<u64>) {
         assert_eq!(self.bytes(), [0, 0]);
         if let Some(bytes) = ram {

@@ -402,7 +402,7 @@ impl Step<'_> {
             self.verify_live = Some(LiveInputs {
                 metadata: driver::address(verify.metadata.device_ptr(&stream).0),
                 proposals: driver::address(verify.proposals.device_ptr(&stream).0),
-                table: driver::address(verify.table.device_ptr(&stream).0),
+                table: driver::address(verify.table.as_ref().expect("verify table").device_ptr(&stream).0),
                 head: key.head,
                 patch_transaction: key.patch_transaction,
             });
@@ -479,7 +479,7 @@ impl Step<'_> {
             self.verify_live = Some(LiveInputs {
                 metadata: driver::address(verify.metadata.device_ptr(&stream).0),
                 proposals: driver::address(verify.proposals.device_ptr(&stream).0),
-                table: driver::address(verify.table.device_ptr(&stream).0),
+                table: driver::address(verify.table.as_ref().expect("verify table").device_ptr(&stream).0),
                 head: key.head,
                 patch_transaction: key.patch_transaction,
             });
@@ -1015,7 +1015,13 @@ impl Verify {
         let patch_transaction = e.device.implants.has_verify_transaction();
         let can_graph = (2..=WIDTH).contains(&width)
             && pos % EXT + width <= e.cache.capacities_now()[0]
-            && e.device.can_capture_whole_decode();
+            && e.device.can_capture_whole_decode()
+            && e.device.first_cold_coda_layer().is_none()
+            && e.device
+                .whole_decode
+                .verify
+                .as_ref()
+                .is_some_and(|v| v.table.is_some());
         let dense_graph = can_graph && matches!(pager, TrialPager::Dense);
         let paged_graph = can_graph && !matches!(pager, TrialPager::Dense);
         let key = VerifyKey {
@@ -1401,7 +1407,7 @@ fn sampled_w4_head_matches_scalar_bits_and_continuation() -> std::result::Result
     let stream = e.device.stream.clone();
     let proposals = stream.clone_htod(&[108, 109, 110, 111, 112, 113, 114])?;
     let (ptr, _read) = proposals.device_ptr(&stream);
-    let rows = NonNull::new(ptr.cast::<i32>()).unwrap();
+    let rows = NonNull::new(driver::address(ptr) as *mut i32).unwrap();
     let selected = verify.check(e, pos, 99, eos, rows, true)?;
     assert_eq!(selected.receipt[7], WIDTH as u32);
     let VerifyHead::SampledBatch(logits) = selected.head else {

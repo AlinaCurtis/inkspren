@@ -2,7 +2,7 @@
 
 use crate::{driver, model::E, Engine, Result};
 use inkspren_core::assets::{DraftAssets, DraftKind};
-use inkspren_core::gguf::{T_F32, T_Q4_K, T_Q5_K};
+use inkspren_core::gguf::{T_F32, T_IQ4_XS, T_Q4_K, T_Q5_K};
 use driver::{Buffer, DevicePtr, Stream};
 use std::{
     ffi::{c_char, c_void, CStr, CString},
@@ -15,6 +15,8 @@ use std::{
 struct Config {
     kind: u32,
     target_extent: i32,
+    embedding_type: u32,
+    head_type: u32,
     weights_path: *const c_char,
     shortlist_path: *const c_char,
     stream: *mut c_void,
@@ -110,7 +112,10 @@ impl Drafter {
         if emb.ne != [E as u64, 201_024]
             || head.ne != emb.ne
             || norm.ne != [E as u64]
-            || (emb.ty, head.ty, norm.ty) != (T_Q4_K, T_Q5_K, T_F32)
+            || !matches!(
+                (emb.ty, head.ty, norm.ty),
+                (T_Q4_K, T_Q5_K, T_F32) | (T_IQ4_XS, T_IQ4_XS, T_F32)
+            )
             || e.model.n_vocab != 200_058
         {
             return Err(crate::DraftError::UnsupportedTargetWeights.into());
@@ -129,6 +134,8 @@ impl Drafter {
                 DraftKind::DFlash2 => 2,
             },
             target_extent: e.position_limit().try_into()?,
+            embedding_type: emb.ty,
+            head_type: head.ty,
             weights_path: weights_path.as_ptr(),
             shortlist_path: shortlist_path
                 .as_ref()

@@ -8,35 +8,36 @@ using namespace ink_cuda_dense;
 __device__ __forceinline__ uint32_t dequant_pair(const ink_quant::block_q4_K &b, uint k16, uint frag, float d, float dm) {
     const uint j = k16 / 2;
     const auto sm = ink_quant::q4k_scale_min(b, j, d, dm);
-    const uint l = k16 % 2 * 16 + frag;
-    const auto get = [&](uint i) {
-        const uint q = (b.qs[j / 2 * 32 + i] >> (j % 2 * 4)) & 15;
-        return float(q) * sm.scale - sm.min;
-    };
-    return pair(get(l), get(l + 1));
+    const uint l = (k16 & 1u) * 16u + frag;
+    const uint16_t p16 = *reinterpret_cast<const uint16_t *>(b.qs + (j >> 1) * 32u + l);
+    const uint sh = (j & 1u) * 4u;
+    const uint q0 = (p16 >> sh) & 15u;
+    const uint q1 = (p16 >> (sh + 8u)) & 15u;
+    return pair(float(q0) * sm.scale - sm.min, float(q1) * sm.scale - sm.min);
 }
 
 __device__ __forceinline__ uint32_t dequant_pair(const ink_quant::block_q5_K &b, uint k16, uint frag, float d, float dm) {
     const uint j = k16 / 2;
     const auto sm = ink_quant::q5k_scale_min(b, j, d, dm);
-    const uint l = k16 % 2 * 16 + frag;
-    const auto get = [&](uint i) {
-        const uint lo = b.qs[j / 2 * 32 + i], hi = b.qh[i];
-        const uint q = ((lo >> (j % 2 * 4)) & 15) | (((hi >> j) & 1) << 4);
-        return float(q) * sm.scale - sm.min;
-    };
-    return pair(get(l), get(l + 1));
+    const uint l = (k16 & 1u) * 16u + frag;
+    const uint16_t lo16 = *reinterpret_cast<const uint16_t *>(b.qs + (j >> 1) * 32u + l);
+    const uint16_t hi16 = *reinterpret_cast<const uint16_t *>(b.qh + l);
+    const uint sh = (j & 1u) * 4u;
+    const uint q0 = ((lo16 >> sh) & 15u) | (((hi16 >> j) & 1u) << 4u);
+    const uint q1 = ((lo16 >> (sh + 8u)) & 15u) | (((hi16 >> (j + 8u)) & 1u) << 4u);
+    return pair(float(q0) * sm.scale - sm.min, float(q1) * sm.scale - sm.min);
 }
 
 __device__ __forceinline__ uint32_t dequant_pair(const ink_quant::block_q6_K &b, uint k16, uint frag, float d, float) {
     const uint n = k16 / 8, g = k16 / 2 % 4, l0 = k16 % 2 * 16;
+    const uint l = l0 + frag;
     const float scale = d * float(b.scales[8 * n + 2 * g + l0 / 16]);
-    const auto get = [&](uint i) {
-        const uint lo = b.ql[64 * n + (g & 1) * 32 + i], hi = b.qh[32 * n + i];
-        const uint q = ((lo >> (g / 2 * 4)) & 15) | (((hi >> (g * 2)) & 3) << 4);
-        return (float(q) - 32.0f) * scale;
-    };
-    return pair(get(l0 + frag), get(l0 + frag + 1));
+    const uint16_t lo16 = *reinterpret_cast<const uint16_t *>(b.ql + 64 * n + (g & 1) * 32 + l);
+    const uint16_t hi16 = *reinterpret_cast<const uint16_t *>(b.qh + 32 * n + l);
+    const uint sh_lo = (g >> 1) * 4u, sh_hi = g * 2u;
+    const uint q0 = ((lo16 >> sh_lo) & 15u) | (((hi16 >> sh_hi) & 3u) << 4u);
+    const uint q1 = ((lo16 >> (sh_lo + 8u)) & 15u) | (((hi16 >> (sh_hi + 8u)) & 3u) << 4u);
+    return pair((float(q0) - 32.0f) * scale, (float(q1) - 32.0f) * scale);
 }
 
 template<class Block>

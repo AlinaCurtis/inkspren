@@ -9,7 +9,11 @@
 // ============================================================================
 
 #include <cstdint>
+#if defined(INK_CUDA_DRAFT) || defined(__CUDACC__)
+#include "nib_arch.h"
+#else
 #include <hip/hip_fp16.h>
+#endif
 
 namespace inkling {
 

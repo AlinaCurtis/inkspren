@@ -8,6 +8,7 @@
 
 #include "dspark_mtp_kernels.h"
 
+#include <cassert>
 #include <cmath>
 #include <algorithm>
 #include <stdexcept>
@@ -50,12 +51,12 @@ static __device__ __forceinline__ float dsg_bfr(float x) { return dsg_bf2f(dsg_f
 
 static __device__ __forceinline__ float dsg_warp_sum(float v) {
     #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
+    for (int o = 16; o > 0; o >>= 1) v += nib_shfl_xor(v, o, 32);
     return v;
 }
 static __device__ __forceinline__ float dsg_warp_max(float v) {
     #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor(v, o, 32));
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, nib_shfl_xor(v, o, 32));
     return v;
 }
 // (score, index) packed for a lowest-index-wins max (torch.argmax semantics).
@@ -131,6 +132,12 @@ static __device__ __forceinline__ float dsg_q5(const uint8_t *row, int k) {
 static __device__ __forceinline__ const uint8_t *dsg_q5row(const uint8_t *base, int r) {
     return base + size_t(r) * (DSG_H/256)*176;
 }
+static __device__ __forceinline__ float dsg_iq4xs(const uint8_t *row, int k) {
+    return nib_iq4xs_elem(row + (k >> 8) * 136, k & 255);
+}
+static __device__ __forceinline__ const uint8_t *dsg_iq4xs_row(const uint8_t *base, int r) {
+    return base + size_t(r) * (DSG_H/256)*136;
+}
 
 static __global__ void dsg_gather_q8_kernel(const int8_t * __restrict__ src_q,
                                             const __half * __restrict__ src_d,
@@ -167,7 +174,8 @@ void launch_dspark_gather_q8(const SoaQ8Matrix & src, const int32_t * ids, int n
 static __global__ void dsg_fold_w_kernel(const int8_t * __restrict__ uq,
                                          const __half * __restrict__ ud,
                                          const uint16_t * __restrict__ hw, int rows,
-                                         uint16_t * __restrict__ fold_w, const uint8_t *packed) {
+                                         uint16_t * __restrict__ fold_w, const uint8_t *packed,
+                                         uint32_t packed_type) {
     constexpr int FR = 8;   // rows per CTA
     constexpr int FK = 16;  // k tile
     constexpr int TH = 256;
@@ -186,8 +194,11 @@ static __global__ void dsg_fold_w_kernel(const int8_t * __restrict__ uq,
             double v = 0.0;
             if (row < rows) {
                 const int col = k0 + k;
-                const float w = packed ? dsg_q5(dsg_q5row(packed, row),col) :
-                    (float)uq[(size_t)row * DSG_H + col] * __half2float(ud[(size_t)row * nb + col / 32]);
+                const float w = packed
+                    ? (packed_type == NIB_IQ4XS_GGML_TYPE
+                        ? dsg_iq4xs(dsg_iq4xs_row(packed, row), col)
+                        : dsg_q5(dsg_q5row(packed, row), col))
+                    : (float)uq[(size_t)row * DSG_H + col] * __half2float(ud[(size_t)row * nb + col / 32]);
                 v = (double)dsg_bfr(w);
             }
             us[r][k] = v;
@@ -213,27 +224,31 @@ static __global__ void dsg_fold_w_kernel(const int8_t * __restrict__ uq,
 static __global__ void dsg_fold_b_kernel(const int8_t * __restrict__ uq,
                                          const __half * __restrict__ ud,
                                          const uint16_t * __restrict__ hb, int rows,
-                                         uint16_t * __restrict__ fold_b, const uint8_t *packed) {
+                                         uint16_t * __restrict__ fold_b, const uint8_t *packed,
+                                         uint32_t packed_type) {
     const int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int lane = threadIdx.x & 31;
     if (row >= rows) return;
     const int nb = DSG_H / 32;
     double acc = 0.0;
     for (int k = lane; k < DSG_H; k += 32) {
-        const float w = packed ? dsg_q5(dsg_q5row(packed,row),k) :
-            (float)uq[(size_t)row * DSG_H + k] * __half2float(ud[(size_t)row * nb + k / 32]);
+        const float w = packed
+            ? (packed_type == NIB_IQ4XS_GGML_TYPE
+                ? dsg_iq4xs(dsg_iq4xs_row(packed, row), k)
+                : dsg_q5(dsg_q5row(packed, row), k))
+            : (float)uq[(size_t)row * DSG_H + k] * __half2float(ud[(size_t)row * nb + k / 32]);
         acc = fma((double)dsg_bfr(w), (double)dsg_bf2f(hb[k]), acc);
     }
     #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor(acc, o, 32);
+    for (int o = 16; o > 0; o >>= 1) acc += nib_shfl_xor(acc, o, 32);
     if (lane == 0) fold_b[row] = dsg_f2bf((float)acc);
 }
 
 void launch_dspark_fold_head(const SoaQ8Matrix & lm, const uint16_t * hw, const uint16_t * hb,
                              int rows, uint16_t * fold_w, uint16_t * fold_b, hipStream_t stream) {
     if (rows <= 0) return;
-    dsg_fold_w_kernel<<<(rows + 7) / 8, 256, 0, stream>>>(lm.qs, lm.d, hw, rows, fold_w, lm.packed);
-    dsg_fold_b_kernel<<<(rows * 32 + 255) / 256, 256, 0, stream>>>(lm.qs, lm.d, hb, rows, fold_b, lm.packed);
+    dsg_fold_w_kernel<<<(rows + 7) / 8, 256, 0, stream>>>(lm.qs, lm.d, hw, rows, fold_w, lm.packed, lm.packed_type);
+    dsg_fold_b_kernel<<<(rows * 32 + 255) / 256, 256, 0, stream>>>(lm.qs, lm.d, hb, rows, fold_b, lm.packed, lm.packed_type);
 }
 
 // ---------------------------------------------------------------------------
@@ -244,17 +259,14 @@ void launch_dspark_fold_head(const SoaQ8Matrix & lm, const uint16_t * hw, const 
 // bit-exact fmaf order (p over the 32 block weights in order, then
 // acc = fmaf(p, scale, acc)) while each 32-byte weight block is read from DRAM
 // exactly once for all m rows.  x traffic is L2-resident (m * K * 4 B <= 74 KiB).
+#ifndef __CUDACC__
 typedef int v4i_t __attribute__((ext_vector_type(4)));
+#endif
 
-// 4 signed int8 packed in w -> exact FP32 dot with x (4 floats).  int8 -> FP16 is
-// exact (0x6400 | (q + 128) = 1152 + q) and fmaf(float(half), x, acc) compiles to
-// v_fma_mix_f32, which widens the FP16 operand exactly inside the FMA:
-// BIT-IDENTICAL to fmaf((float) q, x, acc) with 9 VALU ops instead of 12.
+// 4 signed int8 packed in w -> exact FP32 dot with x (4 floats).
 static __device__ __forceinline__ float dsg_q8_word_dot(uint32_t w, const float4 x, float acc) {
-    const uint32_t u   = w ^ 0x80808080u;
-    const __half2  b   = __builtin_bit_cast(__half2, 0x64806480u);
-    const __half2  h01 = __hsub2(__builtin_bit_cast(__half2, __builtin_amdgcn_perm(0x64646464u, u, 0x04010400u)), b);
-    const __half2  h23 = __hsub2(__builtin_bit_cast(__half2, __builtin_amdgcn_perm(0x64646464u, u, 0x04030402u)), b);
+    __half2 h01, h23;
+    nib_q8_word_to_h2(w, h01, h23);
     acc = fmaf(__low2float(h01),  x.x, acc);
     acc = fmaf(__high2float(h01), x.y, acc);
     acc = fmaf(__low2float(h23),  x.z, acc);
@@ -316,8 +328,13 @@ static __global__ __launch_bounds__(256) void dsg_gemv_kernel(
             }
             __syncthreads();
             const int kb = (kt >> 5) + sub;               // this lane's block in the tile
+#ifdef __CUDACC__
+            const int4 q0 = __ldg(reinterpret_cast<const int4 *>(wq + (size_t)kb * 32));
+            const int4 q1 = __ldg(reinterpret_cast<const int4 *>(wq + (size_t)kb * 32 + 16));
+#else
             const v4i_t q0 = __builtin_nontemporal_load(reinterpret_cast<const v4i_t *>(wq + (size_t)kb * 32));
             const v4i_t q1 = __builtin_nontemporal_load(reinterpret_cast<const v4i_t *>(wq + (size_t)kb * 32 + 16));
+#endif
             const float sc = __half2float(wd[kb]);
             const int32_t * w0 = reinterpret_cast<const int32_t *>(&q0);
             const int32_t * w1 = reinterpret_cast<const int32_t *>(&q1);
@@ -335,9 +352,9 @@ static __global__ __launch_bounds__(256) void dsg_gemv_kernel(
         }
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
-            acc[r] += __shfl_xor(acc[r], 4, 8);
-            acc[r] += __shfl_xor(acc[r], 2, 8);
-            acc[r] += __shfl_xor(acc[r], 1, 8);
+            acc[r] += nib_shfl_xor(acc[r], 4, 8);
+            acc[r] += nib_shfl_xor(acc[r], 2, 8);
+            acc[r] += nib_shfl_xor(acc[r], 1, 8);
         }
         if (sub == 0 && valid) {
             #pragma unroll
@@ -351,15 +368,17 @@ static __global__ __launch_bounds__(256) void dsg_gemv_kernel(
 
 static __global__ void dsg_packed_head(const uint8_t *packed, const int32_t *map,
                                       const uint16_t *x, float *y, int stride, int rows,
-                                      const DSparkDraftParams *dp) {
+                                      const DSparkDraftParams *dp, uint32_t packed_type) {
     if (dp) rows = dp->head_rows;
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x*4 + (threadIdx.x >> 5);
     if (row >= rows) return;
-    const auto *src = dsg_q5row(packed, map[row]);
+    const auto *src = packed_type == NIB_IQ4XS_GGML_TYPE
+        ? dsg_iq4xs_row(packed, map[row])
+        : dsg_q5row(packed, map[row]);
     float sums[DSG_GAMMA] = {};
     for (int k=lane;k<DSG_H;k+=32) {
-        const float w = dsg_q5(src,k);
+        const float w = packed_type == NIB_IQ4XS_GGML_TYPE ? dsg_iq4xs(src, k) : dsg_q5(src, k);
         #pragma unroll
         for (int r=0;r<DSG_GAMMA;++r) sums[r] = fmaf(w,dsg_bf2f(x[r*DSG_H+k]),sums[r]);
     }
@@ -378,7 +397,7 @@ void launch_dspark_gemv(const SoaQ8Matrix & W, const void * x_rows, int xstride,
     if (W.packed) {
         assert(mode==1 && m==DSG_GAMMA && x_bf16 && xstride==DSG_H && W.row_ids);
         dsg_packed_head<<<(rows+3)/4,128,0,stream>>>(W.packed,W.row_ids,
-            static_cast<const uint16_t *>(x_rows),y,ystride,rows,dp);
+            static_cast<const uint16_t *>(x_rows),y,ystride,rows,dp,W.packed_type);
         return;
     }
     const int blocks = (rows + 31) / 32;
@@ -501,7 +520,8 @@ static __global__ __launch_bounds__(DSG_ROW_THREADS) void dsg_embed_block_kernel
         const uint16_t * __restrict__ in_norm, int anchor,
         uint16_t * __restrict__ res, uint16_t * __restrict__ xn,
         uint64_t * __restrict__ picks,
-        const DSparkDraftParams * __restrict__ dp, const uint8_t *packed) {
+        const DSparkDraftParams * __restrict__ dp, const uint8_t *packed,
+        uint32_t packed_type) {
     __shared__ DsgScratch sc;
     if (dp != nullptr) anchor = dp->anchor;
     const int r = blockIdx.x, c = 8 * threadIdx.x;
@@ -513,17 +533,22 @@ static __global__ __launch_bounds__(DSG_ROW_THREADS) void dsg_embed_block_kernel
                              embed_norm[c + 4], embed_norm[c + 5], embed_norm[c + 6], embed_norm[c + 7]};
         float v[8];
         if (packed) {
-            // A single original Q4_K anchor row is staged before the draft call.
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const int k = c+j, group = (k>>5)&7;
-                const auto *blk = packed + (k>>8)*144;
-                const auto *s = blk+4;
-                const auto *dm = reinterpret_cast<const __half *>(blk);
-                const unsigned sc = group<4 ? s[group]&63 : (s[group+4]&15)|((s[group-4]>>6)<<4);
-                const unsigned mn = group<4 ? s[group+4]&63 : (s[group+4]>>4)|((s[group]>>6)<<4);
-                const unsigned q = (blk[16+(group>>1)*32+(k&31)] >> (4*(group&1)))&15;
-                v[j]=__half2float(dm[0])*float(sc*q)-__half2float(dm[1])*float(mn);
+            if (packed_type == NIB_IQ4XS_GGML_TYPE) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) v[j] = dsg_iq4xs(packed, c + j);
+            } else {
+                // A single original Q4_K anchor row is staged before the draft call.
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int k = c+j, group = (k>>5)&7;
+                    const auto *blk = packed + (k>>8)*144;
+                    const auto *s = blk+4;
+                    const auto *dm = reinterpret_cast<const __half *>(blk);
+                    const unsigned sc = group<4 ? s[group]&63 : (s[group+4]&15)|((s[group-4]>>6)<<4);
+                    const unsigned mn = group<4 ? s[group+4]&63 : (s[group+4]>>4)|((s[group]>>6)<<4);
+                    const unsigned q = (blk[16+(group>>1)*32+(k&31)] >> (4*(group&1)))&15;
+                    v[j]=__half2float(dm[0])*float(sc*q)-__half2float(dm[1])*float(mn);
+                }
             }
         } else {
             const float sc_q = __half2float(emb_d[(size_t)anchor * nb + b]);
@@ -558,7 +583,8 @@ void launch_dspark_embed_block(const SoaQ8Matrix & tok_embd, const float * embed
                                uint64_t * picks, hipStream_t stream,
                                const DSparkDraftParams * dp) {
     dsg_embed_block_kernel<<<DSG_BLOCK, DSG_ROW_THREADS, 0, stream>>>(
-        tok_embd.qs, tok_embd.d, embed_norm, mask_embed, in_norm, anchor, res, xn, picks, dp, tok_embd.packed);
+        tok_embd.qs, tok_embd.d, embed_norm, mask_embed, in_norm, anchor, res, xn, picks, dp,
+        tok_embd.packed, tok_embd.packed_type);
 }
 
 // One head row of 128 values, one per thread: bf16(rms(x) * w) then NeoX RoPE.
@@ -587,11 +613,11 @@ static __device__ __forceinline__ float dsg_norm_rope_head(float x, const uint16
 static __device__ __forceinline__ void dsg_store_q8_scalar(float x, int8_t * qs, __half * d,
                                                            size_t at, size_t dat) {
     float amax = fabsf(x);
-    amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
-    amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
-    amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
-    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
-    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+    amax = fmaxf(amax, nib_shfl_xor(amax, 16, 32));
+    amax = fmaxf(amax, nib_shfl_xor(amax, 8, 32));
+    amax = fmaxf(amax, nib_shfl_xor(amax, 4, 32));
+    amax = fmaxf(amax, nib_shfl_xor(amax, 2, 32));
+    amax = fmaxf(amax, nib_shfl_xor(amax, 1, 32));
     const float sc = amax * (1.0f / 127.0f);
     const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
     if ((threadIdx.x & 31) == 0) d[dat] = __float2half(sc);
@@ -1016,8 +1042,8 @@ static __global__ __launch_bounds__(1024) void dsg_topk_kernel(
     }
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        ngt  += __shfl_xor(ngt,  o, 32);
-        ntie += __shfl_xor(ntie, o, 32);
+        ngt  += nib_shfl_xor(ngt,  o, 32);
+        ntie += nib_shfl_xor(ntie, o, 32);
     }
     if (lane == 0) { s_cnt_gt[warp] = ngt; s_cnt_tie[warp] = ntie; }
     __syncthreads();
@@ -1042,8 +1068,8 @@ static __global__ __launch_bounds__(1024) void dsg_topk_kernel(
         const uint32_t k = ok ? key16(x[i]) : 0u;
         const bool gt = ok && ((int)k > T);
         const bool tie = ok && ((int)k == T);
-        const uint32_t bg = (uint32_t)__ballot_sync(~0ull, gt);
-        const uint32_t bt = (uint32_t)__ballot_sync(~0ull, tie);
+        const uint32_t bg = (uint32_t)nib_ballot(gt);
+        const uint32_t bt = (uint32_t)nib_ballot(tie);
         const uint32_t mask_lo = (lane == 0) ? 0u : ((1u << lane) - 1u);
         if (gt) {
             const int pos = off_gt + a + __popc(bg & mask_lo);
@@ -1197,7 +1223,8 @@ static __global__ __launch_bounds__(256) void dsg_markov_logits_kernel(
         const float t = dsg_bfr(__fadd_rn(cand_val[at], bias));
         const float logit = dsg_bfr(__fmul_rn(30.0f, tanhf(__fdiv_rn(t, 30.0f))));
         cand_logits[at] = logit;
-        atomicMax(&picks[i], dsg_pack_argmax(logit, (uint32_t)k));
+        atomicMax(reinterpret_cast<unsigned long long *>(&picks[i]),
+              static_cast<unsigned long long>(dsg_pack_argmax(logit, (uint32_t)k)));
     }
 }
 

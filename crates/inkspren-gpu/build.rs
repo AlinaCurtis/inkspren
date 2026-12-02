@@ -339,6 +339,10 @@ fn main() {
         }
     });
 
+    if cuda && iq3 {
+        draft_build::compile_cuda(&compiler, &gencodes, &out);
+    }
+
     if rocm {
         let rocm_lib = rocm_lib_dir();
         if iq3 {

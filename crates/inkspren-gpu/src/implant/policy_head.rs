@@ -173,7 +173,7 @@ impl Head {
         self.group.take().is_none()
     }
 
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(crate) fn armed(&self) -> bool {
         self.group.is_some()
     }

@@ -1,12 +1,28 @@
 #include "controller_common.h"
 
+namespace {
+template <uint I>
+__device__ __forceinline__ CtrlJob load_ctrl_job(const ArgPack &pack) {
+    CtrlJob j;
+    ink_memcpy(&j, pack.bytes + offsetof(CtrlArgs, job) + I * sizeof(CtrlJob), sizeof(CtrlJob));
+    return j;
+}
+} // namespace
+
 INK_KERNEL(k_ctrl_norm_b1) {
-    const CtrlArgs a = arg<CtrlArgs>(packed_args);
-    const uint tg = blockIdx.x, tok = blockIdx.z, toff = tok * a.tstride;
+    uint tstride;
+    ink_memcpy(&tstride, packed_args.bytes + offsetof(CtrlArgs, tstride), sizeof(uint));
+    const uint tg = blockIdx.x, tok = blockIdx.z, toff = tok * tstride;
     const uint tid = threadIdx.x, sg = threadIdx.x / 32, lane = threadIdx.x % 32;
     __shared__ float sh[32];
     __shared__ bool last;
-    const CtrlJob J = a.job[blockIdx.y];
+    CtrlJob J;
+    switch (blockIdx.y) {
+        case 0: J = load_ctrl_job<0>(packed_args); break;
+        case 1: J = load_ctrl_job<1>(packed_args); break;
+        case 2: J = load_ctrl_job<2>(packed_args); break;
+        default: J = load_ctrl_job<3>(packed_args); break;
+    }
     const uint ch = tg * 32 + sg * 4 + lane / 8;
     const uint p = lane % 8;
     float g[8];

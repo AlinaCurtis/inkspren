@@ -1,52 +1,71 @@
 #include "decode_common.h"
 #include "cuda_dense_fp16.h"
+#include "cuda_routed_s8.h"
 
 namespace {
-#if defined(__CUDACC__) && !defined(INK_CUDA_DENSE_GFX12_LAYOUT)
-using namespace ink_cuda_dense;
-
-__device__ __forceinline__ uint32_t dequant_pair(const ink_quant::block_q8_0 &w, uint k, float d) {
-    return pair(float(w.qs[k]) * d, float(w.qs[k + 1]) * d);
+__device__ __forceinline__ uint32_t read_u32_align2(const void *p) {
+    const auto *h = reinterpret_cast<const uint16_t *>(p);
+    return uint32_t(h[0]) | (uint32_t(h[1]) << 16);
 }
 
-template<bool TwoTiles>
-__device__ __forceinline__ void project(
-    const Seg &s, const uint stride, const uint row0, const uint token, const uint lane_id,
-    const uchar *base, float *A
+template <uint I>
+__device__ __forceinline__ Seg load_q8_wmma_seg(const ArgPack &pack) {
+    Seg s;
+    ink_memcpy(&s, pack.bytes + offsetof(MvArgs, seg) + I * sizeof(Seg), sizeof(Seg));
+    return s;
+}
+
+__device__ __forceinline__ Seg load_q8_wmma_seg_idx(const ArgPack &pack, uint si) {
+    switch (si) {
+        case 0: return load_q8_wmma_seg<0>(pack);
+        case 1: return load_q8_wmma_seg<1>(pack);
+        case 2: return load_q8_wmma_seg<2>(pack);
+        case 3: return load_q8_wmma_seg<3>(pack);
+        case 4: return load_q8_wmma_seg<4>(pack);
+        case 5: return load_q8_wmma_seg<5>(pack);
+        case 6: return load_q8_wmma_seg<6>(pack);
+        case 7: return load_q8_wmma_seg<7>(pack);
+        case 8: return load_q8_wmma_seg<8>(pack);
+        case 9: return load_q8_wmma_seg<9>(pack);
+        case 10: return load_q8_wmma_seg<10>(pack);
+        default: return load_q8_wmma_seg<11>(pack);
+    }
+}
+
+__device__ __forceinline__ Seg select_q8_wmma_seg(
+    const ArgPack &pack, uint tg, uint &tstride, uint &tokens
 ) {
-    const Lane lane(lane_id);
-    using Block = ink_quant::block_q8_0;
-    const auto *w0 = reinterpret_cast<const Block *>(base + (row0 + lane.group) * s.row_bytes);
-    const auto *w1 = reinterpret_cast<const Block *>(base + (row0 + lane.group + 8) * s.row_bytes);
-    const float *x = A + (token + lane.group) * stride + s.in_off + lane.pair_k;
-    Tile c, c2;
-    for (uint k = 0; k < s.K; k += 32, ++w0, ++w1) {
-        const float d0 = __half2float(w0->d), d1 = __half2float(w1->d);
-#pragma unroll
-        for (uint j = 0; j < 32; j += 16) {
-            const uint i = j + lane.pair_k;
-            const Weights w{dequant_pair(*w0, i, d0), dequant_pair(*w1, i, d1),
-                            dequant_pair(*w0, i + 8, d0), dequant_pair(*w1, i + 8, d1)};
-            const float *lo = x + k + j, *hi = lo + 8 * stride;
-            c.add(w, lo, hi);
-            if constexpr (TwoTiles) c2.add(w, lo + 16 * stride, hi + 16 * stride);
+    uint nseg;
+    ink_memcpy(&nseg, pack.bytes + offsetof(MvArgs, nseg), sizeof(uint));
+    ink_memcpy(&tstride, pack.bytes + offsetof(MvArgs, tstride), sizeof(uint));
+    ink_memcpy(&tokens, pack.bytes + offsetof(MvQ8Args, tokens), sizeof(uint));
+    uint si = 0;
+    #pragma unroll
+    for (uint i = 1; i < 12u; ++i) {
+        if (i < nseg) {
+            uint tg_start;
+            ink_memcpy(&tg_start,
+                       pack.bytes + offsetof(MvArgs, seg) + i * sizeof(Seg) + offsetof(Seg, tg_start),
+                       sizeof(uint));
+            if (tg >= tg_start) si = i;
         }
     }
-    float *y = A + token * stride + s.out_off + row0;
-    c.store(y, stride, lane);
-    if constexpr (TwoTiles) c2.store(y + 16 * stride, stride, lane);
+    return load_q8_wmma_seg_idx(pack, si);
 }
-#else
-// LDS-tiled INT8 WMMA (wmma_i32_16x16x16_iu8) for Q8_0 dense prefill projections on RDNA4.
-// Each 128-thread CTA (4 waves) computes 64 output rows x NT*16 tokens (NT in 1..4, up to 64
-// tokens/CTA), reusing quantized int8 activations across all 4 waves via 2.5 KB bank-conflict-free
-// LDS and reusing raw int8 Q8_0 weight bytes directly in INT8 WMMA with zero weight dequantization.
+
 __device__ __forceinline__ uint32_t pack_q8_4(float4 v, float inv_d) {
+#if defined(__CUDACC__)
+    auto q = [&](float val) -> uint32_t {
+        return uint32_t(uint8_t(int8_t(min(127, max(-127, __float2int_rn(val * inv_d))))));
+    };
+    return q(v.x) | (q(v.y) << 8u) | (q(v.z) << 16u) | (q(v.w) << 24u);
+#else
     const uint32_t b0 = uint32_t(uint8_t(int8_t(rintf(v.x * inv_d))));
     const uint32_t b1 = uint32_t(uint8_t(int8_t(rintf(v.y * inv_d))));
     const uint32_t b2 = uint32_t(uint8_t(int8_t(rintf(v.z * inv_d))));
     const uint32_t b3 = uint32_t(uint8_t(int8_t(rintf(v.w * inv_d))));
     return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+#endif
 }
 
 union Q8WmmaShared {
@@ -57,6 +76,178 @@ union Q8WmmaShared {
     } live;
     uint32_t staged[4][4][16][9]; // [kg 0..3][tile 0..3][tok 0..15][9 dwords] = 9216 B
 };
+
+#if defined(__CUDACC__) && !defined(INK_CUDA_DENSE_GFX12_LAYOUT)
+template<uint NT>
+__device__ __forceinline__ void project(
+    const Seg &s, const uint stride, const uint row0, const uint token0, const uint lane,
+    const uchar *base, float *A, Q8WmmaShared &sh
+) {
+    auto &x_q = sh.live.x_q;
+    auto &x_d = sh.live.x_d;
+
+    const uint tid = threadIdx.x;
+    const ink_routed_s8::Layout L{lane};
+    const uint group = L.row(0);
+    const uint k_word = L.k_word();
+    const uint b_col0 = L.b_column(0);
+    const uint b_col1 = L.b_column(1);
+    const uint q_tok = tid >> 2;  // 0..31
+    const uint q_part = tid & 3u; // 0..3
+
+    const auto *w0 = reinterpret_cast<const ink_quant::block_q8_0 *>(base + (row0 + group) * s.row_bytes);
+    const auto *w1 = reinterpret_cast<const ink_quant::block_q8_0 *>(base + (row0 + group + 8u) * s.row_bytes);
+    F32x8 c[NT]{};
+
+    for (uint k = 0; k < s.K; k += 32u, ++w0, ++w1) {
+        constexpr uint passes = (NT + 1u) / 2u;
+        #pragma unroll
+        for (uint p = 0; p < passes; ++p) {
+            const uint tok_idx = p * 32u + q_tok;
+            if (NT == 4u || NT == 2u || tok_idx < NT * 16u) {
+                const float *xp = A + (token0 + tok_idx) * stride + s.in_off + k + q_part * 8u;
+                const float4 v0 = *reinterpret_cast<const float4 *>(xp);
+                const float4 v1 = *reinterpret_cast<const float4 *>(xp + 4u);
+                float amax = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w)));
+                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
+                amax = fmaxf(amax, ink_shfl_xor32(amax, 1));
+                amax = fmaxf(amax, ink_shfl_xor32(amax, 2));
+                const float d = amax * (1.0f / 127.0f);
+                const float inv_d = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                const uint ti = tok_idx >> 4;
+                const uint tl = tok_idx & 15u;
+                x_q[ti][tl][q_part * 2u] = int32_t(pack_q8_4(v0, inv_d));
+                x_q[ti][tl][q_part * 2u + 1u] = int32_t(pack_q8_4(v1, inv_d));
+                if (q_part == 0u) x_d[ti][tl] = d;
+            }
+        }
+        __syncthreads();
+
+        const ink_quant::block_q8_0 &blk0 = *w0;
+        const ink_quant::block_q8_0 &blk1 = *w1;
+        const uint32_t a0_lo = read_u32_align2(blk0.qs + k_word * 4u);
+        const uint32_t a1_lo = read_u32_align2(blk1.qs + k_word * 4u);
+        const uint32_t a0_hi = read_u32_align2(blk0.qs + 16u + k_word * 4u);
+        const uint32_t a1_hi = read_u32_align2(blk1.qs + 16u + k_word * 4u);
+        const float wd[2] = {__half2float(blk0.d), __half2float(blk1.d)};
+
+        #pragma unroll
+        for (uint t = 0; t < NT; ++t) {
+            const uint32_t b0_lo = uint32_t(x_q[t][b_col0][k_word]);
+            const uint32_t b1_lo = uint32_t(x_q[t][b_col1][k_word]);
+            const uint32_t b0_hi = uint32_t(x_q[t][b_col0][4u + k_word]);
+            const uint32_t b1_hi = uint32_t(x_q[t][b_col1][4u + k_word]);
+            I32x8 dots{};
+            ink_routed_s8::accumulate(a0_lo, a1_lo, b0_lo, b1_lo, dots);
+            ink_routed_s8::accumulate(a0_hi, a1_hi, b0_hi, b1_hi, dots);
+            #pragma unroll
+            for (uint i = 0; i < 8u; ++i) {
+                const float xd = x_d[t][L.c_column(i)];
+                c[t][i] = fmaf(wd[L.c_row_half(i)] * xd, float(dots[i]), c[t][i]);
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (uint t = 0; t < NT; ++t) {
+        #pragma unroll
+        for (uint i = 0; i < 8u; ++i) {
+            A[(token0 + t * 16u + L.c_column(i)) * stride + s.out_off + row0 + L.c_row(i)] = c[t][i];
+        }
+    }
+}
+
+template<uint NT>
+__device__ __forceinline__ void project_prequant(
+    const Seg &s, const uint stride, const uint row0, const uint token0, const uint lane,
+    const uchar *base, float *A, Q8WmmaShared &sh
+) {
+    auto &staged = sh.staged;
+
+    const uint tid = threadIdx.x;
+    const ink_routed_s8::Layout L{lane};
+    const uint group = L.row(0);
+    const uint k_word = L.k_word();
+    const uint b_col0 = L.b_column(0);
+    const uint b_col1 = L.b_column(1);
+    const uint load_tok = tid & 15u;
+    const uint load_slot = tid >> 4; // 0..7
+    const uint load_kg = load_slot & 3u;
+    const uint load_t0 = load_slot >> 2; // 0..1
+    const uint q_off = uint(s.in2_off);
+    const uint nb = s.K >> 5;
+
+    const auto *w0 = reinterpret_cast<const ink_quant::block_q8_0 *>(base + (row0 + group) * s.row_bytes);
+    const auto *w1 = reinterpret_cast<const ink_quant::block_q8_0 *>(base + (row0 + group + 8u) * s.row_bytes);
+    F32x8 c[NT]{};
+
+    auto load_group = [&](uint tile_i, uint k_idx) {
+        uint32_t *dst = staged[load_kg][tile_i][load_tok];
+        if (k_idx < nb) {
+            const uint32_t *src = reinterpret_cast<const uint32_t *>(
+                A + (token0 + tile_i * 16u + load_tok) * stride + q_off + k_idx * 9u);
+            #pragma unroll
+            for (uint j = 0; j < 9u; ++j) dst[j] = src[j];
+        }
+    };
+
+    for (uint k_base = 0; k_base < nb; k_base += 4u) {
+        if constexpr (NT == 1u) {
+            if (load_t0 == 0u) load_group(0u, k_base + load_kg);
+        } else {
+            load_group(load_t0, k_base + load_kg);
+            if constexpr (NT == 4u) {
+                load_group(load_t0 + 2u, k_base + load_kg);
+            } else if constexpr (NT == 3u) {
+                if (load_t0 == 0u) load_group(2u, k_base + load_kg);
+            }
+        }
+        __syncthreads();
+
+        const uint kg_end = min(4u, nb - k_base);
+        #pragma unroll 1
+        for (uint kg = 0; kg < kg_end; ++kg) {
+            const ink_quant::block_q8_0 &blk0 = w0[k_base + kg];
+            const ink_quant::block_q8_0 &blk1 = w1[k_base + kg];
+            const uint32_t a0_lo = read_u32_align2(blk0.qs + k_word * 4u);
+            const uint32_t a1_lo = read_u32_align2(blk1.qs + k_word * 4u);
+            const uint32_t a0_hi = read_u32_align2(blk0.qs + 16u + k_word * 4u);
+            const uint32_t a1_hi = read_u32_align2(blk1.qs + 16u + k_word * 4u);
+            const float wd[2] = {__half2float(blk0.d), __half2float(blk1.d)};
+
+            #pragma unroll
+            for (uint t = 0; t < NT; ++t) {
+                const uint32_t b0_lo = staged[kg][t][b_col0][k_word];
+                const uint32_t b1_lo = staged[kg][t][b_col1][k_word];
+                const uint32_t b0_hi = staged[kg][t][b_col0][4u + k_word];
+                const uint32_t b1_hi = staged[kg][t][b_col1][4u + k_word];
+                I32x8 dots{};
+                ink_routed_s8::accumulate(a0_lo, a1_lo, b0_lo, b1_lo, dots);
+                ink_routed_s8::accumulate(a0_hi, a1_hi, b0_hi, b1_hi, dots);
+                #pragma unroll
+                for (uint i = 0; i < 8u; ++i) {
+                    const float xd = __uint_as_float(staged[kg][t][L.c_column(i)][8u]);
+                    c[t][i] = fmaf(wd[L.c_row_half(i)] * xd, float(dots[i]), c[t][i]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (uint t = 0; t < NT; ++t) {
+        #pragma unroll
+        for (uint i = 0; i < 8u; ++i) {
+            A[(token0 + t * 16u + L.c_column(i)) * stride + s.out_off + row0 + L.c_row(i)] = c[t][i];
+        }
+    }
+}
+#else
+// LDS-tiled INT8 WMMA (wmma_i32_16x16x16_iu8) for Q8_0 dense prefill projections on RDNA4.
+// Each 128-thread CTA (4 waves) computes 64 output rows x NT*16 tokens (NT in 1..4, up to 64
+// tokens/CTA), reusing quantized int8 activations across all 4 waves via 2.5 KB bank-conflict-free
+// LDS and reusing raw int8 Q8_0 weight bytes directly in INT8 WMMA with zero weight dequantization.
 
 template <class Word>
 __device__ __forceinline__ WmmaS8Frag load_q8_b(const Word *xt, uint32_t half_group, uint32_t plane) {
@@ -235,15 +426,15 @@ __device__ __forceinline__ void project_prequant(
 
 INK_KERNEL(k_quant_x_q8) {
     (void)W; (void)PB; (void)KV; (void)CS; (void)toks;
-#if !defined(__CUDACC__) || defined(INK_CUDA_DENSE_GFX12_LAYOUT)
-    const auto &batch = arg<MvQ8Args>(packed_args);
-    const auto &args = batch.mv;
-    const Seg &s = args.seg[blockIdx.z];
+    uint tstride, tokens;
+    ink_memcpy(&tstride, packed_args.bytes + offsetof(MvArgs, tstride), sizeof(uint));
+    ink_memcpy(&tokens, packed_args.bytes + offsetof(MvQ8Args, tokens), sizeof(uint));
+    const Seg s = load_q8_wmma_seg_idx(packed_args, blockIdx.z);
     const uint tok = blockIdx.y;
     const uint g = blockIdx.x * 64u + (threadIdx.x >> 2);
     const uint part = threadIdx.x & 3u;
-    if (tok >= batch.tokens || g >= (s.K >> 5)) return;
-    const float *xp = A + tok * args.tstride + s.in_off + g * 32u + part * 8u;
+    if (tok >= tokens || g >= (s.K >> 5)) return;
+    const float *xp = A + tok * tstride + s.in_off + g * 32u + part * 8u;
     const float4 v0 = *reinterpret_cast<const float4 *>(xp);
     const float4 v1 = *reinterpret_cast<const float4 *>(xp + 4u);
     float amax = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w)));
@@ -252,45 +443,33 @@ INK_KERNEL(k_quant_x_q8) {
     amax = fmaxf(amax, ink_shfl_xor32(amax, 2));
     const float d = amax * (1.0f / 127.0f);
     const float inv_d = amax > 0.0f ? (127.0f / amax) : 0.0f;
-    uint32_t *dst = reinterpret_cast<uint32_t *>(A + tok * args.tstride + uint(s.in2_off) + g * 9u);
+    uint32_t *dst = reinterpret_cast<uint32_t *>(A + tok * tstride + uint(s.in2_off) + g * 9u);
     const uint32_t w0 = pack_q8_4(v0, inv_d);
     const uint32_t w1 = pack_q8_4(v1, inv_d);
     dst[part * 2u] = w0;
     dst[part * 2u + 1u] = w1;
-    if (part == 0u) A[tok * args.tstride + uint(s.in2_off) + g * 9u + 8u] = d;
-#else
-    (void)A; (void)packed_args;
-#endif
+    if (part == 0u) A[tok * tstride + uint(s.in2_off) + g * 9u + 8u] = d;
 }
 
 INK_KERNEL(k_mv_q8_wmma) {
     (void)KV; (void)CS; (void)toks;
-    const auto &batch = arg<MvQ8Args>(packed_args);
-    const auto &args = batch.mv;
-    uint si = 0;
-    while (si + 1 < args.nseg && blockIdx.x >= args.seg[si + 1].tg_start) ++si;
-    const Seg &s = args.seg[si];
+    uint tstride, tokens;
+    const Seg s = select_q8_wmma_seg(packed_args, blockIdx.x, tstride, tokens);
     const uint row0 = (blockIdx.x - s.tg_start) * 64 + threadIdx.x / 32 * 16;
     const uchar *base = (s.weight_src == 1 ? PB : W) + ((ulong(s.w_hi) << 32) | s.w_lo);
     const uint lane = threadIdx.x % 32;
-#if defined(__CUDACC__) && !defined(INK_CUDA_DENSE_GFX12_LAYOUT)
-    const uint token = blockIdx.y * 32;
-    if (token + 32 <= batch.tokens) project<true>(s, args.tstride, row0, token, lane, base, A);
-    else project<false>(s, args.tstride, row0, token, lane, base, A);
-#else
     __shared__ Q8WmmaShared sh;
     const uint token = blockIdx.y * 64u;
-    const uint rem = batch.tokens - token;
+    const uint rem = tokens - token;
     if (s.in2_off >= 0) {
-        if (rem >= 64u) project_prequant<4>(s, args.tstride, row0, token, lane, base, A, sh);
-        else if (rem >= 48u) project_prequant<3>(s, args.tstride, row0, token, lane, base, A, sh);
-        else if (rem >= 32u) project_prequant<2>(s, args.tstride, row0, token, lane, base, A, sh);
-        else project_prequant<1>(s, args.tstride, row0, token, lane, base, A, sh);
+        if (rem >= 64u) project_prequant<4>(s, tstride, row0, token, lane, base, A, sh);
+        else if (rem >= 48u) project_prequant<3>(s, tstride, row0, token, lane, base, A, sh);
+        else if (rem >= 32u) project_prequant<2>(s, tstride, row0, token, lane, base, A, sh);
+        else project_prequant<1>(s, tstride, row0, token, lane, base, A, sh);
         return;
     }
-    if (rem >= 64u) project<4>(s, args.tstride, row0, token, lane, base, A, sh);
-    else if (rem >= 48u) project<3>(s, args.tstride, row0, token, lane, base, A, sh);
-    else if (rem >= 32u) project<2>(s, args.tstride, row0, token, lane, base, A, sh);
-    else project<1>(s, args.tstride, row0, token, lane, base, A, sh);
-#endif
+    if (rem >= 64u) project<4>(s, tstride, row0, token, lane, base, A, sh);
+    else if (rem >= 48u) project<3>(s, tstride, row0, token, lane, base, A, sh);
+    else if (rem >= 32u) project<2>(s, tstride, row0, token, lane, base, A, sh);
+    else project<1>(s, tstride, row0, token, lane, base, A, sh);
 }

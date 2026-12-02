@@ -33,9 +33,9 @@ use std::{path::PathBuf, sync::Arc};
 pub(super) mod multistream;
 #[cfg(feature = "q4")]
 mod q4_integer;
-#[cfg(all(feature = "rocm", feature = "iq3"))]
+#[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
 pub(super) mod whole_decode;
-#[cfg(all(feature = "rocm", feature = "iq3"))]
+#[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
 pub(super) mod draft_taps;
 #[cfg(feature = "q4")]
 use q4_integer::{q4_integer_enabled, q4_integer_words, Q4Integer};
@@ -43,6 +43,10 @@ use q4_integer::{q4_integer_enabled, q4_integer_words, Q4Integer};
 const GIB: usize = 1 << 30;
 const RESERVE: usize = 2 * GIB;
 const DRIVER_HEADROOM: usize = GIB / 2;
+#[cfg(feature = "cuda")]
+const LIVE_HEADROOM: usize = 192 << 20;
+#[cfg(not(feature = "cuda"))]
+const LIVE_HEADROOM: usize = DRIVER_HEADROOM;
 const MODULES: &[(&[u8], &[KernelId])] = &[
     (
         include_bytes!(concat!(env!("OUT_DIR"), "/state.module")),
@@ -61,9 +65,9 @@ const MODULES: &[(&[u8], &[KernelId])] = &[
             KernelId::Argmax2,
             KernelId::SampleCands1,
             KernelId::SampleCands2,
-            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
             KernelId::WholeArgmax2,
-            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
             KernelId::DraftTap,
             KernelId::RingXfer,
         ],
@@ -72,14 +76,46 @@ const MODULES: &[(&[u8], &[KernelId])] = &[
         include_bytes!(concat!(env!("OUT_DIR"), "/matvec.module")),
         &[
             KernelId::Mv,
+            #[cfg(feature = "cuda")]
+            KernelId::MvQ8Dp4a,
+            #[cfg(feature = "cuda")]
+            KernelId::MvQ8Dp4aPreq,
+            #[cfg(feature = "cuda")]
+            KernelId::MvQ8Dp4aPreq1r,
+            #[cfg(feature = "cuda")]
+            KernelId::MvBf161r,
+            #[cfg(feature = "cuda")]
+            KernelId::MvIq4XsDp4a,
+            #[cfg(feature = "cuda")]
+            KernelId::MvIq4XsDp4aPreq,
+            #[cfg(feature = "cuda")]
+            KernelId::QuantX8B1,
+            #[cfg(all(feature = "cuda", feature = "iq3"))]
+            KernelId::QuantX8Batch,
+            #[cfg(all(feature = "cuda", feature = "iq3"))]
+            KernelId::VerifyIq4XsArgmax,
+            #[cfg(feature = "cuda")]
+            KernelId::MvQ6kDp4a,
+            #[cfg(feature = "cuda")]
+            KernelId::MvQ6kDp4aPreq,
+            #[cfg(feature = "cuda")]
+            KernelId::MvQ5kDp4a,
+            #[cfg(feature = "cuda")]
+            KernelId::MvQ5kDp4aPreq,
+            #[cfg(feature = "cuda")]
+            KernelId::MvQ4kDp4a,
+            #[cfg(feature = "cuda")]
+            KernelId::MvQ4kDp4aPreq,
             KernelId::FfnNormRouter,
+            #[cfg(feature = "cuda")]
+            KernelId::FfnNormRouterDp4a,
             KernelId::MvFfnCtrl,
             KernelId::MvQ8Proj,
             KernelId::MvQ8Proj1r,
             KernelId::MvQkProj,
-            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
             KernelId::VerifyQ5Head,
-            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
             KernelId::VerifyQ5HeadWide,
             KernelId::MoePostChunk,
             KernelId::MoePostPar,
@@ -97,9 +133,9 @@ const MODULES: &[(&[u8], &[KernelId])] = &[
         &[
             KernelId::Attn,
             KernelId::AttnCombine,
-            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
             KernelId::WholeAttn,
-            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
             KernelId::WholeAttnCombine,
             #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
             KernelId::AttnShared,
@@ -505,7 +541,7 @@ fn load_iq3(
     }
     let spill = placement
         .take()
-        .map(|layout| super::expert_spill::Spill::new(stream, layout))
+        .map(|layout| super::expert_spill::Spill::new(stream, model, layout))
         .transpose()?
         .map(Box::new);
     let quant = if model.uses_mixed_iq() { "IQ2" } else { "IQ3" };
@@ -513,7 +549,11 @@ fn load_iq3(
         let cold: Vec<_> = (0..super::model::N_PHYS)
             .filter(|&id| spill.cold(id))
             .collect();
-        eprintln!("[inkspren] {total} packed {quant} weight bytes resident, cold expert banks {cold:?}, {} shared stage bytes; input embedding in RAM", spill.bytes());
+        eprintln!(
+            "[inkspren] {total} packed {quant} weight bytes resident, cold expert banks {cold:?}, {} shared stage bytes ({} pinned host bytes); input embedding in RAM",
+            spill.bytes(),
+            spill.pinned_host_bytes()
+        );
     } else {
         eprintln!("[inkspren] {total} packed {quant} weight bytes resident, no staging; input embedding in RAM");
     }
@@ -559,9 +599,9 @@ struct WideScratch {
 pub(super) struct Device {
     // Drop graph handles before the functions, stream, or captured allocations.
     decode_graphs: Option<Box<[Option<DecodeGraph>; N_SLOT]>>,
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(super) whole_decode: whole_decode::WholeDecode,
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(super) draft_taps: Option<draft_taps::DraftTaps>,
     wide: Option<WideScratch>,
     pub(super) implants: super::implant::GpuPatchStack,
@@ -595,11 +635,11 @@ pub(super) struct Device {
 #[cfg(feature = "serve")]
 pub(super) struct SequenceBuffers {
     decode_graphs: Option<Box<[Option<DecodeGraph>; N_SLOT]>>,
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(super) whole: whole_decode::WholeDecode,
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(super) taps: Option<draft_taps::DraftTaps>,
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     detector: Option<super::implant::signal_bus::SignalState>,
     swa: DenseKv,
     full: DenseKv,
@@ -619,7 +659,7 @@ impl SequenceBuffers {
         let bytes = (self.swa.buffer().len() + self.full.buffer().len()) * size_of::<u16>()
             + self.cs.len() * size_of::<f32>()
             + self.toks.len() * size_of::<i32>();
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         let bytes = bytes + self.detector.as_ref().map_or(0, |state| state.bytes());
         bytes
     }
@@ -670,11 +710,11 @@ impl Device {
                 .decode_graphs
                 .as_ref()
                 .map(|_| Box::new(std::array::from_fn(|_| None))),
-            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
             whole: whole_decode::WholeDecode::default(),
-            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
             taps: None,
-            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
             detector: self.implants.new_signal_state(&self.stream)?,
             swa: DenseKv::allocate(&self.stream, kv[0])?
                 .ok_or(crate::CacheError::AllocationFailed { buffer: "sequence SWA KV" })?,
@@ -688,13 +728,16 @@ impl Device {
     pub(super) fn enter_sequence_mode(&mut self) -> Result<()> {
         self.stream.synchronize()?;
         self.release_hot_pairs()?;
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         {
             self.clear_whole_decode()?;
             if self.draft_taps.is_some() {
                 return Err(crate::DraftError::UnsupportedWithSwappedSequences.into());
             }
-            self.whole_decode.enabled &= self.implants.has_verify_transaction();
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            {
+                self.whole_decode.enabled &= self.implants.has_verify_transaction();
+            }
         }
         Ok(())
     }
@@ -719,13 +762,13 @@ impl Device {
         self.cs.num_bytes() + tokens * size_of::<i32>() + self.sequence_detector_bytes()
     }
 
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(super) fn sequence_cs_bytes(&self) -> usize {
         self.cs.num_bytes()
     }
 
     pub(super) fn sequence_detector_bytes(&self) -> usize {
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         if self.implants.has_signal_state() {
             return super::implant::signal_bus::SignalState::BASE_BYTES
                 + self.implants.has_writers() as usize
@@ -736,7 +779,7 @@ impl Device {
 
     pub(super) fn swap_sequence(&mut self, buffers: &mut SequenceBuffers) {
         std::mem::swap(&mut self.decode_graphs, &mut buffers.decode_graphs);
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         {
             std::mem::swap(&mut self.whole_decode, &mut buffers.whole);
             std::mem::swap(&mut self.draft_taps, &mut buffers.taps);
@@ -896,8 +939,14 @@ impl Device {
                         + (act + cs + token_capacity) * 4
                         + kv_workspace_bytes
                         + tile_bytes;
-                    let available =
-                        free_vram(&ctx, &sysfs)?.saturating_sub(DRIVER_HEADROOM + workspace);
+                    // Optional VRAM kept free for live KV pages on small GPUs (e.g. 8 GiB):
+                    // trades a few more cold expert banks for long-context KV staying on device.
+                    let kv_reserve = match std::env::var("INK_KV_RESERVE_MIB") {
+                        Ok(value) => value.trim().parse::<usize>()? << 20,
+                        Err(_) => 0,
+                    };
+                    let available = free_vram(&ctx, &sysfs)?
+                        .saturating_sub(DRIVER_HEADROOM + workspace + kv_reserve);
                     #[cfg(test)]
                     let available = match std::env::var("INK_TEST_IQ3_WEIGHT_BUDGET_BYTES") {
                         Ok(value) => available.min(value.parse()?),
@@ -929,9 +978,9 @@ impl Device {
             Ok(Self {
                 decode_graphs: (prefill_width == 256)
                     .then(|| Box::new(std::array::from_fn(|_| None))),
-                #[cfg(all(feature = "rocm", feature = "iq3"))]
+                #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
                 whole_decode: whole_decode::WholeDecode::default(),
-                #[cfg(all(feature = "rocm", feature = "iq3"))]
+                #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
                 draft_taps: None,
                 implants,
                 pb: stream.clone_htod(&model.pb)?,
@@ -1177,9 +1226,14 @@ impl Device {
         Ok(())
     }
 
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(super) fn policy_armed(&self) -> bool {
         self.policy_head.as_deref().is_some_and(super::policy_head::Head::armed)
+    }
+
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
+    pub(super) fn has_policy(&self) -> bool {
+        self.policy_head.is_some()
     }
 
     pub(super) fn verify_policy(
@@ -1423,7 +1477,7 @@ impl Device {
         Ok(super::cache::Headroom {
             hip_free,
             pci_free,
-            reserve_bytes: DRIVER_HEADROOM + reserve,
+            reserve_bytes: LIVE_HEADROOM + reserve,
         })
     }
 
@@ -1444,7 +1498,7 @@ impl Device {
         Ok(physical)
     }
 
-    #[cfg(feature = "rocm")]
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
     pub(super) fn check_live_packed_growth(&self, _device: usize, _backing: usize, _additional: usize) -> Result<()> {
         #[cfg(feature = "serve")]
         if let Some((cap, fixed)) = self.live_packed_capacity {
@@ -1705,7 +1759,7 @@ impl Device {
         model: &RuntimeModel,
         plan: inkspren_core::implant::PatchPlan,
     ) -> Result<()> {
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         self.clear_whole_decode()?;
         self.implants.set_plan(&self.stream, Some(model), plan)?;
         self.implants
@@ -1720,7 +1774,7 @@ impl Device {
         path: String,
         raw: inkspren_core::multistream::imsa::Adapter,
     ) -> Result<()> {
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         self.clear_whole_decode()?;
         self.implants
             .attach_imsa_raw(&self.stream, model, &mut self.pb, path, raw)
@@ -1843,7 +1897,7 @@ impl Device {
         key: &str,
         value: f32,
     ) -> Result<bool> {
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         self.clear_whole_decode()?;
         self.implants.set_param(
             &self.stream,
@@ -2138,36 +2192,36 @@ impl Device {
         (ids, resident, stage, self.embedding.tile().len())
     }
 
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(super) fn stage_verify_sensors(&mut self, layer: usize, slot: usize, routes: usize, stride: i32, width: usize) -> Result<()> {
         let WeightStorage::Iq3 { backend, .. } = &mut self.weights else { unreachable!() };
         let native = backend.native().unwrap();
         self.implants.stage_verify_sensors(&self.stream, &self.act, native.activations(), layer, slot, routes as u32, stride, width as u32)
     }
 
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(super) fn finish_verify_trial(&mut self, width: usize) -> Result<()> {
         let receipt = &mut self.whole_decode.verify.as_mut().unwrap().receipt;
         self.implants.finish_verify_trial(&self.stream, receipt, width as u32)
     }
 
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(super) fn publish_verify_trial(&mut self, keep: usize) -> Result<()> {
         self.implants.publish_verify_trial(&self.stream, keep as u32)
     }
 
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(super) fn scale_verify_heads(&mut self, layer: usize, slot: usize, base: u32, stride: u32, rows: u32) -> Result<()> {
         self.implants.scale_verify_heads(&self.stream, &mut self.act, layer, slot, base, stride, rows)
     }
 
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(super) fn speculation_cs(&mut self) -> &mut Buffer<f32> {
         &mut self.cs
     }
 
     // Journal (prefix) and partial-commit kernels for the dense W4 verifier.
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(super) fn load_speculation(&mut self, encoding: Encoding) -> Result<()> {
         let (swa, full) = if encoding.is_kv8() {
             (
@@ -2194,9 +2248,12 @@ impl Device {
         Ok(())
     }
 
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(super) fn load_verify_graph(&mut self, model: &RuntimeModel, width: usize, encoding: Encoding) -> Result<()> {
-        assert_eq!(model.tok_embd.ty, inkspren_core::gguf::T_Q4_K);
+        assert!(matches!(
+            model.tok_embd.ty,
+            inkspren_core::gguf::T_Q4_K | inkspren_core::gguf::T_IQ4_XS
+        ));
         assert_eq!(width, super::schedule::verify_graph::WIDTH);
         if self.whole_decode.verify.is_some() {
             return Ok(());
@@ -2223,13 +2280,23 @@ impl Device {
                 self.functions.bind(name, module.load_function(name.name())?);
             }
         }
-        let embed = &model.tok_embd;
-        let table = model.weights[crate::model::EMBED_SET].packed_span(&model.g, embed.off as usize,
-            embed.rows as usize * embed.row_bytes as usize);
+        let table = if self.first_cold_coda_layer().is_none()
+            && model.tok_embd.ty == inkspren_core::gguf::T_Q4_K
+        {
+            let embed = &model.tok_embd;
+            let span = model.weights[crate::model::EMBED_SET].packed_span(
+                &model.g,
+                embed.off as usize,
+                embed.rows as usize * embed.row_bytes as usize,
+            );
+            Some(Arc::new(self.stream.clone_htod(span)?))
+        } else {
+            None
+        };
         self.whole_decode.verify = Some(whole_decode::VerifyBuffers {
             graphs: std::array::from_fn(|_| None),
             paged_graphs: std::array::from_fn(|_| None),
-            table: Arc::new(self.stream.clone_htod(table)?),
+            table,
             proposals: self.stream.alloc_zeros(width)?, metadata: self.stream.alloc_zeros(8 * width)?,
             receipt: self.stream.alloc_zeros(super::schedule::verify_graph::RECEIPT_WORDS)?,
             builds: 0, replays: 0,
@@ -2238,9 +2305,9 @@ impl Device {
         Ok(())
     }
 
-    // Pointer into the resident IQ3 output head at `w`; the drafter owns the
+    // Pointer into the resident IQ3/IQ2 output head at `w`; the drafter owns the
     // lifetime by keeping the weights resident.
-    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
     pub(super) fn resident_draft_head(&self, w: super::model::QW) -> Result<*const u8> {
         let WeightStorage::Iq3 { sets, .. } = &self.weights else {
             return Err(crate::DraftError::HeadNotResident.into());
@@ -2330,7 +2397,7 @@ impl Device {
         ] {
             self.functions.bind(id, module.load_function(id.name())?);
         }
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         self.functions.bind(KernelId::PagedKvPreparePrefix,
             module.load_function(KernelId::PagedKvPreparePrefix.name())?);
         let id = KernelId::PagedKvCommitRecent;
@@ -2485,11 +2552,11 @@ impl Device {
         if self.wide.as_ref().and_then(|wide| wide.graph.as_ref()).is_some_and(|graph| graph.has_variants()) {
             return true;
         }
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         if self.whole_decode.graphs.iter().any(Option::is_some) {
             return true;
         }
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         if self
             .whole_decode
             .verify
@@ -2509,9 +2576,11 @@ impl Device {
         if let Some(cache) = self.prefill_graph_mut() {
             cache.invalidate();
         }
-        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         {
             self.whole_decode.graphs = std::array::from_fn(|_| None);
+            self.whole_decode.prefix_tail = None;
+            #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
             if let Some(v) = &mut self.whole_decode.verify {
                 v.clear_graphs();
             }
@@ -2738,7 +2807,7 @@ pub(super) struct PrefixState {
 }
 
 impl PrefixState {
-    #[cfg(all(test, all(feature = "rocm", feature = "iq3")))]
+    #[cfg(all(test, all(any(feature = "rocm", feature = "cuda"), feature = "iq3")))]
     pub(super) fn exact_words(&self, other: &Self) -> bool {
         self.shape.pos == other.shape.pos && self.shape.dense_rows == other.shape.dense_rows
             && self.shape.layout.encoding == other.shape.layout.encoding && self.shape.cs == other.shape.cs

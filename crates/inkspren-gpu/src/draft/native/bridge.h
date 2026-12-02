@@ -15,11 +15,13 @@ enum { INK_DRAFT_DSPARK = 1, INK_DRAFT_DFLASH2 = 2, INK_DRAFT_PROPOSAL = 7 };
 typedef struct {
     uint32_t kind;
     int32_t target_extent; /* Only shrinks DSpark history for a shorter target. */
+    uint32_t embedding_type;
+    uint32_t head_type;
     const char *weights_path;
     const char *shortlist_path; /* DSpark only. */
     void *stream;
-    const uint8_t *embedding; /* Host mapped Q4_K rows, 1296 bytes per row. */
-    const uint8_t *head;      /* Resident device Q5_K rows, 1584 bytes per row. */
+    const uint8_t *embedding; /* Host mapped Q4_K (1296 B) or IQ4_XS (1224 B) rows. */
+    const uint8_t *head;      /* Resident device Q5_K or IQ4_XS rows. */
     const float *norm;        /* Host F32 token RMSNorm, 2304 values. */
 } InkDraftConfig;
 

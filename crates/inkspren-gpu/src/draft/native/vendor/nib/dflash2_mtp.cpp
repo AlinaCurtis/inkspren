@@ -3,7 +3,9 @@
 
 #include "dflash2_mtp.h"
 #include "dflash2_mtp_kernels.h"
+#if !defined(INK_CUDA_DRAFT)
 #include "kernels_step7j_fdot2.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -503,7 +505,9 @@ bool DFlash2Drafter::init(const std::string & mtp_path, const ModelWeights & w, 
 
         allocate_context();
         reset();
+#if !defined(INK_CUDA_DRAFT)
         step7j_prime_occupancy();
+#endif
         if (hipStreamSynchronize(stream_) != hipSuccess) {
             throw std::runtime_error("DFlash2Drafter: final init sync failed");
         }
@@ -718,7 +722,7 @@ void DFlash2Drafter::commit(const uint16_t * d_feats, int n, int start) {
                 if (hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal) == hipSuccess) {
                     run_commit_piece(d_feats, BLOCK, start, d_dp_);
                     if (hipStreamEndCapture(stream_, &g) == hipSuccess) {
-                        if (hipGraphInstantiate(&commit_graph_exec_, g, nullptr, nullptr, 0) != hipSuccess) {
+                        if (nib_graph_instantiate(&commit_graph_exec_, g) != hipSuccess) {
                             commit_graph_exec_ = nullptr;
                         }
                         (void)hipGraphDestroy(g);
@@ -794,14 +798,22 @@ void DFlash2Drafter::run_draft_body(const DFlash2DraftParams * dp, int anchor, i
     // 3. Final RMSNorm on prediction rows 1..7 -> BF16 (selector) + FP32 (target lm_head)
     launch_dflash2_final_norm_pred(res_, final_norm_, h_final_bf_, h_final_f32_, stream_);
 
-    // 4. Full-vocabulary raw logits [7, VOCAB_UNPADDED] directly over resident Q5_K head
+    // 4. Full-vocabulary raw logits [7, VOCAB_UNPADDED] directly over resident Q5_K or IQ4_XS head
     //    (or SoA Q8_0 fdot2 fallback when running against an unpacked Q8_0 target head).
     if (w_->lm_head.packed != nullptr) {
-        launch_dflash2_lm_head_q5k(w_->lm_head.packed, vocab_, h_final_f32_, logits_, stream_);
+        if (w_->lm_head.packed_type == NIB_IQ4XS_GGML_TYPE) {
+            launch_dflash2_lm_head_iq4xs(w_->lm_head.packed, vocab_, h_final_f32_, logits_, stream_);
+        } else {
+            launch_dflash2_lm_head_q5k(w_->lm_head.packed, vocab_, h_final_f32_, logits_, stream_);
+        }
     } else {
+#if !defined(INK_CUDA_DRAFT)
         SoaQ8Matrix head = w_->lm_head;
         head.rows = vocab_;
         launch_soa_q8_gemv_fdot2_mrows(head, h_final_f32_, logits_, GAMMA, stream_, 0);
+#else
+        throw std::runtime_error("CUDA draft requires packed lm_head");
+#endif
     }
 
     // 5. Exact 2-stage Top-16 over [7, vocab_]
@@ -828,7 +840,7 @@ void DFlash2Drafter::capture_draft_graph() {
         std::fprintf(stderr, "[dflash2] draft graph capture end failed\n");
         return;
     }
-    if (hipGraphInstantiate(&draft_graph_exec_, g, nullptr, nullptr, 0) != hipSuccess) {
+    if (nib_graph_instantiate(&draft_graph_exec_, g) != hipSuccess) {
         std::fprintf(stderr, "[dflash2] draft graph instantiate failed\n");
         draft_graph_exec_ = nullptr;
     }
@@ -892,6 +904,9 @@ void DFlash2Drafter::debug_base_copy(float * host_out) const {
 }
 
 double DFlash2Drafter::debug_gemv_check() {
+#if defined(INK_CUDA_DRAFT)
+    return -1.0;
+#else
     const int m = 8;
     const int test_rows = std::min(4096, w_->lm_head.rows);
     std::vector<uint16_t> hx((size_t)m * N_EMBD);
@@ -947,6 +962,7 @@ double DFlash2Drafter::debug_gemv_check() {
     std::printf("[dflash2] gemv differential (m=8 fdot2 vs engine 1-row fdot2): max |d| = %.6g\n", worst);
     std::fflush(stdout);
     return worst;
+#endif
 }
 
 // ---------------------------------------------------------------------------
