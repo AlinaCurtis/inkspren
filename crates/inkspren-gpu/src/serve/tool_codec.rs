@@ -209,6 +209,20 @@ impl<'a> Decoder<'a> {
                     json: Vec::new(),
                 }
             }
+            // Low-bit models sometimes open a call without first closing the text or
+            // thinking block they were in. Close that block as `end_message` would have
+            // and parse the call, instead of failing the whole turn.
+            Frame::Text | Frame::Thinking
+                if token == protocol.invoke && !self.strict && !self.tools.is_empty() =>
+            {
+                eprintln!(
+                    "[tool-codec] recovering tool call opened inside a content block (pass --strict-tool-json to fail)"
+                );
+                Frame::Call {
+                    header: Vec::new(),
+                    json: Vec::new(),
+                }
+            }
             _ if token == protocol.invoke => {
                 return Err(invalid_call("invocation inside a content block"));
             }
@@ -674,22 +688,18 @@ mod tests {
         assert_eq!(text.as_bytes(), plain);
         assert_eq!(text, streamed);
         assert!(calls.is_empty());
+        // A call opened inside a text block: the text stays text (it is never read as
+        // the call's name). Strict mode rejects the framing; otherwise the call is
+        // recovered from its JSON.
+        let inside = [Id(TEXT), Bytes(b"lookup"), Id(INVOKE), Bytes(plain), Id(END), Id(EOS)];
         streamed.clear();
-        assert!(matches!(
-            generated(
-                &[
-                    Id(TEXT),
-                    Bytes(b"lookup"),
-                    Id(INVOKE),
-                    Bytes(plain),
-                    Id(END),
-                    Id(EOS)
-                ],
-                &mut streamed
-            ),
-            Err(Failure::Internal(_))
-        ));
+        assert!(matches!(generated_strict(&inside, &mut streamed), Err(Failure::Internal(_))));
         assert_eq!(streamed, "lookup");
+        streamed.clear();
+        let (text, calls) = generated(&inside, &mut streamed).expect("recovered call");
+        assert_eq!((text.as_str(), streamed.as_str()), ("lookup", "lookup"));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "lookup");
     }
 
     #[test]
@@ -727,6 +737,43 @@ mod tests {
             calls[0].input["command"].as_str().unwrap(),
             r"grep foo bar 2\u002>/dev/null"
         );
+    }
+
+    #[test]
+    fn recovers_a_call_opened_inside_a_content_block_when_not_strict() {
+        let call = br#"{"name":"lookup","args":{"q":1}}"#;
+        for (block, before) in [(TEXT, "I'll look it up."), (THINKING, "")] {
+            let events = [
+                Id(MODEL),
+                Id(block),
+                Bytes(b"I'll look it up."),
+                Id(INVOKE),
+                Bytes(call),
+                Id(END),
+                Id(EOS),
+            ];
+            let (mut streamed, mut thinking) = (String::new(), String::new());
+            let (text, calls) = generated_with_thinking(&events, &mut streamed, &mut thinking)
+                .expect("a call inside a content block should be recovered");
+            assert_eq!(text, before);
+            assert_eq!(streamed, before);
+            assert_eq!(thinking, if block == THINKING { "I'll look it up." } else { "" });
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].name, "lookup");
+            assert_eq!(calls[0].input, json!({"q": 1}));
+
+            let mut streamed = String::new();
+            assert!(matches!(generated_strict(&events, &mut streamed), Err(Failure::Internal(_))));
+        }
+        // Without declared tools the marker is still an error.
+        let mut sink = (String::new(), String::new());
+        let no_tools = generated_with_decoder(
+            Decoder::new(&[], false),
+            &[Id(MODEL), Id(TEXT), Bytes(b"x"), Id(INVOKE), Bytes(call), Id(END), Id(EOS)],
+            &mut sink.0,
+            &mut sink.1,
+        );
+        assert!(matches!(no_tools, Err(Failure::Internal(_))));
     }
 
     #[test]
