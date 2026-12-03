@@ -313,7 +313,7 @@ fn cuda_hip_kv4_oracle() -> Result<()> {
     let summary: Buffer<u32> = stream.alloc_zeros(PAGES * SUMMARY_WORDS)?;
     let words = FAR.div_ceil(32);
     let select_buf: Buffer<u32> = stream.alloc_zeros(NKV * (FAR + words))?;
-    let union_buf: Buffer<u32> = stream.alloc_zeros(words)?;
+    let union_buf: Buffer<u32> = stream.alloc_zeros(NKV * words)?;
     let partial: Buffer<f32> = stream.alloc_zeros(B1_PARTIAL_WORDS)?;
     let summary_addr = address(summary.device_ptr(&stream).0 as usize);
     let select_addr = address(select_buf.device_ptr(&stream).0 as usize);
@@ -440,8 +440,10 @@ fn cuda_hip_kv4_oracle() -> Result<()> {
                 128,
             )?;
             let masks = stream.clone_dtoh(&select_buf)?;
-            let union = stream.clone_dtoh(&union_buf)?;
+            let heads = stream.clone_dtoh(&union_buf)?;
             stream.synchronize()?;
+            let union: Vec<u32> =
+                (0..words).map(|w| (0..NKV).fold(0, |bits, g| bits | heads[g * words + w])).collect();
             let mut expected_union = vec![0; words];
             let mut ids = Vec::new();
             for g in 0..NKV {
@@ -456,6 +458,7 @@ fn cuda_hip_kv4_oracle() -> Result<()> {
                 }
                 assert_eq!(head_ids.len(), TOP);
                 assert_eq!(actual, expected, "selector head {g}, rows {rows}");
+                assert_eq!(&heads[g * words..][..words], &expected[..], "fetch union head {g}, rows {rows}");
                 ids.push(head_ids);
             }
             assert_eq!(union, expected_union);
@@ -549,6 +552,7 @@ fn cuda_hip_kv4_oracle() -> Result<()> {
         (FAR * PAGE_BYTES) as u64,
         Some(dir_cached.path().to_owned()),
     ))
+    .with_regions(Mode::Kv4.head_regions())
     .with_cache_reserve(64);
     let cached_places: Vec<_> = (0..FAR)
         .map(|i| {
@@ -591,16 +595,24 @@ fn cuda_hip_kv4_oracle() -> Result<()> {
             (1, 1, 1),
             128,
         )?;
-        let union = stream.clone_dtoh(&union_buf)?;
+        let heads = stream.clone_dtoh(&union_buf)?;
         stream.synchronize()?;
         let selected_cold: Vec<_> = (0..FAR)
-            .filter(|&p| union[p / 32] & (1 << (p % 32)) != 0)
-            .map(|p| (p, cached_places[p]))
+            .filter_map(|p| {
+                let mask = (0..NKV).fold(0u8, |mask, g| {
+                    mask | (((heads[g * words + p / 32] >> (p % 32)) & 1) as u8) << g
+                });
+                (mask != 0).then(|| (p, cached_places[p], mask))
+            })
             .collect();
+        let selected_heads: usize = selected_cold.iter().map(|&(.., mask)| mask.count_ones() as usize).sum();
+        assert!(selected_cold.iter().any(|&(.., mask)| mask != 0xff), "some pages need only some heads");
         let h2d_before = cached_cold.traffic.h2d;
         let hits_before = cached_cold.traffic.cache_hits;
         let table_buf = cached_cold
-            .fetch_cached_range(&stream, FAR, &selected_cold)?
+            .fetch_cached_range(&stream, FAR, &selected_cold, cold::Victims::ScanResistant, |args, count| {
+                launch(KernelId::WhtGatherHeads, ArgPack::new(&[args]), &mut arena, (count as u32, 4, 1), 256)
+            })?
             .expect("ColdCache should be allocated for 64-page reserve");
         let (cold_ptr, cold_guard) = table_buf.device_ptr(&stream);
         let fold_cold = FoldArgs::new(
@@ -611,7 +623,8 @@ fn cuda_hip_kv4_oracle() -> Result<()> {
             0..FAR,
             rows,
             false,
-        );
+        )
+        .per_head(true);
         launch(
             KernelId::WhtFoldPagesKv4,
             ArgPack::new(&[fold_cold]),
@@ -645,14 +658,14 @@ fn cuda_hip_kv4_oracle() -> Result<()> {
         if pass == 0 {
             assert_eq!(
                 cached_cold.traffic.h2d - h2d_before,
-                (selected_cold.len() * PAGE_BYTES) as u64
+                (selected_heads * PAGE_BYTES / NKV) as u64
             );
             assert_eq!(cached_cold.traffic.cache_hits - hits_before, 0);
         } else {
             assert_eq!(cached_cold.traffic.h2d - h2d_before, 0);
             assert_eq!(
                 cached_cold.traffic.cache_hits - hits_before,
-                selected_cold.len() as u64
+                selected_heads as u64
             );
         }
         for r in 0..rows {

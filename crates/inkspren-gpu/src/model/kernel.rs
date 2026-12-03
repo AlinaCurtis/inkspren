@@ -137,6 +137,7 @@ kernels! {
     WhtFoldPagesKv4Independent => "k_wht_fold_pages_kv4_independent",
     WhtFetchUnion => "k_wht_fetch_union",
     WhtFetchUnionIndependent => "k_wht_fetch_union_independent",
+    WhtGatherHeads => "k_wht_gather_heads",
     WhtMergePages => "k_wht_merge_pages",
     WhtSealChunk => "k_wht_seal_chunk",
     WhtSelect => "k_wht_select",

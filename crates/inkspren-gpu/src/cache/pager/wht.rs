@@ -75,6 +75,17 @@ const _: () = assert!(size_of::<SparseArgs>() == 772 && align_of::<SparseArgs>()
 // Pointers are serialized as two initialized words; owners live on the same stream.
 unsafe impl Argument for SparseArgs {}
 
+impl SparseArgs {
+    /// Device address of the selector work rows: per (group, KV head), `far` scores then `words` mask words.
+    pub(crate) fn work_address(&self) -> u64 {
+        u64::from(self.work[0]) | u64::from(self.work[1]) << 32
+    }
+
+    pub(crate) fn mask_words(&self) -> usize {
+        self.words as usize
+    }
+}
+
 const B1_MAX_TILES: usize = 64;
 // One page per tile until the tile cap: a short hot range is mostly exact pages.
 const B1_PAGES_PER_TILE: usize = 1;
@@ -102,8 +113,9 @@ pub(crate) struct FoldArgs {
     begin: u32,
     end: u32,
     emit: u32,
+    head_table: u32,
 }
-const _: () = assert!(size_of::<FoldArgs>() == 808 && align_of::<FoldArgs>() == 4);
+const _: () = assert!(size_of::<FoldArgs>() == 812 && align_of::<FoldArgs>() == 4);
 // Matches the HIP struct; included buffers and the page owners live on the same stream.
 unsafe impl Argument for FoldArgs {}
 
@@ -138,7 +150,31 @@ impl FoldArgs {
             begin: range.start as u32,
             end: range.end as u32,
             emit: u32::from(emit),
+            head_table: 0,
         }
+    }
+
+    /// The table holds one frame address per (page, KV head) rather than one per page.
+    pub fn per_head(self, per_head: bool) -> Self {
+        Self { head_table: u32::from(per_head), ..self }
+    }
+}
+
+/// Arguments of `k_wht_gather_heads`: `count` pairs `[source page, frame | head]` at `descs`.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(crate) struct GatherArgs {
+    descs: [u32; 2],
+    count: u32,
+    regions: [[u32; 3]; 4],
+}
+const _: () = assert!(size_of::<GatherArgs>() == 60 && align_of::<GatherArgs>() == 4);
+// Initialized words; the descriptor table stays owned until the stream passes the launch.
+unsafe impl Argument for GatherArgs {}
+
+impl GatherArgs {
+    pub fn new(descs: u64, count: usize, regions: [[u32; 3]; 4]) -> Self {
+        Self { descs: address(descs as usize), count: count as u32, regions }
     }
 }
 
@@ -420,6 +456,30 @@ pub(crate) enum Mode {
 }
 
 impl Mode {
+    /// Bytes per row of one KV head's key and value codes.
+    const fn code_bytes(self) -> [usize; 2] {
+        match self {
+            #[cfg(test)]
+            Self::K3V2 => [48, 32],
+            Self::Kv4 => [64, 64],
+        }
+    }
+
+    /// One KV head's four regions in a page, `{offset of head 0, head stride, bytes}`:
+    /// key codes, value codes, key scales, value scales (`wht_pool.h` `Layout`).
+    pub(crate) const fn head_regions(self) -> [[u32; 3]; 4] {
+        let [k, v] = self.code_bytes();
+        let plane = NKV * PAGE_ROWS;
+        let scales = plane * (k + v);
+        let s = PAGE_ROWS * size_of::<u16>();
+        [
+            [0, (PAGE_ROWS * k) as u32, (PAGE_ROWS * k) as u32],
+            [(plane * k) as u32, (PAGE_ROWS * v) as u32, (PAGE_ROWS * v) as u32],
+            [scales as u32, s as u32, s as u32],
+            [(scales + plane * size_of::<u16>()) as u32, s as u32, s as u32],
+        ]
+    }
+
     pub(crate) const fn page_bytes(self) -> usize {
         (match self {
             #[cfg(test)]
@@ -498,6 +558,7 @@ impl Pool {
             partial: None,
             selection: None,
             cold: cold::Cold::new(cold::Backing::new(mode.page_bytes(), bytes, bytes, None))
+                .with_regions(mode.head_regions())
                 .with_cache_reserve(2048),
             fetch: None,
             recent: None,
@@ -572,7 +633,8 @@ impl Pool {
                 + self.next_partial_bytes(end),
         )?;
         self.selection.as_mut().unwrap().grow(device, occupied, slot, previous, end)?;
-        let words = count.div_ceil(32);
+        // One union mask per KV head.
+        let words = NKV * count.div_ceil(32);
         if words != 0 && self.fetch.as_ref().is_none_or(|f| f.len() < words) {
             let len = table_capacity(words)?;
             device.check_required_kv(overhead + self.allocation(), len * size_of::<u32>())?;
@@ -822,7 +884,7 @@ impl Pool {
 
     fn fetch_growth(&self, end: usize) -> Result<usize> {
         // Bound union capacity by occupied rows, including a prefix that may be evicted now.
-        let words = far_pages(end).div_ceil(32);
+        let words = NKV * far_pages(end).div_ceil(32);
         if self.selection.is_some()
             && words != 0
             && self.fetch.as_ref().is_none_or(|f| f.len() < words)

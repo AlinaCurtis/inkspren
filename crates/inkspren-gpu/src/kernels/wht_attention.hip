@@ -29,8 +29,10 @@ struct FoldArgs {
     SparseArgs sparse;
     WideWords table, partial;
     uint page_width, tiles, begin, end, emit;
+    // Nonzero: `table` holds one frame per (page, KV head), `[page - begin][g]`; zero: one per page.
+    uint head_table;
 };
-static_assert(sizeof(FoldArgs) == 808 && alignof(FoldArgs) == 4);
+static_assert(sizeof(FoldArgs) == 812 && alignof(FoldArgs) == 4);
 
 // Exact-recent hybrid: the native paged splits are reduced into an external
 // [row][head][HD+2] buffer while A.part_off is reused for the far fold's packed state.
@@ -900,7 +902,8 @@ __device__ __forceinline__ void fold_pages(
         const bool far = s.style != 0 && page < s.far;
         const bool exact = !far || s.top >= s.far || (mask && ((mask[page / 32] >> (page % 32)) & 1u));
         if (exact) {
-            auto *kv = reinterpret_cast<half *>(tables[page - f.begin]);
+            const uint entry = f.head_table ? (page - f.begin) * NKV + g : page - f.begin;
+            auto *kv = reinterpret_cast<half *>(tables[entry]);
             accumulate_page<Kv4>(tile, relb, kv, l, start, pos, count, g, lane, sg, d.lastbias, sink, m, z, val);
         } else if (sg == turn % 4) {
             // All three grouped query heads use the same selected/centroid decision.
@@ -1037,8 +1040,9 @@ struct FetchArgs {
 static_assert(sizeof(FetchArgs) == 784 && alignof(FetchArgs) == 4);
 } // namespace
 
-// Fold masks remain per query group/KV head; only the requested cold payloads
-// are unioned. One readback for this visit, before any backing transfer.
+// Fold masks remain per query group/KV head; the cold payloads each KV head requests are
+// unioned over query groups into `target[g * words + word]`. One readback for this visit,
+// before any backing transfer.
 // Group = 1 unions each row's exact mask, so a per-row trial transfers exactly the
 // pages some row asked for: no padded bits, no page beyond the caller's far cutoff.
 namespace {
@@ -1048,12 +1052,39 @@ __device__ __forceinline__ void fetch_union(FetchArgs f) {
     if (word >= f.words) return;
     const auto &s = f.sparse;
     const uint groups = (s.base.chunk.tokens + Group - 1) / Group;
-    uint bits = 0;
-    for (uint q = 0; q < groups; ++q)
-        for (uint g = 0; g < NKV; ++g) bits |= mask_for(s, q, g)[word];
-    reinterpret_cast<uint *>(f.target.value())[word] = bits;
+    for (uint g = 0; g < NKV; ++g) {
+        uint bits = 0;
+        for (uint q = 0; q < groups; ++q) bits |= mask_for(s, q, g)[word];
+        reinterpret_cast<uint *>(f.target.value())[g * f.words + word] = bits;
+    }
 }
+
+// Copies KV heads of cold pages into cache frames. `descs` holds pairs
+// [source page, frame | head]: the source is page-locked host memory read over the bus
+// (or any device address), and the frame keeps the page layout, so head g lands at the
+// same offsets it has in the source. blockIdx.y picks one of the head's four regions
+// (K codes, V codes, K scales, V scales), each `{offset, head stride, bytes}`, 16-byte multiples.
+struct GatherArgs {
+    WideWords descs;
+    uint count;
+    uint regions[4][3];
+};
+static_assert(sizeof(GatherArgs) == 60 && alignof(GatherArgs) == 4);
 } // namespace
+
+INK_KERNEL(k_wht_gather_heads) {
+    const auto a = arg<GatherArgs>(packed_args);
+    const auto *descs = reinterpret_cast<const uint64_t *>(a.descs.value());
+    for (uint i = blockIdx.x; i < a.count; i += gridDim.x) {
+        const uint64_t source = descs[2 * i], target = descs[2 * i + 1];
+        const uint g = uint(target & 7u);
+        const uint *region = a.regions[blockIdx.y];
+        const uint64_t at = region[0] + uint64_t(g) * region[1];
+        const auto *from = reinterpret_cast<const uint4 *>(source + at);
+        auto *to = reinterpret_cast<uint4 *>((target & ~uint64_t(7)) + at);
+        for (uint v = threadIdx.x; v < region[2] / 16u; v += blockDim.x) to[v] = from[v];
+    }
+}
 
 INK_KERNEL(k_wht_fetch_union) {
     fetch_union<sp::subgroup>(arg<FetchArgs>(packed_args));

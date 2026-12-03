@@ -10,7 +10,7 @@ pub(crate) use cudarc::driver::{
     CudaStream as Stream, DevicePtr, DevicePtrMut, DeviceRepr, DriverError as Error, LaunchConfig,
     PushKernelArg, ValidAsZeroBits,
 };
-pub(crate) use cudarc::driver::{CudaViewMut as BufferViewMut, HostSlice, SyncOnDrop};
+pub(crate) use cudarc::driver::{HostSlice, SyncOnDrop};
 
 /// Page-locked host memory whose host borrows wait for the copies that used it.
 ///
@@ -123,6 +123,22 @@ impl<T> HostBuffer<T> {
             });
         }
     }
+}
+
+/// The address kernels use to read `buffer` over the bus (the host address under unified addressing).
+pub(crate) fn host_device_address<T: ValidAsZeroBits>(buffer: &HostBuffer<T>) -> Result<u64, Error> {
+    buffer.inner.context().bind_to_thread()?;
+    // `as_ptr` waits on cudarc's own event, which this context never records.
+    let host = buffer.inner.as_ptr()? as *mut std::ffi::c_void;
+    let mut device = 0;
+    unsafe { sys::cuMemHostGetDevicePointer_v2(&mut device, host, 0).result()? };
+    Ok(device)
+}
+
+/// Orders the next host borrow of `buffer` after the work queued on `stream` so far, such as
+/// a kernel that reads it through [`host_device_address`].
+pub(crate) fn mark_host_read<T>(buffer: &HostBuffer<T>, stream: &Stream) {
+    buffer.order_after_other_stream(stream);
 }
 
 pub(crate) struct ReadBack<T> {

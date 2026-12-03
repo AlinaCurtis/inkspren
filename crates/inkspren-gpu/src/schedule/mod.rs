@@ -67,6 +67,58 @@ fn split_work(nkeys: usize) -> (usize, usize) {
     (kps, nkeys.div_ceil(kps))
 }
 
+/// `INK_WHT_TRACE=<path>` appends one record per batch-1 sparse visit with cold pages:
+/// u32 words `[0x57544831, slot, pos, far, cold_pages, words, cache_pages]`, then for each
+/// KV head `words` mask words over the cold pages (bits >= cold_pages are device pages).
+fn trace_head_masks(
+    stream: &std::sync::Arc<crate::driver::Stream>,
+    a: &super::cache::pager::wht::SparseArgs,
+    slot: usize,
+    pos: usize,
+    cold_pages: usize,
+    cache_pages: usize,
+) {
+    use std::io::Write;
+    use std::sync::{Mutex, OnceLock};
+    static TRACE: OnceLock<Option<Mutex<std::io::BufWriter<std::fs::File>>>> = OnceLock::new();
+    let Some(trace) = TRACE
+        .get_or_init(|| {
+            let path = std::env::var_os("INK_WHT_TRACE")?;
+            let file = std::fs::File::create(&path)
+                .unwrap_or_else(|e| panic!("INK_WHT_TRACE={}: {e}", path.to_string_lossy()));
+            Some(Mutex::new(std::io::BufWriter::new(file)))
+        })
+        .as_ref()
+    else {
+        return;
+    };
+    let far = a.far as usize;
+    let row = far + a.mask_words();
+    // SAFETY: group 0's rows lie inside the selector scratch, which outlives this stream-ordered copy;
+    // the view is leaked, never freed.
+    let view = unsafe { crate::driver::upgrade_ptr::<u32>(stream, a.work_address(), NKV * row) }
+        .expect("wrap selector scratch");
+    let host = stream.clone_dtoh(&view);
+    crate::driver::leak_slice(view);
+    let host = host.expect("read selector masks");
+    let words = cold_pages.div_ceil(32);
+    let mut record = vec![
+        0x5754_4831,
+        slot as u32,
+        pos as u32,
+        far as u32,
+        cold_pages as u32,
+        words as u32,
+        cache_pages as u32,
+    ];
+    for g in 0..NKV {
+        record.extend_from_slice(&host[g * row + far..][..words]);
+    }
+    let bytes: Vec<u8> = record.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut out = trace.lock().unwrap();
+    out.write_all(&bytes).and_then(|()| out.flush()).expect("write INK_WHT_TRACE");
+}
+
 #[cfg(feature = "cuda")]
 fn cuda_dp4a_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -516,15 +568,17 @@ impl<'a> Step<'a> {
                     )?;
                 }
             }
-            let fold = |device: &mut Device,
-                        table: usize,
-                        range: std::ops::Range<usize>,
-                        emit|
+            let fold_with = |device: &mut Device,
+                             table: usize,
+                             range: std::ops::Range<usize>,
+                             emit,
+                             per_head|
              -> Result<()> {
                 let (_, tiles) = fold_shape(range.len(), rows);
                 let args = ArgPack::new(&[FoldArgs::new(
                     prepared, sparse, table, partial, range, rows, emit,
-                )]);
+                )
+                .per_head(per_head)]);
                 issue(
                     device,
                     fold_kernel,
@@ -537,9 +591,10 @@ impl<'a> Step<'a> {
                 }
                 Ok(())
             };
+            let fold = |device: &mut Device, table, range, emit| fold_with(device, table, range, emit, false);
             if hot.start != 0 {
                 let cold = &mut pool.cold;
-                let union = if let Some(a) = scored {
+                let heads = if let Some(a) = scored {
                     assert!(
                         hot.start <= a.far as usize,
                         "wht hot.start > a.far: slot={slot} pos={pos} rows={rows} hybrid={hybrid} hot={hot:?} a_far={} visit_rows={} visit_pages={}",
@@ -559,17 +614,33 @@ impl<'a> Step<'a> {
                         None,
                     )?;
                     drop(guard);
-                    let union = stream.clone_dtoh(&fetch.slice(..words))?;
+                    // One mask per KV head, `words` apart.
+                    let heads = stream.clone_dtoh(&fetch.slice(..NKV * words))?;
                     stream.synchronize()?;
-                    cold.traffic.selector_readback += (words * size_of::<u32>()) as u64;
+                    cold.traffic.selector_readback += (NKV * words * size_of::<u32>()) as u64;
                     cold.traffic.selector_wait += wait.elapsed();
-                    Some(union)
+                    if rows == 1 {
+                        trace_head_masks(&stream, &a, slot, pos, hot.start, cold.cache_pages());
+                    }
+                    Some(heads)
                 } else {
                     None
                 };
+                let union: Option<Vec<u32>> = heads.as_ref().map(|heads| {
+                    let words = heads.len() / NKV;
+                    (0..words).map(|w| (0..NKV).fold(0, |bits, g| bits | heads[g * words + w])).collect()
+                });
                 let all_selected = union.is_none() && sparse.is_none_or(|a| a.top >= a.far);
-                let mut selected: Vec<(usize, super::cache::pager::wht::cold::Location)> = Vec::new();
-                if let Some(mask) = union.as_ref() {
+                // Decode replays the last token's pages; prefill sweeps far more than fit.
+                let victims = if rows == 1 {
+                    super::cache::pager::wht::cold::Victims::Lru
+                } else {
+                    super::cache::pager::wht::cold::Victims::ScanResistant
+                };
+                // (logical page, place, mask of the KV heads that read it exactly)
+                let mut selected: Vec<(usize, super::cache::pager::wht::cold::Location, u8)> = Vec::new();
+                if let (Some(mask), Some(heads)) = (union.as_ref(), heads.as_ref()) {
+                    let words = mask.len();
                     for (word_idx, &word) in mask.iter().enumerate() {
                         let mut bits = word;
                         let base = word_idx * 32;
@@ -582,7 +653,10 @@ impl<'a> Step<'a> {
                             let Page::Backed(place) = visit.pages[logical] else {
                                 unreachable!("cold prefix")
                             };
-                            selected.push((logical, place));
+                            let readers = (0..NKV).fold(0u8, |readers, g| {
+                                readers | (((heads[g * words + word_idx] >> bit) & 1) as u8) << g
+                            });
+                            selected.push((logical, place, readers));
                             bits &= bits - 1;
                         }
                     }
@@ -592,17 +666,20 @@ impl<'a> Step<'a> {
                         let Page::Backed(place) = visit.pages[logical] else {
                             unreachable!("cold prefix")
                         };
-                        selected.push((logical, place));
+                        selected.push((logical, place, u8::MAX));
                     }
                 }
                 if selected.is_empty() {
                     cold.traffic.skipped_cold += hot.start as u64;
                     fold(device, 0, 0..hot.start, false)?;
                 } else if let Some(table_buf) =
-                    cold.fetch_cached_range(&stream, hot.start, &selected)?
+                    cold.fetch_cached_range(&stream, hot.start, &selected, victims, |args, count| {
+                        let args = ArgPack::new(&[args]);
+                        launch(device, KernelId::WhtGatherHeads, &args, (count as u32, 4, 1), 256, None)
+                    })?
                 {
                     let (ptr, guard) = table_buf.device_ptr(&stream);
-                    fold(device, ptr as usize, 0..hot.start, false)?;
+                    fold_with(device, ptr as usize, 0..hot.start, false, true)?;
                     drop(guard);
                 } else {
                     use super::cache::pager::wht::cold::FETCH_PAGES;

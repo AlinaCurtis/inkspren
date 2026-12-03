@@ -10,7 +10,7 @@ pub(crate) use rocmrc::{
     HipFunction as Function, HipModule as Module, HipSlice as Buffer, HipStream as Stream,
     LaunchConfig, PinnedHostSlice as HostBuffer, PushKernelArg, ValidAsZeroBits,
 };
-pub(crate) use rocmrc::{HipViewMut as BufferViewMut, HostSlice, SyncOnDrop};
+pub(crate) use rocmrc::{HostSlice, SyncOnDrop};
 
 pub(crate) const BACKEND_NAME: &str = "ROCm";
 type RawStatus = sys::hipError_t;
@@ -131,6 +131,22 @@ pub(crate) unsafe fn alloc_pinned<T: DeviceRepr>(
     len: usize,
 ) -> std::result::Result<HostBuffer<T>, Error> {
     unsafe { ctx.alloc_pinned(len) }
+}
+
+/// The address kernels use to read `buffer` over the bus.
+pub(crate) fn host_device_address<T: ValidAsZeroBits>(buffer: &HostBuffer<T>) -> std::result::Result<u64, Error> {
+    let host = buffer.as_ptr()? as *mut std::ffi::c_void;
+    let mut device = std::ptr::null_mut();
+    unsafe { sys::hipHostGetDevicePointer(&mut device, host, 0).result()? };
+    Ok(device as u64)
+}
+
+/// Orders the next host borrow of `buffer` after the work queued on `stream` so far, such as
+/// a kernel that reads it through [`host_device_address`].
+pub(crate) fn mark_host_read<T>(buffer: &HostBuffer<T>, stream: &Stream) {
+    // Dropping the guard records the buffer's event on `stream`; `as_slice` waits for it.
+    let (_, guard) = unsafe { HostSlice::stream_synced_slice(buffer, stream) };
+    drop(guard);
 }
 
 /// Page-locked host memory with the normal cached mapping, for rows the CPU reads back.

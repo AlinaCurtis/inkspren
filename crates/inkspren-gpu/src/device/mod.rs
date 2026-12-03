@@ -2337,6 +2337,7 @@ impl Device {
                 KernelId::WhtFoldPagesKv4Independent,
                 KernelId::WhtFetchUnion,
                 KernelId::WhtFetchUnionIndependent,
+                KernelId::WhtGatherHeads,
                 KernelId::WhtMergePages,
                 KernelId::WhtSealChunk,
                 KernelId::WhtSelect,
