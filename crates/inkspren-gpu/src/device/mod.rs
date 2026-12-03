@@ -2341,6 +2341,10 @@ impl Device {
                 KernelId::WhtSealChunk,
                 KernelId::WhtSelect,
                 KernelId::WhtSelectIndependent,
+                KernelId::WhtSelectScore,
+                KernelId::WhtSelectScoreIndependent,
+                KernelId::WhtSelectTopk,
+                KernelId::WhtSelectTopkIndependent,
             ] {
                 self.functions.bind(id, module.load_function(id.name())?);
             }

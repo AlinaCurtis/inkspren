@@ -418,7 +418,14 @@ fn cuda_hip_kv4_oracle() -> Result<()> {
         )?;
         let union = if let Some(s) = selection {
             launch(
-                KernelId::WhtSelect,
+                KernelId::WhtSelectScore,
+                ArgPack::new(&[s]),
+                &mut arena,
+                (1, NKV as u32, FAR.div_ceil(SELECT_TILE_PAGES) as u32),
+                256,
+            )?;
+            launch(
+                KernelId::WhtSelectTopk,
                 ArgPack::new(&[s]),
                 &mut arena,
                 (1, NKV as u32, 1),
@@ -563,7 +570,14 @@ fn cuda_hip_kv4_oracle() -> Result<()> {
         )?;
         let s = selection.unwrap();
         launch(
-            KernelId::WhtSelect,
+            KernelId::WhtSelectScore,
+            ArgPack::new(&[s]),
+            &mut arena,
+            (1, NKV as u32, FAR.div_ceil(SELECT_TILE_PAGES) as u32),
+            256,
+        )?;
+        launch(
+            KernelId::WhtSelectTopk,
             ArgPack::new(&[s]),
             &mut arena,
             (1, NKV as u32, 1),
@@ -658,5 +672,147 @@ fn cuda_hip_kv4_oracle() -> Result<()> {
         "KV4 verified {} exact packed bytes (including zeroed tail); max abs attention error {max_err:.3e}",
         PAGES * PAGE_BYTES
     );
+    Ok(())
+}
+
+/// The split selector (tiled scores, then top-k) must reproduce the fused reference kernel
+/// bit for bit: scores, masks and tie order, for decode rows, prefill groups, ragged
+/// groups, per-row trials, pinned pages and zero-scale sub-blocks.
+#[test]
+#[ignore = "requires an explicitly assigned ROCm or CUDA GPU; no model required"]
+fn split_selector_matches_fused() -> Result<()> {
+    const WHT2_WORDS: usize = 104;
+    let ctx = driver::new_context(driver::device_ordinal()?)?;
+    driver::validate_device(&ctx)?;
+    let stream = ctx.new_stream()?;
+    let module = driver::load_module(
+        &ctx,
+        include_bytes!(concat!(env!("OUT_DIR"), "/wht_attention.module")),
+    )?;
+    let params: Buffer<f32> = stream.alloc_zeros(16)?;
+    let null = 0u64;
+    let launch = |id: KernelId, args: SparseArgs, arena: &Buffer<f32>, grid| -> Result<()> {
+        let fun = module.load_function(id.name())?;
+        let packed = ArgPack::new(&[args]);
+        let mut builder = stream.launch_builder(&fun);
+        builder
+            .arg(&null)
+            .arg(&params)
+            .arg(arena)
+            .arg(&null)
+            .arg(&null)
+            .arg(&null)
+            .arg(&packed);
+        unsafe {
+            builder.launch(LaunchConfig {
+                grid_dim: grid,
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })?
+        };
+        Ok(())
+    };
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for (far, rows, independent, pinned) in [
+        (2519, 1, false, false),
+        (815, 128, false, true),
+        (300, 37, false, false),
+        (777, 20, true, false),
+        (64, 16, false, false),
+        (65, 3, false, true),
+    ] {
+        let mut words = vec![0u32; far * NKV * WHT2_WORDS];
+        for summary in words.chunks_exact_mut(WHT2_WORDS) {
+            for word in &mut summary[..64] {
+                *word = next() as u32;
+            }
+            for sb in 0..8 {
+                // Positive normal f16 scales between 2^-6 and 2, with some empty sub-blocks.
+                let bits = if next() % 19 == 0 {
+                    0
+                } else {
+                    ((9 + next() % 7) << 10 | next() % 1024) as u32
+                };
+                summary[96 + sb / 2] |= bits << (16 * (sb % 2));
+            }
+            summary[101] = PAGE_ROWS as u32;
+        }
+        // Duplicate pages so ties must resolve to the lower logical page in both paths.
+        for page in (5..far).step_by(41) {
+            let (before, after) = words.split_at_mut(page * NKV * WHT2_WORDS);
+            after[..NKV * WHT2_WORDS].copy_from_slice(&before[(page - 1) * NKV * WHT2_WORDS..]);
+        }
+        let mask_words = far.div_ceil(32);
+        let pins = pinned.then(|| {
+            let mut bits = vec![0u32; mask_words];
+            for page in (3..far).step_by(far / 4) {
+                bits[page / 32] |= 1 << (page % 32);
+            }
+            bits
+        });
+        let mut arena = vec![0f32; rows * STRIDE];
+        for value in &mut arena {
+            *value = ((next() % 2001) as f32 - 1000.) / 2000.;
+        }
+        let groups = if independent { rows } else { rows.div_ceil(QUERY_GROUP) };
+        let summary = stream.clone_htod(&words)?;
+        let pins = pins.map(|bits| stream.clone_htod(&bits)).transpose()?;
+        let arena = stream.clone_htod(&arena)?;
+        let garbage = vec![0xdead_beefu32; groups * NKV * (far + mask_words)];
+        let fused = stream.clone_htod(&garbage)?;
+        let split = stream.clone_htod(&garbage)?;
+        let sparse = |work: &Buffer<u32>| SparseArgs {
+            base: args(POS, rows),
+            summary: address(summary.device_ptr(&stream).0 as usize),
+            work: address(work.device_ptr(&stream).0 as usize),
+            pins: pins
+                .as_ref()
+                .map_or([0, 0], |p| address(p.device_ptr(&stream).0 as usize)),
+            counters: [0, 0],
+            style: 1,
+            far: far as u32,
+            top: TOP as u32,
+            words: mask_words as u32,
+        };
+        let grid = (groups as u32, NKV as u32, 1);
+        let tiles = far.div_ceil(SELECT_TILE_PAGES) as u32;
+        let (reference, score, topk) = if independent {
+            (
+                KernelId::WhtSelectIndependent,
+                KernelId::WhtSelectScoreIndependent,
+                KernelId::WhtSelectTopkIndependent,
+            )
+        } else {
+            (KernelId::WhtSelect, KernelId::WhtSelectScore, KernelId::WhtSelectTopk)
+        };
+        launch(reference, sparse(&fused), &arena, grid)?;
+        launch(score, sparse(&split), &arena, (grid.0, grid.1, tiles))?;
+        launch(topk, sparse(&split), &arena, grid)?;
+        let expected = stream.clone_dtoh(&fused)?;
+        let got = stream.clone_dtoh(&split)?;
+        stream.synchronize()?;
+        for (block, (want, have)) in expected
+            .chunks_exact(far + mask_words)
+            .zip(got.chunks_exact(far + mask_words))
+            .enumerate()
+        {
+            let selected: u32 = want[far..].iter().map(|w| w.count_ones()).sum();
+            assert_eq!(selected as usize, TOP, "far={far} rows={rows} block={block}");
+            if let Some(at) = want.iter().zip(have).position(|(a, b)| a != b) {
+                panic!(
+                    "far={far} rows={rows} independent={independent} block={block} word={at}: \
+                     fused {:#x}, split {:#x}",
+                    want[at], have[at]
+                );
+            }
+        }
+        eprintln!("split selector matches fused: far={far} rows={rows} groups={groups}");
+    }
     Ok(())
 }

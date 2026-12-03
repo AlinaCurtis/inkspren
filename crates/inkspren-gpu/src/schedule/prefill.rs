@@ -15,7 +15,7 @@ pub(crate) fn iq3_switch(value: Option<&std::ffi::OsStr>, default: bool) -> bool
 
 pub(crate) const ATTENTION_PREFILL_WIDTH: usize = 128;
 pub(crate) const FAST_PREFILL_WIDTH: usize = 256;
-const MIN_WIDE: usize = 512;
+pub(crate) const MIN_WIDE: usize = 512;
 const MAX_WIDE: usize = 4096;
 pub(crate) const MAX_IQ3_WIDE: usize = 3072;
 

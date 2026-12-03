@@ -854,9 +854,20 @@ impl Engine {
                 None => device.pager_headroom(pager_bytes, 0),
             }
         };
+        let min_wide_bytes = Device::wide_prefill_bytes(
+            arena(prefill::MIN_WIDE),
+            prefill::MIN_WIDE,
+            row_bytes,
+            iq3,
+            self.device.q4_integer_prefill(),
+        );
+        // A spilling KV4 prompt keeps half the free VRAM for KV pages. On an 8 GiB card that
+        // half cannot hold even the narrowest wide arena, so the whole prompt fell back to
+        // B256. Take the full spare instead: the reserve already holds KV metadata growth,
+        // cold staging and cache, and a 128-page working window, and later pages spill anyway.
         let cap_spare = |avail: usize| -> usize {
             match wht_plan {
-                Some((_, true)) => avail / 2,
+                Some((_, true)) if avail / 2 >= min_wide_bytes => avail / 2,
                 _ => avail,
             }
         };
@@ -879,6 +890,21 @@ impl Engine {
         {
             self.device.release_hot_pairs()?;
             live = headroom(&self.device)?;
+        }
+        if std::env::var_os("INKSPREN_TRACE_PREFILL").is_some() {
+            let mib = |bytes: usize| bytes as f64 / (1024.0 * 1024.0);
+            let need = |width| Device::wide_prefill_bytes(arena(width), width, row_bytes, iq3, q4_integer);
+            eprintln!(
+                "[prefill] wide end={end} new={new_ids} kv={} reserve={:.0}MiB available={:.0}MiB spare={:.0}MiB \
+                 need(512)={:.0}MiB need(1024)={:.0}MiB widths={:?}",
+                match wht_plan { None => "dense", Some((_, false)) => "kv4-resident", Some((_, true)) => "kv4-spilling" },
+                mib(wht_plan.map_or(0, |(reserve, _)| reserve)),
+                mib(live.available()),
+                mib(cap_spare(live.available())),
+                mib(need(512)),
+                mib(need(1024)),
+                widths(live.available()).collect::<Vec<_>>(),
+            );
         }
         for width in widths(live.available()) {
             if self

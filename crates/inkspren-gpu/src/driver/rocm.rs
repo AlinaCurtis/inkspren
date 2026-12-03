@@ -10,7 +10,7 @@ pub(crate) use rocmrc::{
     HipFunction as Function, HipModule as Module, HipSlice as Buffer, HipStream as Stream,
     LaunchConfig, PinnedHostSlice as HostBuffer, PushKernelArg, ValidAsZeroBits,
 };
-pub(crate) use rocmrc::{HostSlice, SyncOnDrop};
+pub(crate) use rocmrc::{HipViewMut as BufferViewMut, HostSlice, SyncOnDrop};
 
 pub(crate) const BACKEND_NAME: &str = "ROCm";
 type RawStatus = sys::hipError_t;
@@ -503,3 +503,6 @@ mod unit_tests {
         );
     }
 }
+
+/// CUDA-only profiling window (`INK_PROFILE_FROM`); a no-op on ROCm.
+pub(crate) fn profile_window(_pos: usize) {}

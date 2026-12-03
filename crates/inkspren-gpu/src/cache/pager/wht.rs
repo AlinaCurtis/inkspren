@@ -11,6 +11,8 @@ use crate::cache::paged_attention::PagedArgs;
 
 pub(crate) const PAGE_ROWS: usize = 128;
 pub(crate) const QUERY_GROUP: usize = 16;
+/// Far pages scored per CTA by `k_wht_select_score` (`select_tile_pages` in the kernel).
+pub(crate) const SELECT_TILE_PAGES: usize = 64;
 
 pub(crate) fn far_pages(first_query: usize) -> usize {
     first_query.saturating_add(1).saturating_sub(EXT) / PAGE_ROWS
@@ -74,7 +76,8 @@ const _: () = assert!(size_of::<SparseArgs>() == 772 && align_of::<SparseArgs>()
 unsafe impl Argument for SparseArgs {}
 
 const B1_MAX_TILES: usize = 64;
-const B1_PAGES_PER_TILE: usize = 4;
+// One page per tile until the tile cap: a short hot range is mostly exact pages.
+const B1_PAGES_PER_TILE: usize = 1;
 const PARTIAL_WORDS: usize = NH * (HD + 2);
 const B1_PARTIAL_WORDS: usize = B1_MAX_TILES * PARTIAL_WORDS;
 
@@ -793,6 +796,28 @@ impl Pool {
             + self.cold.cache_reserve_bytes()
             + min_working;
         Ok(Some(reserve))
+    }
+
+    /// Decode selects far pages through the cold cache, so once prefill scratch is gone the
+    /// cache takes the VRAM that KV metadata over the next 64K rows, a 128-page working window
+    /// and new pages will not need. Called from decode while this pool has cold pages.
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
+    pub(crate) fn grow_cold_cache(&mut self, device: &Device, overhead: usize) -> Result<()> {
+        const MARGIN: usize = 64 << 20;
+        if !self.cold.cache_growth_due() {
+            return Ok(());
+        }
+        let rows = self.visits.iter().map(|visit| visit.rows).max().unwrap_or(0);
+        let limit = self.selection.as_ref().map_or(rows, |s| s.capacity * PAGE_ROWS);
+        let end = (rows + 65_536).min(limit).max(rows);
+        let slots = (0..N_SLOT).filter(|&slot| self.visits[slot].rows > 0).collect::<Vec<_>>();
+        let Some(keep) = self.spilling_prefill_reserve_bytes(slots.into_iter(), end, end)? else {
+            return Ok(());
+        };
+        let free = device
+            .pager_headroom(overhead + self.allocation(), self.headroom_reserve() + keep + MARGIN)?
+            .available();
+        self.cold.grow_cache(&device.stream, free)
     }
 
     fn fetch_growth(&self, end: usize) -> Result<usize> {

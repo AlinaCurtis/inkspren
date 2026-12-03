@@ -351,7 +351,7 @@ impl<'a> Step<'a> {
     ) -> Result<()> {
         use super::cache::pager::wht::{
             far_pages, fold_shape, FetchArgs, FoldArgs, Page, RecentArgs, SparseArgs, WhtArgs,
-            PAGE_ROWS, QUERY_GROUP,
+            PAGE_ROWS, QUERY_GROUP, SELECT_TILE_PAGES,
         };
         use super::driver::Buffer;
         use super::paged_attention::{HistoryTile, PAGE_ROWS as RAW_TILE, SPLITS};
@@ -376,6 +376,10 @@ impl<'a> Step<'a> {
         } else {
             assert_eq!(pool.visits[slot].rows, pos);
             pool.reserve(self.device, overhead, slot, end)?;
+        }
+        // Cold pages imply eager decode: their selector readback already waits on the host.
+        if rows == 1 && pool.visits[slot].first_device > 0 {
+            pool.grow_cold_cache(self.device, overhead)?;
         }
         let stream = self.device.stream.clone();
         let launch = |device: &mut Device,
@@ -479,14 +483,16 @@ impl<'a> Step<'a> {
             let groups = if independent { rows } else { rows.div_ceil(QUERY_GROUP) };
             let scored = sparse.filter(|a| a.top > 0 && a.top < a.far);
             if let Some(a) = scored {
-                launch(
-                    device,
-                    if independent { KernelId::WhtSelectIndependent } else { KernelId::WhtSelect },
-                    &ArgPack::new(&[a]),
-                    (groups as u32, NKV as u32, 1),
-                    256,
-                    None,
-                )?;
+                // Score page tiles across the device, then pick each group's top pages.
+                let (score, topk) = if independent {
+                    (KernelId::WhtSelectScoreIndependent, KernelId::WhtSelectTopkIndependent)
+                } else {
+                    (KernelId::WhtSelectScore, KernelId::WhtSelectTopk)
+                };
+                let args = ArgPack::new(&[a]);
+                let tiles = (a.far as usize).div_ceil(SELECT_TILE_PAGES);
+                launch(device, score, &args, (groups as u32, NKV as u32, tiles as u32), 256, None)?;
+                launch(device, topk, &args, (groups as u32, NKV as u32, 1), 256, None)?;
             }
             if !hybrid {
                 let append = ArgPack::new(&[FoldArgs::new(
@@ -719,6 +725,7 @@ impl<'a> Step<'a> {
         argmax: bool,
         generation: bool,
     ) -> Result<()> {
+        super::driver::profile_window(pos);
         // Recorded graphs launch without rebinding; one bind covers the whole step.
         self.device.stream.context().bind_to_thread()?;
         self.generation = generation;
@@ -900,6 +907,7 @@ impl<'a> Step<'a> {
         images: &[ImageRows],
         all_argmax: bool,
     ) -> Result<()> {
+        super::driver::profile_window(start);
         let positions = start..start + count;
         let first_readout = readout.as_ref().map(|readout| readout.first);
         #[cfg(all(feature = "rocm", feature = "iq3"))]

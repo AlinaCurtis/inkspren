@@ -8,9 +8,123 @@ pub(crate) fn address(pointer: u64) -> u64 {
 pub(crate) use cudarc::driver::{
     CudaContext as Context, CudaFunction as Function, CudaModule as Module, CudaSlice as Buffer,
     CudaStream as Stream, DevicePtr, DevicePtrMut, DeviceRepr, DriverError as Error, LaunchConfig,
-    PinnedHostSlice as HostBuffer, PushKernelArg, ValidAsZeroBits,
+    PushKernelArg, ValidAsZeroBits,
 };
-pub(crate) use cudarc::driver::{HostSlice, SyncOnDrop};
+pub(crate) use cudarc::driver::{CudaViewMut as BufferViewMut, HostSlice, SyncOnDrop};
+
+/// Page-locked host memory whose host borrows wait for the copies that used it.
+///
+/// cudarc records a `PinnedHostSlice`'s copy event only while the context manages
+/// multi-stream synchronization, and `new_context` turns event tracking off, so on CUDA
+/// `as_slice` returned while a queued copy could still read or fill the buffer. A spilled
+/// KV page then kept the staging buffer's previous bytes, and the second reuse of a staging
+/// buffer overwrote pages that had not been uploaded yet. rocmrc always records the event.
+///
+/// A copy through this buffer marks it busy on its stream. The next host borrow records an
+/// event on that stream and waits for it, so it also waits for work queued after the copy.
+pub(crate) struct HostBuffer<T> {
+    inner: cudarc::driver::PinnedHostSlice<T>,
+    fence: sys::CUevent,
+    /// The `CUstream` of the last copy not yet waited for, or 0.
+    busy: std::sync::atomic::AtomicUsize,
+}
+
+// SAFETY: `fence` is a context-owned event handle; the CUDA driver API is thread-safe.
+unsafe impl<T: Send> Send for HostBuffer<T> {}
+unsafe impl<T: Sync> Sync for HostBuffer<T> {}
+
+impl<T> HostBuffer<T> {
+    fn new(inner: cudarc::driver::PinnedHostSlice<T>) -> Result<Self, Error> {
+        inner.context().bind_to_thread()?;
+        let fence = result::event::create(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING)?;
+        Ok(Self { inner, fence, busy: 0.into() })
+    }
+
+    /// Waits for the last copy through this buffer, if it has not been waited for yet.
+    fn settle(&self) -> Result<(), Error> {
+        let stream = self.busy.swap(0, std::sync::atomic::Ordering::AcqRel);
+        if stream != 0 {
+            self.inner.context().bind_to_thread()?;
+            unsafe {
+                result::event::record(self.fence, stream as sys::CUstream)?;
+                result::event::synchronize(self.fence)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl<T: ValidAsZeroBits> HostBuffer<T> {
+    pub(crate) fn as_slice(&self) -> Result<&[T], Error> {
+        self.settle()?;
+        self.inner.as_slice()
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> Result<&mut [T], Error> {
+        self.settle()?;
+        self.inner.as_mut_slice()
+    }
+
+    pub(crate) fn as_mut_ptr(&mut self) -> Result<*mut T, Error> {
+        self.settle()?;
+        self.inner.as_mut_ptr()
+    }
+}
+
+impl<T> Drop for HostBuffer<T> {
+    fn drop(&mut self) {
+        let ctx = self.inner.context().clone();
+        if *self.busy.get_mut() != 0 {
+            // The stream may already be gone; the context outlives this buffer.
+            ctx.record_err(ctx.synchronize());
+        }
+        ctx.record_err(ctx.bind_to_thread());
+        ctx.record_err(unsafe { result::event::destroy(self.fence) });
+    }
+}
+
+impl<T> HostSlice<T> for HostBuffer<T> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    unsafe fn stream_synced_slice<'a>(&'a self, stream: &'a Stream) -> (&'a [T], SyncOnDrop<'a>) {
+        self.order_after_other_stream(stream);
+        unsafe { self.inner.stream_synced_slice(stream) }
+    }
+
+    unsafe fn stream_synced_mut_slice<'a>(
+        &'a mut self,
+        stream: &'a Stream,
+    ) -> (&'a mut [T], SyncOnDrop<'a>) {
+        self.order_after_other_stream(stream);
+        unsafe { self.inner.stream_synced_mut_slice(stream) }
+    }
+}
+
+impl<T> HostBuffer<T> {
+    /// Marks the buffer busy on `stream`; a copy queued on another stream first waits there.
+    fn order_after_other_stream(&self, stream: &Stream) {
+        let current = stream.cu_stream() as usize;
+        let previous = self.busy.swap(current, std::sync::atomic::Ordering::AcqRel);
+        if previous != 0 && previous != current {
+            let ctx = stream.context();
+            ctx.record_err(unsafe { result::event::record(self.fence, previous as sys::CUstream) });
+            ctx.record_err(unsafe {
+                result::stream::wait_event(
+                    current as sys::CUstream,
+                    self.fence,
+                    sys::CUevent_wait_flags::CU_EVENT_WAIT_DEFAULT,
+                )
+            });
+        }
+    }
+}
+
 pub(crate) struct ReadBack<T> {
     owner: HostBuffer<T>,
     ptr: *mut T,
@@ -128,7 +242,7 @@ pub(crate) unsafe fn alloc_pinned<T: DeviceRepr>(
     ctx: &Arc<Context>,
     len: usize,
 ) -> std::result::Result<HostBuffer<T>, Error> {
-    unsafe { ctx.alloc_pinned_with_flags(len, 0) }
+    HostBuffer::new(unsafe { ctx.alloc_pinned_with_flags(len, 0)? })
 }
 
 /// Zeroed page-locked rows for a selection; cudarc's flag `0` is the cached mapping.
@@ -136,7 +250,8 @@ pub(crate) fn read_back<T: cudarc::driver::DeviceRepr + cudarc::driver::ValidAsZ
     stream: &Stream,
     len: usize,
 ) -> std::result::Result<ReadBack<T>, Error> {
-    let mut owner: HostBuffer<T> = unsafe { stream.context().alloc_pinned_with_flags(len, 0)? };
+    let mut owner: HostBuffer<T> =
+        HostBuffer::new(unsafe { stream.context().alloc_pinned_with_flags(len, 0)? })?;
     let ptr = owner.as_mut_ptr()?;
     unsafe { ptr.write_bytes(0, len) };
     Ok(ReadBack { owner, ptr })
@@ -297,3 +412,47 @@ use cudarc::driver::CudaEvent as Event;
 pub(crate) const Q4_FEATURE_ERROR: &str = "Q4_K_M requires a build with --features cuda-q4";
 #[allow(dead_code)]
 pub(crate) const IQ3_FEATURE_ERROR: &str = "IQ3 requires a build with --features cuda-iq3";
+
+/// `INK_PROFILE_FROM=<pos>[,<steps>][;<pos>[,<steps>]...]` brackets `steps` forward steps
+/// (default 8) from the first one at or past each `pos` with cuProfilerStart/Stop, for
+/// `ncu --profile-from-start off`. Windows must be listed in increasing order.
+pub(crate) fn profile_window(pos: usize) {
+    use std::sync::{Mutex, OnceLock};
+    static WINDOWS: OnceLock<Vec<(usize, usize)>> = OnceLock::new();
+    // (next window, steps left in the open window or 0 when closed)
+    static STATE: Mutex<(usize, usize)> = Mutex::new((0, 0));
+    let windows = WINDOWS.get_or_init(|| {
+        let Ok(value) = std::env::var("INK_PROFILE_FROM") else { return Vec::new() };
+        value
+            .split(';')
+            .filter_map(|window| {
+                let mut parts = window.split(',');
+                let from = parts.next()?.trim().parse().ok()?;
+                let steps = parts.next().and_then(|s| s.trim().parse().ok()).unwrap_or(8);
+                Some((from, usize::max(steps, 1)))
+            })
+            .collect()
+    });
+    if windows.is_empty() {
+        return;
+    }
+    let mut state = STATE.lock().unwrap();
+    let (next, left) = &mut *state;
+    if *left > 0 {
+        *left -= 1;
+        if *left == 0 {
+            let _ = unsafe { sys::cuProfilerStop() };
+            eprintln!("[profile] stop at pos={pos}");
+        } else {
+            return;
+        }
+    }
+    if let Some(&(from, steps)) = windows.get(*next) {
+        if pos >= from {
+            let _ = unsafe { sys::cuProfilerStart() };
+            *next += 1;
+            *left = steps;
+            eprintln!("[profile] start at pos={pos} for {steps} steps");
+        }
+    }
+}

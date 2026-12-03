@@ -327,6 +327,201 @@ INK_KERNEL(k_wht_select_independent) {
     select_pages<1>(arg<SparseArgs>(packed_args), A);
 }
 
+// Split selector: k_wht_select_score scores one tile of far pages per CTA (blockIdx.z), so a
+// single decode row or a short chunk still spreads over the whole device instead of eight
+// or sixty-four CTAs; k_wht_select_topk then runs the radix pass above over those scores.
+// Per-page arithmetic matches select_pages term for term, so scores and masks are identical.
+// Q is staged as [row][head][quarter][36]: the four quarter lanes of a sketch then hit
+// different banks, and each lane reads its 32 coordinates as eight float4 loads.
+namespace {
+constexpr uint select_tile_pages = 64, quarter_stride = 36;
+
+template<uint Group>
+__device__ __forceinline__ void score_pages(SparseArgs a, float *A) {
+    const auto &c = a.base.chunk;
+    const uint tid = threadIdx.x, lane = tid & 31u, wave = tid >> 5;
+    const uint group = blockIdx.x, g = blockIdx.y;
+    const uint begin = blockIdx.z * select_tile_pages;
+    if (begin >= a.far) return;
+    const uint stop = min(a.far, begin + select_tile_pages);
+    const uint first = group*Group, end = min(first+Group,c.tokens);
+    auto *score = mask_for(a,group,g) - a.far;
+    const auto *pins = reinterpret_cast<const uint *>(a.pins.value());
+    const auto *wht = reinterpret_cast<const sp::Wht2 *>(a.summary.value());
+    const auto *quest = reinterpret_cast<const sp::Quest *>(a.summary.value());
+    __shared__ __align__(16) float q[Group][3][4][quarter_stride];
+    __shared__ float sink[Group][3];
+    for (uint i = tid; i < (end-first)*3*HD; i += 256) {
+        const uint row = i / (3*HD), d = i % (3*HD), h = d / HD, dim = d % HD;
+        q[row][h][dim / 32][dim % 32] = c.arena(A, first+row)[c.attn.q_off + g*3*HD + d];
+    }
+    for (uint i = tid; i < (end-first)*3; i += 256)
+        sink[i/3][i%3] = c.arena(A, first+i/3)[c.attn.sink_off + g*3+i%3];
+    __syncthreads();
+    const auto pinned = [&](uint p) { return pins && ((pins[p/32] >> (p%32)) & 1u); };
+    if (a.style == 1) {
+        // Two pages per warp pass: every staged Q float4 feeds both pages' sketches.
+        constexpr float lm2[4] = {-1.5104176f, -0.45278004f, 0.45278004f, 1.5104176f};
+        const uint sb = lane >> 2, quarter = lane & 3u;
+        for (uint p0 = begin + 2 * wave; p0 < stop; p0 += 16) {
+            const uint p1 = min(p0 + 1, stop - 1);
+            const auto &s0 = wht[p0 * NKV + g];
+            const auto &s1 = wht[p1 * NKV + g];
+            const float scale0 = ink_from_f16(s0.sc_sk[sb]);
+            const float scale1 = ink_from_f16(s1.sc_sk[sb]);
+            float sk0[32], sk1[32];
+            {
+                const uint a0 = s0.k_sk[sb][quarter * 2], a1 = s0.k_sk[sb][quarter * 2 + 1];
+                const uint b0 = s1.k_sk[sb][quarter * 2], b1 = s1.k_sk[sb][quarter * 2 + 1];
+                #pragma unroll
+                for (uint i = 0; i < 16; ++i) {
+                    sk0[i]      = lm2[(a0 >> (2u * i)) & 3u];
+                    sk0[16 + i] = lm2[(a1 >> (2u * i)) & 3u];
+                    sk1[i]      = lm2[(b0 >> (2u * i)) & 3u];
+                    sk1[16 + i] = lm2[(b1 >> (2u * i)) & 3u];
+                }
+            }
+            float best0 = -INFINITY, best1 = -INFINITY;
+            const uint nrows = end - first;
+            for (uint r = 0; r < nrows; ++r) {
+                #pragma unroll
+                for (uint h = 0; h < 3; ++h) {
+                    const auto *qh = reinterpret_cast<const float4 *>(q[r][h][quarter]);
+                    float x0 = 0.f, x1 = 0.f;
+                    #pragma unroll
+                    for (uint i = 0; i < 8; ++i) {
+                        const float4 v = qh[i];
+                        x0 += v.x * sk0[4 * i];
+                        x1 += v.x * sk1[4 * i];
+                        x0 += v.y * sk0[4 * i + 1];
+                        x1 += v.y * sk1[4 * i + 1];
+                        x0 += v.z * sk0[4 * i + 2];
+                        x1 += v.z * sk1[4 * i + 2];
+                        x0 += v.w * sk0[4 * i + 3];
+                        x1 += v.w * sk1[4 * i + 3];
+                    }
+                    x0 += ink_subwarp_xor<4>(x0, 1);
+                    x1 += ink_subwarp_xor<4>(x1, 1);
+                    x0 += ink_subwarp_xor<4>(x0, 2);
+                    x1 += ink_subwarp_xor<4>(x1, 2);
+                    best0 = max(best0, x0 * scale0 - sink[r][h]);
+                    best1 = max(best1, x1 * scale1 - sink[r][h]);
+                }
+            }
+            // Same outcome as select_pages: empty sub-blocks never score, pins always win.
+            best0 = simd_max(scale0 > 0.f ? best0 : -INFINITY);
+            best1 = simd_max(scale1 > 0.f ? best1 : -INFINITY);
+            if (lane == 0) {
+                score[p0] = sp::order(pinned(p0) ? sp::pin_score : best0);
+                if (p0 + 1 < stop) score[p0 + 1] = sp::order(pinned(p0 + 1) ? sp::pin_score : best1);
+            }
+        }
+        return;
+    }
+    for (uint p = begin + wave; p < stop; p += 8) {
+        float best = pinned(p) ? sp::pin_score : -INFINITY;
+        if (!pinned(p)) {
+            // sp::quest_score over the padded Q layout.
+            const auto &s = quest[p * NKV + g];
+            const float mn = ink_from_f16(s.sc_kmin), mx = ink_from_f16(s.sc_kmax);
+            for (uint r = 0; r < end - first; ++r) {
+                float row_best = -INFINITY;
+                for (uint h = 0; h < 3; ++h) {
+                    float x = 0;
+                    for (uint i = 0; i < 4; ++i) {
+                        const uint d = 4*lane+i;
+                        const float v = q[r][h][d / 32][d % 32];
+                        x += max(v * (mn*s.k_min[d]), v * (mx*s.k_max[d]));
+                    }
+                    row_best = max(row_best, simd_sum(x) - sink[r][h]);
+                }
+                best = max(best, row_best);
+            }
+        }
+        if (lane == 0) score[p] = sp::order(best);
+    }
+}
+
+template<uint Group>
+__device__ __forceinline__ void top_pages(SparseArgs a) {
+    const uint tid = threadIdx.x, lane = tid & 31u, wave = tid >> 5;
+    auto *mask = mask_for(a, blockIdx.x, blockIdx.y);
+    const auto *score = mask - a.far;
+    __shared__ uint hist[256], prefix, remaining, equal_base;
+    __shared__ uint counts[8];
+    for (uint i = tid; i < a.words; i += 256) mask[i] = 0;
+    if (tid == 0) { prefix = 0; remaining = a.top; }
+    __syncthreads();
+    uint known = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[tid] = 0;
+        __syncthreads();
+        for (uint p = tid; p < a.far; p += 256) {
+            const uint v = score[p];
+            if ((v & known) == prefix) atomicAdd(hist + ((v>>shift)&255u),1u);
+        }
+        __syncthreads();
+        // The same top-down bucket walk as select_pages, spread over warp 0: lane l sums
+        // buckets 255-8l down to 248-8l, a prefix scan finds the lane holding the cut, and
+        // that lane walks its eight buckets serially.
+        if (wave == 0) {
+            const uint top = 255u - 8u * lane;
+            uint sum = 0;
+            #pragma unroll
+            for (uint b = 0; b < 8; ++b) sum += hist[top - b];
+            uint inclusive = sum;
+            #pragma unroll
+            for (uint d = 1; d < 32; d <<= 1) {
+                const uint below = simd_shuffle(inclusive, int(lane >= d ? lane - d : lane));
+                if (lane >= d) inclusive += below;
+            }
+            const uint need = remaining;
+            const uint owner = __ffs(uint(ink_ballot32(inclusive >= need))) - 1;
+            if (lane == owner) {
+                uint left = need - (inclusive - sum), cut = top;
+                while (hist[cut] < left) { left -= hist[cut]; --cut; }
+                remaining = left;
+                prefix |= cut << shift;
+            }
+        }
+        known |= 255u << shift;
+        __syncthreads();
+    }
+    if (tid == 0) equal_base = 0;
+    __syncthreads();
+    for (uint start = 0; start < a.far; start += 256) {
+        const uint p = start+tid;
+        const uint v = p < a.far ? score[p] : 0;
+        const bool equal = p < a.far && v == prefix;
+        const uint bits = uint(ink_ballot32(equal));
+        if (lane == 0) counts[wave] = __popc(bits);
+        __syncthreads();
+        uint rank = equal_base + __popc(bits & ((1u<<lane)-1u));
+        for (uint i = 0; i < wave; ++i) rank += counts[i];
+        if (p < a.far && (v > prefix || (equal && rank < remaining))) atomicOr(mask+p/32,1u<<(p%32));
+        __syncthreads();
+        if (tid == 0) for (uint i = 0; i < 8; ++i) equal_base += counts[i];
+        __syncthreads();
+    }
+}
+} // namespace
+
+INK_KERNEL(k_wht_select_score) {
+    score_pages<sp::subgroup>(arg<SparseArgs>(packed_args), A);
+}
+
+INK_KERNEL(k_wht_select_score_independent) {
+    score_pages<1>(arg<SparseArgs>(packed_args), A);
+}
+
+INK_KERNEL(k_wht_select_topk) {
+    top_pages<sp::subgroup>(arg<SparseArgs>(packed_args));
+}
+
+INK_KERNEL(k_wht_select_topk_independent) {
+    top_pages<1>(arg<SparseArgs>(packed_args));
+}
+
 #ifdef INK_WHT_TEST_REFERENCE
 template<class Summary>
 __device__ void fold_centroid(const SparseArgs a, float *act, uint pg, uint g, uint d, float *sync) {
@@ -679,8 +874,10 @@ __device__ __forceinline__ void fold_pages(
     const uint row = blockIdx.x, g = blockIdx.y, part = blockIdx.z, tid = threadIdx.x;
     const uint lane = tid & 31u, sg = tid >> 5;
     const uint pos = d.pos + row;
-    const uint first = f.begin + part * f.page_width;
-    const uint last = min(f.end, min(first + f.page_width, pos / page_rows + 1u));
+    // Tile `part` takes every f.tiles-th page: selected pages cluster (recent pages, a hot
+    // passage), and contiguous tiles left one CTA folding most of them while the rest idled.
+    const uint first = f.begin + part;
+    const uint last = min(f.end, pos / page_rows + 1u);
     float *act = c.arena(A, row);
     float sink[3];
     for (uint h = 0; h < 3; ++h) {
@@ -696,7 +893,8 @@ __device__ __forceinline__ void fold_pages(
     const auto *mask = s.style != 0 && s.top != 0 && s.top < s.far ? mask_for(s, row / Group, g) : nullptr;
     float m[3] = {-INFINITY, -INFINITY, -INFINITY}, z[3] = {};
     float4 val[3] = {};
-    for (uint page = first; page < last; ++page) {
+    // `turn` rotates centroid pages over the four warps (page % 4 when untiled, as before).
+    for (uint page = first, turn = f.tiles == 1 ? first : 0; page < last; page += f.tiles, ++turn) {
         const uint start = page * page_rows;
         const uint count = min(page_rows, pos - start + 1u);
         const bool far = s.style != 0 && page < s.far;
@@ -704,7 +902,7 @@ __device__ __forceinline__ void fold_pages(
         if (exact) {
             auto *kv = reinterpret_cast<half *>(tables[page - f.begin]);
             accumulate_page<Kv4>(tile, relb, kv, l, start, pos, count, g, lane, sg, d.lastbias, sink, m, z, val);
-        } else if (sg == page % 4) {
+        } else if (sg == turn % 4) {
             // All three grouped query heads use the same selected/centroid decision.
             if (s.style == 1) {
                 const auto *summary = reinterpret_cast<const sp::Wht2 *>(s.summary.value());

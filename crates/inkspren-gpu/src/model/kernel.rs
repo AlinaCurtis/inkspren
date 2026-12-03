@@ -141,6 +141,10 @@ kernels! {
     WhtSealChunk => "k_wht_seal_chunk",
     WhtSelect => "k_wht_select",
     WhtSelectIndependent => "k_wht_select_independent",
+    WhtSelectScore => "k_wht_select_score",
+    WhtSelectScoreIndependent => "k_wht_select_score_independent",
+    WhtSelectTopk => "k_wht_select_topk",
+    WhtSelectTopkIndependent => "k_wht_select_topk_independent",
 
     // Paged attention, FP16 and KV8
     PagedKvPrepare => "k_paged_kv_prepare",
