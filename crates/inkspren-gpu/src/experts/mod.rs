@@ -37,6 +37,15 @@ unsafe impl crate::driver::ValidAsZeroBits for ExpertAddress {}
 
 const _: () = assert!(size_of::<ExpertAddress>() == 16 && align_of::<ExpertAddress>() == 8);
 
+/// Cross-stream fences at the gate_up/down boundary of one addressed submit, for
+/// expert stacks that another stream is still filling or is waiting to overwrite.
+pub(super) struct StackFence<'a> {
+    /// Recorded on the submit stream after the last launch that reads gate_up weights.
+    pub gate_up_done: &'a crate::driver::Event,
+    /// Waited on the submit stream before the first launch that reads down weights.
+    pub down_ready: &'a crate::driver::Event,
+}
+
 const GROUP_WIDTH: usize = 4;
 
 // Sum of ceil(assignments[e] / GROUP_WIDTH) over at most NEXP populated experts.
@@ -472,6 +481,7 @@ impl NativeExperts {
         rows: ExpertRows,
         situ: Situ,
         addresses: Option<&Buffer<ExpertAddress>>,
+        fence: Option<StackFence<'_>>,
         post: Option<(&mut Buffer<f32>, PostOffsets, [u32; 3])>,
         post_rows: usize,
         generation: bool,
@@ -758,6 +768,12 @@ impl NativeExperts {
                     call.arg(&matrix_max);
                 }
                 call.launch(grid((FF / 64) as u32, wide_matrix_y, 1))?;
+            }
+
+            // Every gate_up launch is queued above and every down launch below.
+            if let Some(fence) = &fence {
+                fence.gate_up_done.record(stream)?;
+                stream.wait(fence.down_ready)?;
             }
 
             if let Some((mmvq, _)) = self.mmvq.as_mut().filter(|_| mmvq_down) {
@@ -1237,6 +1253,7 @@ mod tests {
                             sibling_independent: false,
                         },
                         model.situ,
+                        None,
                         None,
                         None,
                         live,

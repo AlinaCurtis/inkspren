@@ -2112,7 +2112,9 @@ impl Device {
                 }
                 None => (&mut self.act, None),
             };
-            let addresses = if let Some(spill) = spill.as_mut().filter(|s| s.cold(layer)) {
+            // Prefill steps prefetch whole cold banks on the spill's copy stream.
+            let wide = !generation && post_rows >= crate::experts::spill::PREFETCH_MIN_ROWS;
+            let staged = if let Some(spill) = spill.as_mut().filter(|s| s.cold(layer)) {
                 let first = native.staging_rows(rows, act.len(), post_rows, scratch.as_deref())?;
                 Some(spill.stage(
                     &self.stream,
@@ -2126,8 +2128,9 @@ impl Device {
             } else {
                 None
             };
+            let (addresses, fence) = staged.map_or((None, None), |s| (Some(s.table), s.fence));
             // Staged addresses and kernels share this stream, outside decode graph capture.
-            return unsafe {
+            let submitted = unsafe {
                 native.submit(
                     layer,
                     slot,
@@ -2138,6 +2141,7 @@ impl Device {
                     rows,
                     model.situ,
                     addresses,
+                    fence,
                     post.map(|(offsets, prefix)| (&mut self.cs, offsets, prefix)),
                     post_rows,
                     generation,
@@ -2146,6 +2150,10 @@ impl Device {
                     &mut self.implants,
                 )
             };
+            let after = spill.as_mut().map_or(Ok(()), |spill| {
+                spill.after_submit(&self.stream, slot, wide && submitted.is_ok())
+            });
+            return submitted.and(after);
         }
         #[cfg(all(feature = "rocm", feature = "iq3"))]
         {
