@@ -844,12 +844,17 @@ impl Device {
         ));
         #[cfg(not(feature = "iq3"))]
         let mix_b1 = None;
+        // The staged 64-token kernel exists only in the CUDA build of the module.
+        #[cfg(all(feature = "iq3", feature = "cuda"))]
+        const PACKED_DENSE: &[KernelId] = &[KernelId::MvQkWmma, KernelId::MvQkWmma64];
+        #[cfg(all(feature = "iq3", not(feature = "cuda")))]
+        const PACKED_DENSE: &[KernelId] = &[KernelId::MvQkWmma];
         #[cfg(feature = "iq3")]
         let packed_dense = (model.uses_packed_iq()
             && iq3_mode.packed_dense(prefill, std::env::var_os("INK_IQ3_PACKED_DENSE").as_deref()))
         .then_some((
             include_bytes!(concat!(env!("OUT_DIR"), "/qk_wmma.module")).as_slice(),
-            [KernelId::MvQkWmma].as_slice(),
+            PACKED_DENSE,
         ));
         #[cfg(not(feature = "iq3"))]
         let packed_dense = None;
@@ -2343,6 +2348,8 @@ impl Device {
                 KernelId::WhtFoldPages,
                 KernelId::WhtFoldPagesKv4,
                 KernelId::WhtFoldPagesKv4Independent,
+                KernelId::WhtFoldPagesKv4Kb1,
+                KernelId::WhtFoldPagesKv4Kb2,
                 KernelId::WhtFetchUnion,
                 KernelId::WhtFetchUnionIndependent,
                 KernelId::WhtGatherHeads,

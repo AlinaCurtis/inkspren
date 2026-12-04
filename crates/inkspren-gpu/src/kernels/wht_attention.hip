@@ -676,49 +676,26 @@ INK_KERNEL(k_wht_finish) {
 #endif
 
 namespace {
-__device__ __forceinline__ float4 unpack_kv4x4_raw(uint word) {
-    return make_float4(float(int(word & 15u) - 8),
-                       float(int((word >> 4) & 15u) - 8),
-                       float(int((word >> 8) & 15u) - 8),
-                       float(int((word >> 12) & 15u) - 8));
+// One KV4 code as the float c - 8. Placing c in the low mantissa bits of 2^23 and subtracting
+// 2^23 + 8 gives exactly float(int(c) - 8) without the quarter-rate integer conversion.
+__device__ __forceinline__ float kv4_code(uint word, uint shift) {
+    return __uint_as_float(0x4B000000u | ((word >> shift) & 15u)) - 8388616.0f;
 }
 
-__device__ __forceinline__ void dot_kv4_group(
-    const Fold &tile, half *kv, pool::Layout l, uint row, uint head, uint quarter,
-    float (&acc)[3]) {
-    const auto *words = reinterpret_cast<const uint *>(kv) + l.word(0, 0, head, false, row);
-    const float scale = ink_from_f16(scales(kv, l)[l.scale(0, 0, head, false, row)]);
-    float raw[3] = {};
-#if defined(__CUDACC__)
-    #pragma unroll 1
-#else
-    #pragma clang loop unroll(disable)
-#endif
-    for (uint i = 0; i < 4; ++i) {
-        const uint at = quarter * 8 + i * 2;
-        const uint code = words[quarter * 4 + i];
-        const float4 lo = unpack_kv4x4_raw(code);
-        const float4 hi = unpack_kv4x4_raw(code >> 16);
-        #pragma unroll
-        for (uint h = 0; h < 3; ++h) {
-            raw[h] += dot(tile.q[h][at], lo);
-            raw[h] += dot(tile.q[h][at + 1], hi);
-        }
-    }
-    #pragma unroll
-    for (uint h = 0; h < 3; ++h) acc[h] += raw[h] * scale;
+__device__ __forceinline__ float4 unpack_kv4x4_raw(uint word) {
+    return make_float4(kv4_code(word, 0), kv4_code(word, 4), kv4_code(word, 8), kv4_code(word, 12));
 }
 
 __device__ __forceinline__ float4 load_kv4_value_raw(half *kv, pool::Layout l, uint row, uint head, uint lane) {
     const auto *words = reinterpret_cast<const uint *>(kv) + l.word(0, 0, head, true, row);
-    uint16_t packed;
-    ink_memcpy(&packed, reinterpret_cast<const uint16_t *>(words) + lane, sizeof(packed));
-    return unpack_kv4x4_raw(packed);
+    // `words` is 4-byte aligned, so each lane's half word is a 16-bit load (memcpy made it two
+    // byte loads and a permute).
+    return unpack_kv4x4_raw(reinterpret_cast<const uint16_t *>(words)[lane]);
 }
 
 // Stage Q and R once per CTA. The four wave32 accumulators persist across
 // pages: four lanes per key dot, with one four-coordinate V vector per lane.
-template<bool Kv4>
+// KV4 pages use accumulate_page_kv4 below.
 __device__ __forceinline__ void accumulate_page(
     const Fold &tile, const float4 *relb, half *kv, pool::Layout l, uint page_start,
     uint pos, uint count, uint g, uint lane, uint sg, float lastbias,
@@ -729,9 +706,7 @@ __device__ __forceinline__ void accumulate_page(
         const bool valid = i < count;
         float acc[3] = {};
         if (valid) {
-            if constexpr (Kv4) {
-                dot_kv4_group(tile, kv, l, i, g, pp, acc);
-            } else for (uint k = 0; k < HD / 16; ++k) {
+            for (uint k = 0; k < HD / 16; ++k) {
                 const uint at = pp * (HD / 16) + k;
                 const float4 key = read4(kv, l, i, g, at * 4, false);
                 for (uint h = 0; h < 3; ++h) acc[h] += dot(tile.q[h][at], key);
@@ -755,30 +730,136 @@ __device__ __forceinline__ void accumulate_page(
             val[h] = make_float4(val[h].x * w, val[h].y * w, val[h].z * w, val[h].w * w);
             m[h] = high;
         }
-        if constexpr (Kv4) {
-            const auto *v_scales = scales(kv, l) + l.scale(0, 0, g, true, j);
-            for (uint k = 0; k < 8 && j + k < count; ++k) {
+        for (uint k = 0; k < 8 && j + k < count; ++k) {
+            const float4 v = read4(kv, l, j + k, g, lane * 4, true);
+            for (uint h = 0; h < 3; ++h) {
+                const float w = simd_shuffle(p[h], int(k * 4));
+                val[h] = make_float4(val[h].x + v.x * w, val[h].y + v.y * w,
+                                     val[h].z + v.z * w, val[h].w + v.w * w);
+            }
+        }
+    }
+
+}
+
+// After the xor-1 and xor-2 sums, the four lanes of one key hold the same logit, so the last two
+// butterfly steps of simd_max are max(x, x) = x and those of simd_sum are x + x twice: exactly
+// 4x, which the fold's `* 0.25f` takes back exactly. The quad forms skip those steps.
+__device__ __forceinline__ float quad_max(float value) {
+    #pragma unroll
+    for (int offset = 16; offset > 2; offset /= 2) value = max(value, simd_shuffle_xor(value, offset));
+    return value;
+}
+__device__ __forceinline__ float quad_sum(float value) {
+    #pragma unroll
+    for (int offset = 16; offset > 2; offset /= 2) value += simd_shuffle_xor(value, offset);
+    return value;
+}
+
+// The KV4 page fold. Each load of q is shared by KB of a warp's key blocks in the page
+// (keys 8*sg + 32*b + lane/4). Each key keeps its own dot order; the online softmax and the
+// value sums then run block by block, in the same order.
+template<uint KB>
+__device__ __forceinline__ void accumulate_page_kv4(
+    const Fold &tile, const float4 *relb, half *kv, pool::Layout l, uint page_start,
+    uint pos, uint count, uint g, uint lane, uint sg, float lastbias,
+    const float (&sink)[3], float (&m)[3], float (&z)[3], float4 (&val)[3]) {
+    static_assert(page_rows % (32 * KB) == 0);
+    const uint kk = lane >> 2, pp = lane & 3u;
+    for (uint j0 = 8 * sg; j0 < count; j0 += 32 * KB) {
+        uint code[KB][4];
+        float scale[KB];
+        #pragma unroll
+        for (uint b = 0; b < KB; ++b) {
+            const uint i = j0 + 32 * b + kk;
+            if (i < count) {
+                // A key row is 64 bytes and pages are 16-byte aligned: one 16-byte load per lane.
+                const auto *words = reinterpret_cast<const uint *>(kv) + l.word(0, 0, g, false, i);
+                const uint4 quarter = *reinterpret_cast<const uint4 *>(words + pp * 4);
+                code[b][0] = quarter.x; code[b][1] = quarter.y; code[b][2] = quarter.z; code[b][3] = quarter.w;
+                scale[b] = ink_from_f16(scales(kv, l)[l.scale(0, 0, g, false, i)]);
+            } else {
+                #pragma unroll
+                for (uint w = 0; w < 4; ++w) code[b][w] = 0u;
+                scale[b] = 0.f;
+            }
+        }
+        float acc[KB][3];
+        {
+            float raw[KB][3] = {};
+            #pragma unroll
+            for (uint w = 0; w < 4; ++w) {
+                const uint at = pp * 8 + w * 2;
+                float4 qa[3], qb[3];
+                #pragma unroll
+                for (uint h = 0; h < 3; ++h) { qa[h] = tile.q[h][at]; qb[h] = tile.q[h][at + 1]; }
+                #pragma unroll
+                for (uint b = 0; b < KB; ++b) {
+                    const float4 lo = unpack_kv4x4_raw(code[b][w]);
+                    const float4 hi = unpack_kv4x4_raw(code[b][w] >> 16);
+                    #pragma unroll
+                    for (uint h = 0; h < 3; ++h) {
+                        raw[b][h] += dot(qa[h], lo);
+                        raw[b][h] += dot(qb[h], hi);
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint b = 0; b < KB; ++b) {
+                #pragma unroll
+                for (uint h = 0; h < 3; ++h) acc[b][h] = 0.f;
+                const uint i = j0 + 32 * b + kk;
+                if (i < count) {
+                    #pragma unroll
+                    for (uint h = 0; h < 3; ++h) acc[b][h] += raw[b][h] * scale[b];
+                    const uint dist = pos - page_start - i;
+                    if (dist < EXT) {
+                        for (uint h = 0; h < 3; ++h) acc[b][h] += dot(tile.rel[h][pp], relb[dist * 4 + pp]);
+                    }
+                    if (dist == 0) for (auto &x : acc[b]) x += lastbias * 0.25f;
+                }
+            }
+        }
+        #pragma unroll
+        for (uint b = 0; b < KB; ++b) {
+            const uint j = j0 + 32 * b;
+            if (j >= count) break;
+            const bool valid = j + kk < count;
+            float p[3];
+            #pragma unroll
+            for (uint h = 0; h < 3; ++h) {
+                float logit = acc[b][h];
+                logit += simd_shuffle_xor(logit, 1);
+                logit += simd_shuffle_xor(logit, 2);
+                logit = valid ? logit - sink[h] : -INFINITY;
+                const float high = max(m[h], quad_max(logit));
+                const float w = expf(m[h] - high);
+                p[h] = expf(logit - high);
+                z[h] = z[h] * w + quad_sum(p[h]);
+                val[h] = make_float4(val[h].x * w, val[h].y * w, val[h].z * w, val[h].w * w);
+                m[h] = high;
+            }
+            const ink_f16 *v_scales = scales(kv, l) + l.scale(0, 0, g, true, j);
+            const auto value_row = [&](uint k, float vsc) {
                 const float4 v = load_kv4_value_raw(kv, l, j + k, g, lane);
-                const float vsc = ink_from_f16(v_scales[k]);
                 #pragma unroll
                 for (uint h = 0; h < 3; ++h) {
                     const float w = simd_shuffle(p[h], int(k * 4)) * vsc;
                     val[h] = make_float4(val[h].x + v.x * w, val[h].y + v.y * w,
                                          val[h].z + v.z * w, val[h].w + v.w * w);
                 }
-            }
-        } else {
-            for (uint k = 0; k < 8 && j + k < count; ++k) {
-                const float4 v = read4(kv, l, j + k, g, lane * 4, true);
-                for (uint h = 0; h < 3; ++h) {
-                    const float w = simd_shuffle(p[h], int(k * 4));
-                    val[h] = make_float4(val[h].x + v.x * w, val[h].y + v.y * w,
-                                         val[h].z + v.z * w, val[h].w + v.w * w);
-                }
+            };
+            if (j + 8 <= count) {
+                // A block's eight value scales start at a multiple of 8 halves: one 16-byte load.
+                struct alignas(16) Half8 { ink_f16 h[8]; };
+                const Half8 sc = *reinterpret_cast<const Half8 *>(v_scales);
+                #pragma unroll
+                for (uint k = 0; k < 8; ++k) value_row(k, ink_from_f16(sc.h[k]));
+            } else {
+                for (uint k = 0; j + k < count; ++k) value_row(k, ink_from_f16(v_scales[k]));
             }
         }
     }
-
 }
 
 __device__ __forceinline__ void accumulate_centroid(
@@ -865,7 +946,7 @@ __device__ __forceinline__ void resolve_range(
 }
 
 
-template<bool Kv4, uint Group = sp::subgroup>
+template<bool Kv4, uint Group = sp::subgroup, uint KB = 4>
 __device__ __forceinline__ void fold_pages(
     const FoldArgs &f, const uchar *PB, float *A, Fold &tile, float *scratch) {
     const auto &s = f.sparse;
@@ -904,7 +985,11 @@ __device__ __forceinline__ void fold_pages(
         if (exact) {
             const uint entry = f.head_table ? (page - f.begin) * NKV + g : page - f.begin;
             auto *kv = reinterpret_cast<half *>(tables[entry]);
-            accumulate_page<Kv4>(tile, relb, kv, l, start, pos, count, g, lane, sg, d.lastbias, sink, m, z, val);
+            if constexpr (Kv4) {
+                accumulate_page_kv4<KB>(tile, relb, kv, l, start, pos, count, g, lane, sg, d.lastbias, sink, m, z, val);
+            } else {
+                accumulate_page(tile, relb, kv, l, start, pos, count, g, lane, sg, d.lastbias, sink, m, z, val);
+            }
         } else if (sg == turn % 4) {
             // All three grouped query heads use the same selected/centroid decision.
             if (s.style == 1) {
@@ -942,6 +1027,7 @@ __device__ __forceinline__ void fold_pages(
     }
 }
 
+
 } // namespace
 
 INK_KERNEL(k_wht_fold_pages) {
@@ -960,6 +1046,18 @@ INK_KERNEL(k_wht_fold_pages_kv4_independent) {
     __shared__ Fold tile;
     __shared__ float scratch[HD];
     fold_pages<true, 1>(arg<FoldArgs>(packed_args), PB, A, tile, scratch);
+}
+
+INK_KERNEL(k_wht_fold_pages_kv4_kb1) {
+    __shared__ Fold tile;
+    __shared__ float scratch[HD];
+    fold_pages<true, sp::subgroup, 1>(arg<FoldArgs>(packed_args), PB, A, tile, scratch);
+}
+
+INK_KERNEL(k_wht_fold_pages_kv4_kb2) {
+    __shared__ Fold tile;
+    __shared__ float scratch[HD];
+    fold_pages<true, sp::subgroup, 2>(arg<FoldArgs>(packed_args), PB, A, tile, scratch);
 }
 
 INK_KERNEL(k_wht_merge_pages) {

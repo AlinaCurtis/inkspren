@@ -125,6 +125,24 @@ fn cuda_dp4a_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("INK_CUDA_DP4A").is_none_or(|v| v != "0"))
 }
 
+/// CUDA K-quant dense prefill with staged activations and 64-token tiles: on unless
+/// `INK_QK_STAGED=0`. Both kernels give the same output.
+fn qk_staged() -> bool {
+    static STAGED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STAGED.get_or_init(|| std::env::var_os("INK_QK_STAGED").is_none_or(|v| v != "0"))
+}
+
+/// Key blocks per q load in the KV4 page fold: `INK_FOLD_KB=1|2|4` (default 4). Every setting
+/// gives the same output.
+fn fold_key_blocks() -> usize {
+    static BLOCKS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BLOCKS.get_or_init(|| match std::env::var("INK_FOLD_KB").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 4,
+    })
+}
+
 fn image_row(images: &[ImageRows], pos: usize) -> Option<(&ImageRows, usize)> {
     images.iter().find_map(|rows| rows.row(pos).map(|row| (rows, row)))
 }
@@ -579,9 +597,14 @@ impl<'a> Step<'a> {
                     prepared, sparse, table, partial, range, rows, emit,
                 )
                 .per_head(per_head)]);
+                let kernel = match fold_key_blocks() {
+                    1 if fold_kernel == KernelId::WhtFoldPagesKv4 => KernelId::WhtFoldPagesKv4Kb1,
+                    2 if fold_kernel == KernelId::WhtFoldPagesKv4 => KernelId::WhtFoldPagesKv4Kb2,
+                    _ => fold_kernel,
+                };
                 issue(
                     device,
-                    fold_kernel,
+                    kernel,
                     &args,
                     (rows as u32, NKV as u32, tiles as u32),
                     None,
@@ -2397,6 +2420,17 @@ impl<'a> Step<'a> {
             mv,
             tokens: tokens as u32,
         };
+        // CUDA: the K-quant projection stages activations for 64-token tiles.
+        if cfg!(feature = "cuda") && kernel == KernelId::MvQkWmma && qk_staged() {
+            return self.go_in(
+                KernelId::MvQkWmma64,
+                &args,
+                (blocks, tokens.div_ceil(64), 1),
+                128,
+                arenas,
+                0,
+            );
+        }
         let token_tile = if (cfg!(feature = "rocm")
             && matches!(kernel, KernelId::MvQ8Wmma | KernelId::MvQkWmma))
             || (cfg!(feature = "cuda") && matches!(kernel, KernelId::MvQ8Wmma))

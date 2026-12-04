@@ -210,6 +210,82 @@ __device__ __forceinline__ void project(const Seg &s, uint stride, uint row0, ui
     else project<false, Block>(s, stride, row0, token, lane, base, A);
 }
 #endif
+
+#if defined(__CUDACC__) && !defined(INK_CUDA_DENSE_GFX12_LAYOUT)
+// 64 rows x up to 64 tokens per CTA. The four warps share fp16 activations staged in shared
+// memory 64 K columns at a time, and each warp reuses one dequantized A fragment for up to
+// eight n8 tiles. Every output still takes one m16n8k16 per K16 step, in K order, with the
+// operands project<TwoTiles> gives it (the same dequant_pair weights, the same pair()
+// rounding of the activations), so the results are identical.
+constexpr uint QK_KC = 64;              // K columns staged per pass
+constexpr uint QK_ROW = QK_KC / 2 + 4;  // words per staged token; the 4 extra words make B reads conflict-free
+struct QkStage { uint32_t x[64][QK_ROW]; };
+
+template<uint NT, class Block>
+__device__ __forceinline__ void project_staged(const Seg &s, uint stride, uint row0, uint token0,
+                                               uint lane_id, const uchar *base, float *A, QkStage &st) {
+    const Lane lane(lane_id);
+    const uint tid = threadIdx.x;
+    const auto *w0 = reinterpret_cast<const Block *>(base + (row0 + lane.group) * s.row_bytes);
+    const auto *w1 = reinterpret_cast<const Block *>(base + (row0 + lane.group + 8) * s.row_bytes);
+    float c[2 * NT][4] = {};
+    for (uint k = 0; k < s.K; k += 256, ++w0, ++w1) {
+        const float d0 = __half2float(w0->d), d1 = __half2float(w1->d);
+        float dm0 = 0, dm1 = 0;
+        if constexpr (std::is_same_v<Block, ink_quant::block_q5_K> || std::is_same_v<Block, ink_quant::block_q4_K>) {
+            dm0 = __half2float(w0->dmin);
+            dm1 = __half2float(w1->dmin);
+        }
+        for (uint kc = 0; kc < 256; kc += QK_KC) {
+            // NT*16 tokens x 64 columns, 16 float4 per token, converted once for all four warps.
+            #pragma unroll
+            for (uint it = 0; it < NT * 2; ++it) {
+                const uint idx = it * 128 + tid, tok = idx / 16, q4 = idx % 16;
+                const float4 v = *reinterpret_cast<const float4 *>(
+                    A + (token0 + tok) * stride + s.in_off + k + kc + q4 * 4);
+                *reinterpret_cast<uint2 *>(&st.x[tok][q4 * 2]) = make_uint2(pair(v.x, v.y), pair(v.z, v.w));
+            }
+            __syncthreads();
+#pragma unroll 1
+            for (uint i = kc / 16; i < (kc + QK_KC) / 16; ++i) {
+                const uint f = lane.pair_k;
+                const Weights w{dequant_pair(*w0, i, f, d0, dm0), dequant_pair(*w1, i, f, d1, dm1),
+                                dequant_pair(*w0, i, f + 8, d0, dm0), dequant_pair(*w1, i, f + 8, d1, dm1)};
+                // Word of the K pair (16i + 2t, +1) in this pass; +4 words is K + 8.
+                const uint col = (i * 16 - kc + f) / 2;
+                #pragma unroll
+                for (uint n = 0; n < 2 * NT; ++n) {
+                    const uint32_t *row = st.x[n * 8 + lane.group];
+                    ink_cuda_mma::mma_f16_m16n8k16(w.a0, w.a1, w.a2, w.a3, row[col], row[col + 4],
+                                                   c[n][0], c[n][1], c[n][2], c[n][3]);
+                }
+            }
+            __syncthreads();
+        }
+    }
+    // Tile::store per n8 tile: C lanes hold tokens 2t, 2t+1 of rows g and g+8.
+    float *y = A + token0 * stride + s.out_off + row0;
+    #pragma unroll
+    for (uint n = 0; n < 2 * NT; ++n) {
+        float *out = y + (n * 8 + lane.pair_k) * stride + lane.group;
+        out[0] = c[n][0];
+        out[stride] = c[n][1];
+        out[8] = c[n][2];
+        out[stride + 8] = c[n][3];
+    }
+}
+
+template<class Block>
+__device__ __forceinline__ void project_staged(const Seg &s, uint stride, uint row0, uint token,
+                                               uint lane, uint tokens, const uchar *base, float *A,
+                                               QkStage &st) {
+    const uint rem = tokens - token;  // a multiple of 16 (covered_rows)
+    if (rem >= 64) project_staged<4, Block>(s, stride, row0, token, lane, base, A, st);
+    else if (rem >= 48) project_staged<3, Block>(s, stride, row0, token, lane, base, A, st);
+    else if (rem >= 32) project_staged<2, Block>(s, stride, row0, token, lane, base, A, st);
+    else project_staged<1, Block>(s, stride, row0, token, lane, base, A, st);
+}
+#endif
 } // namespace
 
 INK_KERNEL(k_mv_qk_wmma) {
@@ -239,3 +315,25 @@ INK_KERNEL(k_mv_qk_wmma) {
     else project<ink_quant::block_q6_K>(s, args.tstride, row0, token, lane, batch.tokens, base, A, x_lds);
 #endif
 }
+
+#if defined(__CUDACC__) && !defined(INK_CUDA_DENSE_GFX12_LAYOUT)
+// k_mv_qk_wmma with 64-token tiles and staged activations (CUDA only; grid y = tokens / 64).
+INK_KERNEL(k_mv_qk_wmma64) {
+    (void)KV; (void)CS; (void)toks;
+    const auto &batch = arg<MvQ8Args>(packed_args);
+    const auto &args = batch.mv;
+    uint si = 0;
+    while (si + 1 < args.nseg && blockIdx.x >= args.seg[si + 1].tg_start) ++si;
+    const Seg &s = args.seg[si];
+    const uint row0 = (blockIdx.x - s.tg_start) * 64 + threadIdx.x / 32 * 16;
+    const uchar *base = (s.weight_src == 1 ? PB : W) + ((ulong(s.w_hi) << 32) | s.w_lo);
+    const uint lane = threadIdx.x % 32;
+    const uint token = blockIdx.y * 64;
+    __shared__ QkStage st;
+    if (s.wtype == 12) project_staged<ink_quant::block_q4_K>(s, args.tstride, row0, token, lane, batch.tokens, base, A, st);
+    else if (s.wtype == 13) project_staged<ink_quant::block_q5_K>(s, args.tstride, row0, token, lane, batch.tokens, base, A, st);
+    else if (s.wtype == 18) project_staged<ink_quant::block_iq3_xxs>(s, args.tstride, row0, token, lane, batch.tokens, base, A, st);
+    else if (s.wtype == 23) project_staged<ink_quant::block_iq4_xs>(s, args.tstride, row0, token, lane, batch.tokens, base, A, st);
+    else project_staged<ink_quant::block_q6_K>(s, args.tstride, row0, token, lane, batch.tokens, base, A, st);
+}
+#endif

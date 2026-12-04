@@ -614,47 +614,54 @@ fn cuda_hip_kv4_oracle() -> Result<()> {
                 launch(KernelId::WhtGatherHeads, ArgPack::new(&[args]), &mut arena, (count as u32, 4, 1), 256)
             })?
             .expect("ColdCache should be allocated for 64-page reserve");
-        let (cold_ptr, cold_guard) = table_buf.device_ptr(&stream);
-        let fold_cold = FoldArgs::new(
-            base,
-            selection,
-            cold_ptr as usize,
-            partial_addr,
-            0..FAR,
-            rows,
-            false,
-        )
-        .per_head(true);
-        launch(
-            KernelId::WhtFoldPagesKv4,
-            ArgPack::new(&[fold_cold]),
-            &mut arena,
-            (rows as u32, NKV as u32, 1),
-            128,
-        )?;
-        drop(cold_guard);
         let end = (POS + rows).div_ceil(PAGE_ROWS);
-        let hot = page_table.slice(FAR..);
-        let (hot_ptr, hot_guard) = hot.device_ptr(&stream);
-        let fold_hot = FoldArgs::new(
-            base,
-            selection,
-            hot_ptr as usize,
-            partial_addr,
-            FAR..end,
-            rows,
-            true,
-        );
-        launch(
-            KernelId::WhtFoldPagesKv4,
-            ArgPack::new(&[fold_hot]),
-            &mut arena,
-            (rows as u32, NKV as u32, 1),
-            128,
-        )?;
-        drop(hot_guard);
-        let data = stream.clone_dtoh(&arena)?;
-        stream.synchronize()?;
+        // The cold fold leaves a partial that the hot fold merges and emits; folds read only the
+        // query side of the arena, so each kernel can rerun the pair on the same arena.
+        let fold_pair = |kernel: KernelId, arena: &mut Buffer<f32>| -> Result<Vec<f32>> {
+            let grid = (rows as u32, NKV as u32, 1);
+            let (cold_ptr, cold_guard) = table_buf.device_ptr(&stream);
+            let fold_cold = FoldArgs::new(
+                base,
+                selection,
+                cold_ptr as usize,
+                partial_addr,
+                0..FAR,
+                rows,
+                false,
+            )
+            .per_head(true);
+            launch(kernel, ArgPack::new(&[fold_cold]), arena, grid, 128)?;
+            drop(cold_guard);
+            let hot = page_table.slice(FAR..);
+            let (hot_ptr, hot_guard) = hot.device_ptr(&stream);
+            let fold_hot = FoldArgs::new(
+                base,
+                selection,
+                hot_ptr as usize,
+                partial_addr,
+                FAR..end,
+                rows,
+                true,
+            );
+            launch(kernel, ArgPack::new(&[fold_hot]), arena, grid, 128)?;
+            drop(hot_guard);
+            let data = stream.clone_dtoh(arena)?;
+            stream.synchronize()?;
+            Ok(data)
+        };
+        let data = fold_pair(KernelId::WhtFoldPagesKv4, &mut arena)?;
+        // The folds that share each q load over fewer key blocks must match the default fold
+        // bit for bit, including the partial last page.
+        for kernel in [KernelId::WhtFoldPagesKv4Kb1, KernelId::WhtFoldPagesKv4Kb2] {
+            let multi = fold_pair(kernel, &mut arena)?;
+            for r in 0..rows {
+                let at = (rows - 1 - r) * STRIDE + OUT;
+                let (a, b) = (&data[at..][..NH * HD], &multi[at..][..NH * HD]);
+                if let Some(i) = a.iter().zip(b).position(|(x, y)| x.to_bits() != y.to_bits()) {
+                    panic!("{kernel:?} row={r} coord={i}: {} vs default fold {}", b[i], a[i]);
+                }
+            }
+        }
         if pass == 0 {
             assert_eq!(
                 cached_cold.traffic.h2d - h2d_before,
