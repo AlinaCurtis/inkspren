@@ -3,6 +3,7 @@
 #include "lowbit_quant.h"
 #include "routed_down_q8_layout.h"
 #include "routed_q8.h"
+#include "routed_codebooks_packed.h"
 
 namespace {
 using namespace ink_mmvq;
@@ -201,8 +202,10 @@ struct CodebookLds<Format::iq2_s> {
 };
 
 #if defined(__CUDACC__)
+// The previous CUDA decode gate_up, kept as k_mmvq_gu_<format>_ref: the bit-exactness reference
+// for gate_up below (test gate_up_matches_reference) and an A/B switch (INK_MMVQ_GU_REF=1).
 template <Format F>
-__device__ __forceinline__ void gate_up(
+__device__ __forceinline__ void gate_up_ref(
     const uint8_t *__restrict__ stack, const ExpertAddress *__restrict__ addresses,
     const float *__restrict__ scales, const float *__restrict__ routes,
     const Q8_1 *__restrict__ q, float *__restrict__ act,
@@ -317,6 +320,210 @@ __device__ __forceinline__ void gate_up(
                 }
                 act[slot * hidden + r0 + rr] = value;
             }
+        }
+    }
+}
+// Decode gate_up codebooks (CUDA). Every IQ2 grid byte is 0x08, 0x19 or 0x2b, so an entry is
+// eight levels in {0, 1, 2}, stored in 16 bits (grid_*_p16, 512 B to 2 KB per table instead of
+// 2 to 8 KB). A __byte_perm selector nibble (level | sign << 2) picks the signed byte from
+// {+8, +25, +43, 0, -8, -25, -43, 0}, so one PRMT yields four signed weights, bit-identical to
+// signed_codebook_word. Tables are copied from global memory with 16-byte loads: the old
+// prologue read __constant__ with a different address on each lane, which serializes.
+__device__ __forceinline__ uint32_t sign_nibbles(uint32_t s8) {
+    // Sign bit i -> bit 4i + 2. Each multiply adds non-overlapping shifted copies.
+    uint32_t t = (s8 * 0x1001u) & 0x000F000Fu;  // bits 0-3 stay, 4-7 -> 16-19
+    t = (t * 0x41u) & 0x03030303u;              // -> 0,1 | 8,9 | 16,17 | 24,25
+    return (t * 0x24u) & 0x44444444u;           // even -> +2, odd -> +5
+}
+
+// 2-bit levels in the low 16 bits of x -> one level per nibble (bits 0-1 of each nibble).
+__device__ __forceinline__ uint32_t spread_levels(uint32_t x) {
+    x = __byte_perm(x, 0u, 0x4140u);            // bytes b0, 0, b1, 0
+    x = (x | (x << 4)) & 0x0F0F0F0Fu;
+    return (x | (x << 2)) & 0x33333333u;
+}
+
+__device__ __forceinline__ uint2 perm_words(uint32_t table, uint32_t table_hi, uint32_t sel) {
+    return make_uint2(__byte_perm(table, table_hi, sel), __byte_perm(table, table_hi, sel >> 16));
+}
+
+template <Format F>
+struct GuCodebook {  // IQ2_XXS, IQ2_XS, IQ2_S
+    static constexpr uint32_t n = F == Format::iq2_xxs ? 256u : F == Format::iq2_xs ? 512u : 1024u;
+    alignas(16) uint16_t lut[n];
+    __device__ __forceinline__ void load(uint32_t tid) {
+        const uint16_t *grid = F == Format::iq2_xxs ? grid_iq2_xxs_p16
+                             : F == Format::iq2_xs ? grid_iq2_xs_p16 : grid_iq2_s_p16;
+        const uint4 *src = reinterpret_cast<const uint4 *>(grid);
+        uint4 *dst = reinterpret_cast<uint4 *>(lut);
+        #pragma unroll
+        for (uint32_t i = tid; i < n / 8u; i += 128u) dst[i] = src[i];
+        __syncthreads();
+    }
+    // Two dp4a words: weights 0-3 and 4-7, signed by bits 0-7 of signs.
+    __device__ __forceinline__ uint2 words(uint32_t grid, uint32_t signs) const {
+        return perm_words(0x002b1908u, 0x00d5e7f8u, spread_levels(lut[grid]) | sign_nibbles(signs));
+    }
+};
+
+template <>
+struct GuCodebook<Format::iq3_xxs> {
+    CodebookLds<Format::iq3_xxs> lds;
+    __device__ __forceinline__ void load(uint32_t tid) { lds.load(tid); }
+    __device__ __forceinline__ uint2 words(uint32_t grid, uint32_t signs) const {
+        const uint64_t p = lds.lookup(grid);
+        return make_uint2(signed_codebook_word(uint32_t(p), signs),
+                          signed_codebook_word(uint32_t(p >> 32), signs >> 4));
+    }
+};
+
+template <>
+struct GuCodebook<Format::iq1_s> {
+    alignas(16) uint16_t lut[2048];
+    __device__ __forceinline__ void load(uint32_t tid) {
+        const uint4 *src = reinterpret_cast<const uint4 *>(grid_iq1_s_g);
+        uint4 *dst = reinterpret_cast<uint4 *>(lut);
+        dst[tid] = src[tid];
+        dst[tid + 128u] = src[tid + 128u];
+        __syncthreads();
+    }
+    // The weights (l - 1) * 8 + delta8 (l in {0, 1, 2}, delta8 = +-1) from one PRMT per word
+    // against {-7, 1, 9} or {-9, -1, 7}; the same bytes as ink_quant::iq1_s_word.
+    __device__ __forceinline__ static uint2 words(const ink_quant::Iq1Octet &o) {
+        return perm_words(o.delta8 > 0 ? 0x000901f9u : 0x0007fff7u, 0u, spread_levels(o.grid));
+    }
+};
+
+// Each warp owns 4 rows (gate and up). Per 256-column block it first issues every weight load of
+// all 4 rows, then does the dot products, so a block costs one DRAM round trip instead of one
+// per row: the old loop waited on each row's loads after the previous row's shuffles, and
+// stalled on long scoreboard ~50 % of the time. Lane mapping, integer sums and the per-row
+// float accumulation order are those of gate_up_ref, so the results are bit-identical.
+template <Format F>
+__device__ __forceinline__ void gate_up(
+    const uint8_t *__restrict__ stack, const ExpertAddress *__restrict__ addresses,
+    const float *__restrict__ scales, const float *__restrict__ routes,
+    const Q8_1 *__restrict__ q, float *__restrict__ act,
+    float beta, float lbeta, float inv_beta, float inv_lbeta) {
+    constexpr uint32_t R = 4u;
+    __shared__ GuCodebook<F> cb;
+    cb.load(threadIdx.x);
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t part = lane & 3u;
+    const uint32_t r0 = (blockIdx.x * waves + (threadIdx.x >> 5)) * R;
+    const uint32_t slot = blockIdx.y;
+    const float id = routes[slot];
+    const auto base = valid_route(id)
+        ? (addresses
+            ? as_global_ptr<uint8_t>(addresses[uint32_t(id)].gu)
+            : as_global_ptr<uint8_t>(stack + uint32_t(id) * expert_bytes<F>))
+        : nullptr;
+    if (!base) {
+        if (lane == 0u) {
+            const float inv = invalid();
+            #pragma unroll
+            for (uint32_t r = 0u; r < R; ++r) act[slot * hidden + r0 + r] = inv;
+        }
+        return;
+    }
+    const float s = scales ? scales[uint32_t(id)] : 1.0f;
+    const auto gate0 = base + r0 * row_bytes<F>;
+    const auto up0 = gate0 + hidden * row_bytes<F>;
+    float g[R], u[R];
+    #pragma unroll
+    for (uint32_t rr = 0u; rr < R; ++rr) g[rr] = u[rr] = 0.0f;
+    #pragma unroll 1
+    for (uint32_t b = 0; b < width / block_cols; ++b) {
+        const uint32_t g_idx = b * 8 + (lane >> 2);
+        const uint2 q01 = load_q8_pair(q, g_idx, part);
+        const float dq = q8_d(q[g_idx]);
+        float gd[R], ud[R];
+        if constexpr (F == Format::iq1_s) {
+            ink_quant::Iq1Octet gc[R], uc[R];
+            #pragma unroll
+            for (uint32_t rr = 0u; rr < R; ++rr) {
+                const auto gb = gate0 + rr * row_bytes<F> + b * block_bytes<F>;
+                const auto ub = up0 + rr * row_bytes<F> + b * block_bytes<F>;
+                gd[rr] = __half2float(__ushort_as_half(uint16_t(le16(gb))));
+                ud[rr] = __half2float(__ushort_as_half(uint16_t(le16(ub))));
+                gc[rr] = ink_quant::iq1_s_octet(gb, lane, gd[rr], cb.lut);
+                uc[rr] = ink_quant::iq1_s_octet(ub, lane, ud[rr], cb.lut);
+            }
+            #pragma unroll
+            for (uint32_t rr = 0u; rr < R; ++rr) {
+                const uint2 gw = GuCodebook<F>::words(gc[rr]);
+                const uint2 uw = GuCodebook<F>::words(uc[rr]);
+                int gs = dot4(gw.y, q01.y, dot4(gw.x, q01.x));
+                int us = dot4(uw.y, q01.y, dot4(uw.x, q01.x));
+                gs += ink_subwarp_xor<4>(gs, 1);
+                us += ink_subwarp_xor<4>(us, 1);
+                const int go = ink_subwarp_xor<4>(gs, 2);
+                const int uo = ink_subwarp_xor<4>(us, 2);
+                if (part == 0) {
+                    g[rr] += (gc[rr].scale * dq) * float(gs + go);
+                    u[rr] += (uc[rr].scale * dq) * float(us + uo);
+                }
+            }
+        } else {
+            Octet gc[R], uc[R];
+            #pragma unroll
+            for (uint32_t rr = 0u; rr < R; ++rr) {
+                const auto gb = gate0 + rr * row_bytes<F> + b * block_bytes<F>;
+                const auto ub = up0 + rr * row_bytes<F> + b * block_bytes<F>;
+                gd[rr] = __half2float(__ushort_as_half(uint16_t(le16(gb))));
+                ud[rr] = __half2float(__ushort_as_half(uint16_t(le16(ub))));
+                gc[rr] = unpack<F>(gb, lane);
+                uc[rr] = unpack<F>(ub, lane);
+            }
+            #pragma unroll
+            for (uint32_t rr = 0u; rr < R; ++rr) {
+                const uint2 gw = cb.words(gc[rr].grid, gc[rr].signs);
+                const uint2 uw = cb.words(uc[rr].grid, uc[rr].signs);
+                const int gls = int(gc[rr].twice_scale >> 1);
+                const int uls = int(uc[rr].twice_scale >> 1);
+                int gls1 = 0, uls1 = 0;
+                if constexpr (F != Format::iq2_xxs && F != Format::iq3_xxs) {
+                    gls1 = ink_subwarp_xor<4>(gls, 2);
+                    uls1 = ink_subwarp_xor<4>(uls, 2);
+                }
+                int gs = dot4(gw.y, q01.y, dot4(gw.x, q01.x));
+                int us = dot4(uw.y, q01.y, dot4(uw.x, q01.x));
+                gs += ink_subwarp_xor<4>(gs, 1);
+                us += ink_subwarp_xor<4>(us, 1);
+                const int go = ink_subwarp_xor<4>(gs, 2);
+                const int uo = ink_subwarp_xor<4>(us, 2);
+                if (part == 0) {
+                    int ga, ua;
+                    if constexpr (F == Format::iq2_xxs) {
+                        ga = (gs + go) * (2 * gls + 1) / 8;
+                        ua = (us + uo) * (2 * uls + 1) / 8;
+                    } else if constexpr (F == Format::iq3_xxs) {
+                        const int gcomb = gs + go;
+                        const int ucomb = us + uo;
+                        ga = (gls * gcomb + gcomb / 2) / 2;
+                        ua = (uls * ucomb + ucomb / 2) / 2;
+                    } else {
+                        ga = (gs * gls + go * gls1 + (gs + go) / 2) / 4;
+                        ua = (us * uls + uo * uls1 + (us + uo) / 2) / 4;
+                    }
+                    g[rr] += (gd[rr] * dq) * float(ga);
+                    u[rr] += (ud[rr] * dq) * float(ua);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint32_t rr = 0u; rr < R; ++rr) {
+        const float gr = simd_sum(g[rr]);
+        const float ur = simd_sum(u[rr]);
+        if (lane == 0u) {
+            float value = invalid();
+            const float gs_v = gr * s, us_v = ur * s;
+            if (isfinite(gs_v) && isfinite(us_v)) {
+                const float sigmoid = 1.0f / (1.0f + expf(-gs_v));
+                value = (beta * tanhf(gs_v * inv_beta) * sigmoid) * (lbeta * tanhf(us_v * inv_lbeta));
+            }
+            act[slot * hidden + r0 + rr] = value;
         }
     }
 }
@@ -447,6 +654,22 @@ GU(iq2_xxs)
 GU(iq2_xs)
 GU(iq2_s)
 GU(iq1_s)
+
+#if defined(__CUDACC__)
+#define GU_REF(F) \
+extern "C" __global__ __launch_bounds__(128) void k_mmvq_gu_##F##_ref( \
+    const uint8_t *stack, const ExpertAddress *table, const float *scales, \
+    const float *arena, uint32_t routes, const Q8_1 *q, float *act, \
+    float beta, float lbeta, float inv_beta, float inv_lbeta) { \
+    gate_up_ref<Format::F>(stack, table, scales, arena + routes, q, act, beta, lbeta, inv_beta, inv_lbeta); \
+}
+GU_REF(iq3_xxs)
+GU_REF(iq2_xxs)
+GU_REF(iq2_xs)
+GU_REF(iq2_s)
+GU_REF(iq1_s)
+#undef GU_REF
+#endif
 
 namespace {
 template <Format F, uint32_t TileW>

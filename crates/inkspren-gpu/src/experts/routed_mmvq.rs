@@ -37,12 +37,13 @@ impl RoutedMmvq {
             include_bytes!(concat!(env!("OUT_DIR"), "/routed_mmvq.module")),
         )?;
         let load = |name: &str| -> Result<Function> { Ok(module.load_function(name)?) };
+        let gu_suffix = gu_kernel_suffix();
         Ok(Self {
             quantize_x: load("k_mmvq_quantize_x")?,
             quantize_x_batch: load("k_mmvq_quantize_x_batch")?,
             quantize_situ: load("k_mmvq_quantize_situ")?,
             gu: load_formats(GuFormat::ALL, |f| {
-                load(&format!("k_mmvq_gu_{}", f.suffix()))
+                load(&format!("k_mmvq_gu_{}{gu_suffix}", f.suffix()))
             })?,
             grouped_gu: load_formats(GuFormat::ALL, |f| {
                 load(&format!("k_mmvq_grouped_gu_{}", f.suffix()))
@@ -270,6 +271,17 @@ impl RoutedMmvq {
                 .launch(grid((FF / GROUP_COLS).div_ceil(16), TOPK))?;
         }
         Ok(())
+    }
+}
+
+/// `INK_MMVQ_GU_REF=1` selects the previous CUDA decode gate_up kernels (`k_mmvq_gu_*_ref`),
+/// for A/B runs. Both produce bit-identical results.
+fn gu_kernel_suffix() -> &'static str {
+    if cfg!(feature = "cuda") && std::env::var_os("INK_MMVQ_GU_REF").is_some_and(|v| v == "1") {
+        eprintln!("[inkspren] decode gate_up: reference kernels (INK_MMVQ_GU_REF=1)");
+        "_ref"
+    } else {
+        ""
     }
 }
 
@@ -544,6 +556,93 @@ mod tests {
                 b[..2].copy_from_slice(&0x1c00u16.to_le_bytes());
             }
         }
+    }
+
+    /// The CUDA decode gate_up kernels must match the previous ones (`k_mmvq_gu_*_ref`) bit for
+    /// bit, on random weights for every row of every routed expert, in all five formats.
+    #[test]
+    #[ignore = "requires an exclusive supported GPU lease"]
+    fn gate_up_matches_reference() -> Result<()> {
+        if !cfg!(feature = "cuda") {
+            return Ok(());
+        }
+        let ctx = crate::driver::new_context(crate::driver::device_ordinal()?)?;
+        crate::driver::validate_device(&ctx)?;
+        let stream = ctx.default_stream();
+        let mut op = RoutedMmvq::new(&stream)?;
+        let module = crate::driver::load_module(
+            stream.context(),
+            include_bytes!(concat!(env!("OUT_DIR"), "/routed_mmvq.module")),
+        )?;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let scales: [f32; 8] = std::array::from_fn(|id| 0.75 + id as f32 / 16.0);
+        let dev_scales = stream.clone_htod(&scales)?;
+        let scale = dev_scales.device_ptr(&stream).0 as u64;
+        let x = 16usize;
+        let routes = E + 32;
+        let mut arena = vec![0.0f32; E + 64];
+        for v in &mut arena[x..x + E] {
+            *v = ((next() % 20001) as f32 - 10000.0) / 4096.0;
+        }
+        arena[x + 40..x + 72].fill(0.0);
+        for (i, &id) in ROUTES.iter().enumerate() {
+            arena[routes + i] = id as f32;
+            arena[routes + TOPK + i] = (i + 1) as f32 / 32.0;
+        }
+        let arena = stream.clone_htod(&arena)?;
+        let mut act = stream.alloc_zeros::<f32>(FF * TOPK)?;
+        let mut act_ref = stream.alloc_zeros::<f32>(FF * TOPK)?;
+        let (beta, lbeta) = (7.0f32, 3.0f32);
+        for (fi, format) in GuFormat::ALL.into_iter().enumerate() {
+            let block = [66usize, 74, 82, 98, 50][fi];
+            let rb = E / 256 * block;
+            let mut data = vec![0u8; TOPK * E * rb];
+            for b in data.chunks_exact_mut(block) {
+                for v in b.iter_mut() {
+                    *v = next() as u8;
+                }
+                // A finite block scale, +-2^-10..2^-4.
+                let bits = (next() as u16 & 0x83ff) | ((5 + (next() % 7) as u16) << 10);
+                b[..2].copy_from_slice(&bits.to_le_bytes());
+            }
+            let dev = stream.clone_htod(&data)?;
+            let w = MmvqWeights { stack: dev.device_ptr(&stream).0 as u64, table: 0, scale };
+            unsafe {
+                op.gate_up(fi, w, &arena, x as u32, routes as u32, &mut act, beta, lbeta)?;
+            }
+            let reference = module.load_function(&format!("k_mmvq_gu_{}_ref", format.suffix()))?;
+            unsafe {
+                stream
+                    .launch_builder(&reference)
+                    .arg(&w.stack)
+                    .arg(&w.table)
+                    .arg(&w.scale)
+                    .arg(&arena)
+                    .arg(&(routes as u32))
+                    .arg(&op.scratch)
+                    .arg(&mut act_ref)
+                    .arg(&beta)
+                    .arg(&lbeta)
+                    .arg(&beta.recip())
+                    .arg(&lbeta.recip())
+                    .launch(grid(FF / 16, TOPK))?;
+            }
+            let seen = stream.clone_dtoh(&act)?;
+            let expected = stream.clone_dtoh(&act_ref)?;
+            let suffix = format.suffix();
+            assert!(expected.iter().all(|v| v.is_finite()), "{suffix}: reference not finite");
+            let diff = expected.iter().zip(&seen).position(|(a, b)| a.to_bits() != b.to_bits());
+            if let Some(i) = diff {
+                panic!("{suffix}: first difference at {i}: {} vs reference {}", seen[i], expected[i]);
+            }
+        }
+        Ok(())
     }
 
     #[test]
