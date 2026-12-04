@@ -791,6 +791,12 @@ impl Pool {
                 .proportional_cache_reserve_bytes(self.pages, self.payload_cap)
     }
 
+    /// Whether the whole prompt's pages fit in VRAM. With `scratch` (the narrowest wide
+    /// arena), they must also fit together with the cold-cache tier that their count
+    /// reserves (`headroom_reserve` grows with resident pages), and leave room for that
+    /// arena: the arena may use the cold-cache reserve, since it is freed before decode.
+    /// Without the arena the prompt would prefill at B256, ~1.5x slower than a wide
+    /// prefill that spills its oldest pages.
     pub fn can_reserve_prefill(
         &self,
         device: &Device,
@@ -798,6 +804,7 @@ impl Pool {
         slots: impl Iterator<Item = usize>,
         end: usize,
         next: usize,
+        scratch: Option<usize>,
     ) -> Result<bool> {
         // Wide scratch is optional. Admit it only after reserving a fully resident
         // prefill; otherwise let real chunk boundaries seal pages before recycling.
@@ -819,13 +826,22 @@ impl Pool {
                 .as_ref()
                 .map_or(0, |s| s.summary_growth(slot, end) * size_of::<u32>());
         }
-        let free = device
-            .pager_headroom(
-                overhead + self.allocation(),
-                self.headroom_reserve(),
-            )?
-            .available();
-        Ok(workspace <= free && payload <= self.payload_room(free - workspace))
+        let occupied = overhead + self.allocation();
+        let Some(scratch) = scratch else {
+            let free = device.pager_headroom(occupied, self.headroom_reserve())?.available();
+            return Ok(workspace <= free && payload <= self.payload_room(free - workspace));
+        };
+        let reserve = self.cold.staging_pending_bytes()
+            + self
+                .cold
+                .proportional_cache_reserve_bytes(self.pages + payload, self.payload_cap);
+        let free = device.pager_headroom(occupied, reserve)?.available();
+        let fits = workspace <= free && payload <= self.payload_room(free - workspace);
+        let arena_room = device
+            .pager_headroom(occupied, 0)?
+            .available()
+            .saturating_sub(workspace + payload * self.mode.page_bytes());
+        Ok(fits && arena_room >= scratch)
     }
 
     /// Physical VRAM reserve required for KV metadata, cold staging/cache, and a minimal

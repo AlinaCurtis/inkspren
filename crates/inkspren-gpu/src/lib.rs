@@ -142,6 +142,13 @@ const BASE_PREFILL_WIDTH: usize = 16;
 // Keep positional device arithmetic, including short lookahead, inside signed 32-bit range.
 const MAX_POSITION_ROWS: usize = i32::MAX as usize - 4096;
 
+/// `INK_RESIDENT_NEEDS_WIDE=0`: take a fully resident KV4 prefill reservation whenever the pages
+/// seem to fit, as before 2026-12-04, even if no wide arena fits beside it (B256 prefill).
+fn resident_needs_wide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("INK_RESIDENT_NEEDS_WIDE").map_or(true, |v| v != "0"))
+}
+
 fn validate_context_cap(cap: Option<usize>) -> Result<Option<usize>> {
     if cap.is_some_and(|n| !(64..=MAX_POSITION_ROWS).contains(&n)) {
         return Err(ScheduleError::ContextCapOutOfRange {
@@ -822,17 +829,6 @@ impl Engine {
         }
         let wht_active =
             self.pager_policy.kv4.is_some() || self.pager.as_ref().is_some_and(|p| p.wht.is_some());
-        let (pager_bytes, wht_plan) = if wht_active {
-            let Some((bytes, reserve, half_cap)) = self.prepare_wht_prefill(end - new_ids, end)?
-            else {
-                return Ok(false);
-            };
-            (bytes, Some((reserve, half_cap)))
-        } else if self.dense_covers(end) {
-            (0, None)
-        } else {
-            return Ok(false);
-        };
         let row_bytes = self.model.tok_embd.row_bytes as usize;
         let vocab_pad = self.model.output.rows as usize;
         let guidance = self.guidance();
@@ -848,12 +844,6 @@ impl Engine {
             8
         };
         let arena = |width| Arena::new(wide_splits, vocab_pad, width, guidance);
-        let headroom = |device: &Device| -> Result<cache::Headroom> {
-            match wht_plan {
-                Some((reserve, _)) => device.physical_headroom(reserve),
-                None => device.pager_headroom(pager_bytes, 0),
-            }
-        };
         let min_wide_bytes = Device::wide_prefill_bytes(
             arena(prefill::MIN_WIDE),
             prefill::MIN_WIDE,
@@ -861,6 +851,24 @@ impl Engine {
             iq3,
             self.device.q4_integer_prefill(),
         );
+        let (pager_bytes, wht_plan) = if wht_active {
+            let Some((bytes, reserve, half_cap)) =
+                self.prepare_wht_prefill(end - new_ids, end, min_wide_bytes)?
+            else {
+                return Ok(false);
+            };
+            (bytes, Some((reserve, half_cap)))
+        } else if self.dense_covers(end) {
+            (0, None)
+        } else {
+            return Ok(false);
+        };
+        let headroom = |device: &Device| -> Result<cache::Headroom> {
+            match wht_plan {
+                Some((reserve, _)) => device.physical_headroom(reserve),
+                None => device.pager_headroom(pager_bytes, 0),
+            }
+        };
         // A spilling KV4 prompt keeps half the free VRAM for KV pages. On an 8 GiB card that
         // half cannot hold even the narrowest wide arena, so the whole prompt fell back to
         // B256. Take the full spare instead: the reserve already holds KV metadata growth,
@@ -931,7 +939,14 @@ impl Engine {
     }
 
     /// Returns `(pager_bytes, extra_physical_reserve, cap_wide_to_half_free)` for WHT wide prefill.
-    fn prepare_wht_prefill(&mut self, start: usize, end: usize) -> Result<Option<(usize, usize, bool)>> {
+    /// `min_wide_bytes` is the narrowest wide arena: a fully resident reservation is taken only
+    /// when that arena still fits beside it; otherwise the prompt prefills wide and spills.
+    fn prepare_wht_prefill(
+        &mut self,
+        start: usize,
+        end: usize,
+        min_wide_bytes: usize,
+    ) -> Result<Option<(usize, usize, bool)>> {
         self.prepare_range(start, end)?;
         self.reserve_token_tape(end)?;
         let next = (end + 1).min(self.position_limit());
@@ -939,8 +954,9 @@ impl Engine {
         let overhead = pager.allocated_workspace().0;
         let pool = pager.wht.as_mut().unwrap();
         let slots = (0..N_SLOT).filter(|&slot| self.cache.is_full(slot));
+        let scratch = if resident_needs_wide() { Some(min_wide_bytes) } else { None };
         if pool.recent.is_none()
-            && pool.can_reserve_prefill(&self.device, overhead, slots.clone(), end, next)?
+            && pool.can_reserve_prefill(&self.device, overhead, slots.clone(), end, next, scratch)?
         {
             // Admit pages, tables, summaries and the anticipated decode workspace
             // before optional prefill scratch competes for the remaining VRAM.
