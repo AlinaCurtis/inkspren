@@ -527,6 +527,295 @@ __device__ __forceinline__ void gate_up(
         }
     }
 }
+
+// Gate+up v2 (2026-12-05). Each lane owns whole 32-weight groups: lane = 8 * row + group of the
+// 256-column block, so a group's integer dot product is summed inside one lane and the block loop
+// has no shuffles (gate_up spends 2-3 per row and block). A lane's float accumulation is the one
+// the part-0 lane of gate_up does for the same group, in the same block order, and the final
+// xor 4, 2, 1 reduction over a row's eight lanes is the tree simd_sum builds over lanes 0, 4, ..,
+// 28 (its offsets 16, 8, 4; offsets 2 and 1 only add +0.0). Integer sums are exact, so the results
+// are bit-identical. RL rows per lane (4 * RL per warp). Measured 2026-12-05 (DECODE_SHORTCTX.md
+// section 14): RL = 1 is the fastest; RL = 2, and loading the next block's weights before the
+// current block's math, were slower or no faster, and were dropped.
+
+// The activation's 72 groups in shared memory: each group's eight words as two 16-byte halves,
+// swapped for groups with bit 2 set, so the eight groups a quarter-warp reads hit distinct banks.
+struct GuQ8Smem {
+    static constexpr uint32_t groups = width / 32u;
+    uint4 w[groups][2];
+    uint32_t ds[groups];
+    __device__ __forceinline__ void load(const Q8_1 *__restrict__ q, uint32_t tid) {
+        const uint32_t *src = reinterpret_cast<const uint32_t *>(q);
+        uint32_t *words = reinterpret_cast<uint32_t *>(w);
+        for (uint32_t i = tid; i < groups * 9u; i += 128u) {
+            const uint32_t g = i / 9u, k = i - g * 9u;
+            const uint32_t v = src[i];
+            if (k == 0u) {
+                ds[g] = v;
+            } else {
+                const uint32_t c = k - 1u;
+                words[g * 8u + (((c >> 2) ^ (g >> 2)) & 1u) * 4u + (c & 3u)] = v;
+            }
+        }
+    }
+    __device__ __forceinline__ void get(uint32_t g, uint32_t (&qw)[8], float &dq) const {
+        const uint32_t s = (g >> 2) & 1u;
+        const uint4 lo = w[g][s], hi = w[g][s ^ 1u];
+        qw[0] = lo.x; qw[1] = lo.y; qw[2] = lo.z; qw[3] = lo.w;
+        qw[4] = hi.x; qw[5] = hi.y; qw[6] = hi.z; qw[7] = hi.w;
+        dq = __half2float(__ushort_as_half(uint16_t(ds[g])));
+    }
+};
+
+__device__ __forceinline__ uint32_t ld32(const uint8_t *p) { return *reinterpret_cast<const uint32_t *>(p); }
+__device__ __forceinline__ uint32_t ld16(const uint8_t *p) { return *reinterpret_cast<const uint16_t *>(p); }
+
+// Fields at 2-byte aligned addresses are read as aligned words: a 4-byte field at p is the word
+// at p & ~3 plus, when p is 2 mod 4, the 16 bits after it; otherwise the second load repeats the
+// first word's address. sh (0 or 16) is p's misalignment in bits. Nothing past the field is read.
+struct Field4 {
+    uint32_t a, b;
+    __device__ __forceinline__ void load(const uint8_t *p, uint32_t sh) {
+        const uint8_t *w = p - sh / 8u;
+        a = ld32(w);
+        b = ld16(w + sh / 4u);
+    }
+    __device__ __forceinline__ uint32_t get(uint32_t sh) const { return __funnelshift_r(a, b, sh); }
+};
+
+struct Field8 {
+    uint32_t a, b, c;
+    __device__ __forceinline__ void load(const uint8_t *p, uint32_t sh) {
+        const uint8_t *w = p - sh / 8u;
+        a = ld32(w);
+        b = ld32(w + 4);
+        c = ld16(w + 4 + sh / 4u);
+    }
+    __device__ __forceinline__ uint2 get(uint32_t sh) const {
+        return make_uint2(__funnelshift_r(a, b, sh), __funnelshift_r(b, c, sh));
+    }
+};
+
+// One 32-weight group's raw bytes; dot() returns what gate_up's part-0 lane multiplies by dq:
+// mul (the block scale, or IQ1_S's group scale) and the group's integer sum.
+struct GuDot {
+    float mul;
+    int dot;
+};
+
+__device__ __forceinline__ float half_at(uint32_t bits) { return __half2float(__ushort_as_half(uint16_t(bits))); }
+
+template <Format F>
+struct GuGroup;
+
+template <>
+struct GuGroup<Format::iq2_xxs> {
+    Field8 qs;  // four grid indices, then signs and scale
+    uint32_t d;
+    __device__ __forceinline__ void load(const uint8_t *blk, uint32_t j, uint32_t sh) {
+        d = ld16(blk);
+        qs.load(blk + 2 + 8 * j, sh);
+    }
+    __device__ __forceinline__ GuDot dot(const GuCodebook<Format::iq2_xxs> &cb, const uint32_t (&qw)[8],
+                                         uint32_t sh) const {
+        const uint2 v = qs.get(sh);
+        int sum = 0;
+        #pragma unroll
+        for (uint32_t k = 0; k < 4u; ++k) {
+            const uint2 w = cb.words((v.x >> (8 * k)) & 255u, signed_octet_mask((v.y >> (7 * k)) & 127u));
+            sum = dot4(w.y, qw[2 * k + 1], dot4(w.x, qw[2 * k], sum));
+        }
+        const int ls = int(v.y >> 28);
+        return {half_at(d), sum * (2 * ls + 1) / 8};
+    }
+};
+
+template <>
+struct GuGroup<Format::iq2_xs> {
+    Field8 qs;  // four 16-bit codes: grid index and seven sign bits
+    uint32_t d, sc;
+    __device__ __forceinline__ void load(const uint8_t *blk, uint32_t j, uint32_t sh) {
+        d = ld16(blk);
+        qs.load(blk + 2 + 8 * j, sh);
+        sc = blk[66 + j];
+    }
+    __device__ __forceinline__ GuDot dot(const GuCodebook<Format::iq2_xs> &cb, const uint32_t (&qw)[8],
+                                         uint32_t sh) const {
+        const uint2 v = qs.get(sh);
+        int s[2] = {0, 0};
+        #pragma unroll
+        for (uint32_t k = 0; k < 4u; ++k) {
+            const uint32_t code = ((k < 2u ? v.x : v.y) >> (16 * (k & 1u))) & 0xffffu;
+            const uint2 w = cb.words(code & 511u, signed_octet_mask(code >> 9));
+            s[k / 2] = dot4(w.y, qw[2 * k + 1], dot4(w.x, qw[2 * k], s[k / 2]));
+        }
+        const int ls0 = int(sc & 15u), ls1 = int(sc >> 4);
+        return {half_at(d), (s[0] * ls0 + s[1] * ls1 + (s[0] + s[1]) / 2) / 4};
+    }
+};
+
+template <>
+struct GuGroup<Format::iq2_s> {
+    Field4 qs, signs;  // low grid index bytes, sign bytes
+    uint32_t d, qh, sc;
+    __device__ __forceinline__ void load(const uint8_t *blk, uint32_t j, uint32_t sh) {
+        d = ld16(blk);
+        qs.load(blk + 2 + 4 * j, sh);
+        signs.load(blk + 34 + 4 * j, sh);
+        qh = blk[66 + j];
+        sc = blk[74 + j];
+    }
+    __device__ __forceinline__ GuDot dot(const GuCodebook<Format::iq2_s> &cb, const uint32_t (&qw)[8],
+                                         uint32_t sh) const {
+        const uint32_t lo = qs.get(sh), sg = signs.get(sh);
+        int s[2] = {0, 0};
+        #pragma unroll
+        for (uint32_t k = 0; k < 4u; ++k) {
+            const uint32_t grid = ((lo >> (8 * k)) & 255u) | (((qh >> (2 * k)) & 3u) << 8);
+            const uint2 w = cb.words(grid, (sg >> (8 * k)) & 255u);
+            s[k / 2] = dot4(w.y, qw[2 * k + 1], dot4(w.x, qw[2 * k], s[k / 2]));
+        }
+        const int ls0 = int(sc & 15u), ls1 = int(sc >> 4);
+        return {half_at(d), (s[0] * ls0 + s[1] * ls1 + (s[0] + s[1]) / 2) / 4};
+    }
+};
+
+template <>
+struct GuGroup<Format::iq3_xxs> {
+    Field8 qs;    // four 16-bit grid indices
+    Field4 meta;  // signs and scale
+    uint32_t d;
+    __device__ __forceinline__ void load(const uint8_t *blk, uint32_t j, uint32_t sh) {
+        d = ld16(blk);
+        qs.load(blk + 2 + 8 * j, sh);
+        meta.load(blk + 66 + 4 * j, sh);
+    }
+    __device__ __forceinline__ GuDot dot(const GuCodebook<Format::iq3_xxs> &cb, const uint32_t (&qw)[8],
+                                         uint32_t sh) const {
+        const uint2 v = qs.get(sh);
+        const uint32_t m = meta.get(sh);
+        int sum = 0;
+        #pragma unroll
+        for (uint32_t k = 0; k < 4u; ++k) {
+            const uint32_t code = ((k < 2u ? v.x : v.y) >> (16 * (k & 1u))) & 0xffffu;
+            const uint2 w = cb.words(code, signed_octet_mask((m >> (7 * k)) & 127u));
+            sum = dot4(w.y, qw[2 * k + 1], dot4(w.x, qw[2 * k], sum));
+        }
+        const int ls = int(m >> 28);
+        return {half_at(d), (ls * sum + sum / 2) / 2};
+    }
+};
+
+template <>
+struct GuGroup<Format::iq1_s> {
+    Field4 qs;  // low grid index bytes
+    uint32_t d, meta;
+    __device__ __forceinline__ void load(const uint8_t *blk, uint32_t j, uint32_t sh) {
+        d = ld16(blk);
+        qs.load(blk + 2 + 4 * j, sh);
+        meta = ld16(blk + 34 + 2 * j);
+    }
+    __device__ __forceinline__ GuDot dot(const GuCodebook<Format::iq1_s> &cb, const uint32_t (&qw)[8],
+                                         uint32_t sh) const {
+        const uint32_t lo = qs.get(sh);
+        const int delta8 = (meta & 0x8000u) ? -1 : 1;
+        const float scale = ink_quant::iq1_s_scale(meta, half_at(d));
+        int sum = 0;
+        #pragma unroll
+        for (uint32_t k = 0; k < 4u; ++k) {
+            const uint32_t code = ((lo >> (8 * k)) & 255u) | (((meta >> (3 * k)) & 7u) << 8);
+            const uint2 w = GuCodebook<Format::iq1_s>::words({cb.lut[code], delta8, scale});
+            sum = dot4(w.y, qw[2 * k + 1], dot4(w.x, qw[2 * k], sum));
+        }
+        return {scale, sum};
+    }
+};
+
+template <Format F, uint32_t RL>
+__device__ __forceinline__ void gate_up_v2(
+    const uint8_t *__restrict__ stack, const ExpertAddress *__restrict__ addresses,
+    const float *__restrict__ scales, const float *__restrict__ routes,
+    const Q8_1 *__restrict__ q, float *__restrict__ act,
+    float beta, float lbeta, float inv_beta, float inv_lbeta) {
+    constexpr uint32_t M = 2u * RL;  // groups per lane per block: gate and up of RL rows
+    constexpr uint32_t blocks = width / block_cols;
+    __shared__ GuCodebook<F> cb;
+    __shared__ GuQ8Smem qs;
+    qs.load(q, threadIdx.x);
+    cb.load(threadIdx.x);  // ends with __syncthreads, which also covers qs
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t j = lane & 7u;
+    // This lane's rows: r0 + 4 * k, k < RL.
+    const uint32_t r0 = (blockIdx.x * waves + (threadIdx.x >> 5)) * (4u * RL) + (lane >> 3);
+    const uint32_t slot = blockIdx.y;
+    const float id = routes[slot];
+    const auto base = valid_route(id)
+        ? (addresses
+            ? as_global_ptr<uint8_t>(addresses[uint32_t(id)].gu)
+            : as_global_ptr<uint8_t>(stack + uint32_t(id) * expert_bytes<F>))
+        : nullptr;
+    if (!base) {
+        if (j == 0u) {
+            #pragma unroll
+            for (uint32_t k = 0u; k < RL; ++k) act[slot * hidden + r0 + 4u * k] = invalid();
+        }
+        return;
+    }
+    const float s = scales ? scales[uint32_t(id)] : 1.0f;
+    const uint8_t *gate = base + r0 * row_bytes<F>;
+    // Group m: gate (m < RL) or up of row r0 + 4 * (m % RL). Rows 4 apart and gate/up
+    // (hidden rows apart) are a multiple of 4 bytes apart, so all M groups share one alignment.
+    auto block_ptr = [&](uint32_t m, uint32_t b) {
+        return gate + (m / RL) * (hidden * row_bytes<F>) + 4u * (m % RL) * row_bytes<F> + b * block_bytes<F>;
+    };
+    auto shift = [&](uint32_t b) {
+        return uint32_t((reinterpret_cast<uintptr_t>(block_ptr(0, b)) + 2u) & 2u) * 8u;
+    };
+    float acc[M];
+    #pragma unroll
+    for (uint32_t m = 0u; m < M; ++m) acc[m] = 0.0f;
+    GuGroup<F> cur[M];
+    uint32_t sh = shift(0);
+    #pragma unroll
+    for (uint32_t m = 0u; m < M; ++m) cur[m].load(block_ptr(m, 0), j, sh);
+    auto accumulate = [&](uint32_t b) {
+        uint32_t qw[8];
+        float dq;
+        qs.get(b * 8u + j, qw, dq);
+        #pragma unroll
+        for (uint32_t m = 0u; m < M; ++m) {
+            const GuDot t = cur[m].dot(cb, qw, sh);
+            acc[m] += (t.mul * dq) * float(t.dot);
+        }
+    };
+    #pragma unroll 1
+    for (uint32_t b = 0; b < blocks; ++b) {
+        accumulate(b);
+        if (b + 1u < blocks) {
+            sh = shift(b + 1u);
+            #pragma unroll
+            for (uint32_t m = 0u; m < M; ++m) cur[m].load(block_ptr(m, b + 1u), j, sh);
+        }
+    }
+    #pragma unroll
+    for (uint32_t k = 0u; k < RL; ++k) {
+        float gr = acc[k], ur = acc[RL + k];
+        #pragma unroll
+        for (int offset = 4; offset > 0; offset /= 2) {
+            gr += simd_shuffle_xor(gr, offset);
+            ur += simd_shuffle_xor(ur, offset);
+        }
+        if (j == 0u) {
+            float value = invalid();
+            const float gs_v = gr * s, us_v = ur * s;
+            if (isfinite(gs_v) && isfinite(us_v)) {
+                const float sigmoid = 1.0f / (1.0f + expf(-gs_v));
+                value = (beta * tanhf(gs_v * inv_beta) * sigmoid) * (lbeta * tanhf(us_v * inv_lbeta));
+            }
+            act[slot * hidden + r0 + 4u * k] = value;
+        }
+    }
+}
 #else
 template <Format F>
 __device__ __forceinline__ void gate_up(
@@ -669,6 +958,22 @@ GU_REF(iq2_xs)
 GU_REF(iq2_s)
 GU_REF(iq1_s)
 #undef GU_REF
+
+// Gate+up v2, k_mmvq_gu_<format>_r1 (the CUDA default): one row per lane. Grid: hidden / 16
+// blocks of 128 threads per slot.
+#define GU_V2(F, NAME, RL) \
+extern "C" __global__ __launch_bounds__(128) void k_mmvq_gu_##F##_##NAME( \
+    const uint8_t *stack, const ExpertAddress *table, const float *scales, \
+    const float *arena, uint32_t routes, const Q8_1 *q, float *act, \
+    float beta, float lbeta, float inv_beta, float inv_lbeta) { \
+    gate_up_v2<Format::F, RL>(stack, table, scales, arena + routes, q, act, beta, lbeta, inv_beta, inv_lbeta); \
+}
+GU_V2(iq3_xxs, r1, 1)
+GU_V2(iq2_xxs, r1, 1)
+GU_V2(iq2_xs, r1, 1)
+GU_V2(iq2_s, r1, 1)
+GU_V2(iq1_s, r1, 1)
+#undef GU_V2
 #endif
 
 namespace {

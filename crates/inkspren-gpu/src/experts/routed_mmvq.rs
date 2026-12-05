@@ -13,6 +13,8 @@ pub(crate) struct RoutedMmvq {
     quantize_x_batch: Function,
     quantize_situ: Function,
     gu: [Function; 5],
+    /// Output rows per 128-thread block of the `gu` kernels.
+    gu_rows: usize,
     grouped_gu: [Function; 5],
     down: [Function; 3],
     grouped_down: [Function; 3],
@@ -37,7 +39,7 @@ impl RoutedMmvq {
             include_bytes!(concat!(env!("OUT_DIR"), "/routed_mmvq.module")),
         )?;
         let load = |name: &str| -> Result<Function> { Ok(module.load_function(name)?) };
-        let gu_suffix = gu_kernel_suffix();
+        let (gu_suffix, gu_rows) = gu_kernel();
         Ok(Self {
             quantize_x: load("k_mmvq_quantize_x")?,
             quantize_x_batch: load("k_mmvq_quantize_x_batch")?,
@@ -45,6 +47,7 @@ impl RoutedMmvq {
             gu: load_formats(GuFormat::ALL, |f| {
                 load(&format!("k_mmvq_gu_{}{gu_suffix}", f.suffix()))
             })?,
+            gu_rows,
             grouped_gu: load_formats(GuFormat::ALL, |f| {
                 load(&format!("k_mmvq_grouped_gu_{}", f.suffix()))
             })?,
@@ -98,14 +101,7 @@ impl RoutedMmvq {
                 .arg(&beta.recip())
                 .arg(&linear_beta.recip())
                 .launch(grid(
-                    #[cfg(feature = "cuda")]
-                    {
-                        FF / 16
-                    },
-                    #[cfg(not(feature = "cuda"))]
-                    {
-                        FF / 4
-                    },
+                    FF / self.gu_rows,
                     TOPK,
                 ))?;
         }
@@ -274,15 +270,37 @@ impl RoutedMmvq {
     }
 }
 
-/// `INK_MMVQ_GU_REF=1` selects the previous CUDA decode gate_up kernels (`k_mmvq_gu_*_ref`),
-/// for A/B runs. Both produce bit-identical results.
-fn gu_kernel_suffix() -> &'static str {
-    if cfg!(feature = "cuda") && std::env::var_os("INK_MMVQ_GU_REF").is_some_and(|v| v == "1") {
-        eprintln!("[inkspren] decode gate_up: reference kernels (INK_MMVQ_GU_REF=1)");
-        "_ref"
-    } else {
-        ""
+/// The CUDA decode gate_up variants, as (kernel suffix, rows per block); all are bit-identical.
+/// `""` is the loads-first kernel of 2026-12-04, `"_ref"` the one before it, and `"_r1"` the
+/// lane-per-group kernel of 2026-12-05 (gate+up v2, DECODE_SHORTCTX.md section 14).
+pub(crate) const GU_VARIANTS: [(&str, usize); 3] = [("", 16), ("_ref", 16), ("_r1", 16)];
+
+/// The CUDA default is `_r1`. `INK_MMVQ_GU=v1|ref|r1` picks another variant for A/B runs
+/// (`v1` = the 2026-12-04 kernel); `INK_MMVQ_GU_REF=1` is `ref`. HIP has one kernel.
+fn gu_kernel() -> (&'static str, usize) {
+    if !cfg!(feature = "cuda") {
+        return ("", 4);
     }
+    let name = if std::env::var_os("INK_MMVQ_GU_REF").is_some_and(|v| v == "1") {
+        "ref".to_string()
+    } else {
+        std::env::var("INK_MMVQ_GU").unwrap_or_default()
+    };
+    let suffix = match name.trim() {
+        "" => "_r1",
+        "v1" => "",
+        other => match GU_VARIANTS.iter().find(|(s, _)| s.strip_prefix('_') == Some(other)) {
+            Some((s, _)) => *s,
+            None => {
+                eprintln!("[inkspren] INK_MMVQ_GU={other:?} is not a gate_up variant; using r1");
+                "_r1"
+            }
+        },
+    };
+    if !name.trim().is_empty() {
+        eprintln!("[inkspren] decode gate_up: k_mmvq_gu_*{suffix} (INK_MMVQ_GU={})", name.trim());
+    }
+    *GU_VARIANTS.iter().find(|(s, _)| *s == suffix).expect("listed variant")
 }
 
 fn grid(rows: usize, slots: usize) -> LaunchConfig {
@@ -558,8 +576,9 @@ mod tests {
         }
     }
 
-    /// The CUDA decode gate_up kernels must match the previous ones (`k_mmvq_gu_*_ref`) bit for
-    /// bit, on random weights for every row of every routed expert, in all five formats.
+    /// Every CUDA decode gate_up variant (`GU_VARIANTS`) must match the oldest one
+    /// (`k_mmvq_gu_*_ref`) bit for bit, on random weights for every row of every routed expert,
+    /// in all five formats.
     #[test]
     #[ignore = "requires an exclusive supported GPU lease"]
     fn gate_up_matches_reference() -> Result<()> {
@@ -613,33 +632,48 @@ mod tests {
             }
             let dev = stream.clone_htod(&data)?;
             let w = MmvqWeights { stack: dev.device_ptr(&stream).0 as u64, table: 0, scale };
+            // The default kernel through gate_up, which also quantizes x into op.scratch.
             unsafe {
                 op.gate_up(fi, w, &arena, x as u32, routes as u32, &mut act, beta, lbeta)?;
             }
-            let reference = module.load_function(&format!("k_mmvq_gu_{}_ref", format.suffix()))?;
-            unsafe {
-                stream
-                    .launch_builder(&reference)
-                    .arg(&w.stack)
-                    .arg(&w.table)
-                    .arg(&w.scale)
-                    .arg(&arena)
-                    .arg(&(routes as u32))
-                    .arg(&op.scratch)
-                    .arg(&mut act_ref)
-                    .arg(&beta)
-                    .arg(&lbeta)
-                    .arg(&beta.recip())
-                    .arg(&lbeta.recip())
-                    .launch(grid(FF / 16, TOPK))?;
-            }
-            let seen = stream.clone_dtoh(&act)?;
-            let expected = stream.clone_dtoh(&act_ref)?;
             let suffix = format.suffix();
+            let launch = |name: &str, rows: usize, out: &mut Buffer<f32>| -> Result<()> {
+                let f = module.load_function(&format!("k_mmvq_gu_{suffix}{name}"))?;
+                unsafe {
+                    stream
+                        .launch_builder(&f)
+                        .arg(&w.stack)
+                        .arg(&w.table)
+                        .arg(&w.scale)
+                        .arg(&arena)
+                        .arg(&(routes as u32))
+                        .arg(&op.scratch)
+                        .arg(out)
+                        .arg(&beta)
+                        .arg(&lbeta)
+                        .arg(&beta.recip())
+                        .arg(&lbeta.recip())
+                        .launch(grid(FF / rows, TOPK))?;
+                }
+                Ok(())
+            };
+            launch("_ref", 16, &mut act_ref)?;
+            let expected = stream.clone_dtoh(&act_ref)?;
             assert!(expected.iter().all(|v| v.is_finite()), "{suffix}: reference not finite");
-            let diff = expected.iter().zip(&seen).position(|(a, b)| a.to_bits() != b.to_bits());
-            if let Some(i) = diff {
-                panic!("{suffix}: first difference at {i}: {} vs reference {}", seen[i], expected[i]);
+            let check = |what: &str, seen: Vec<f32>| {
+                let diff = expected.iter().zip(&seen).position(|(a, b)| a.to_bits() != b.to_bits());
+                if let Some(i) = diff {
+                    panic!("{suffix}{what}: first difference at {i}: {} vs reference {}", seen[i], expected[i]);
+                }
+            };
+            check(" (default)", stream.clone_dtoh(&act)?);
+            for (name, rows) in GU_VARIANTS {
+                if name == "_ref" {
+                    continue;
+                }
+                stream.memset_zeros(&mut act)?;
+                launch(name, rows, &mut act)?;
+                check(name, stream.clone_dtoh(&act)?);
             }
         }
         Ok(())
