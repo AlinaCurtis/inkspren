@@ -188,9 +188,15 @@ const FAST_MODULES: &[(&[u8], &[KernelId])] = &[
     ),
     (
         include_bytes!(concat!(env!("OUT_DIR"), "/q8_wmma.module")),
-        &[KernelId::MvQ8Wmma, KernelId::QuantX8],
+        Q8_WMMA,
     ),
 ];
+
+// The staged Q8_0 kernel exists only in the CUDA build of the module.
+#[cfg(feature = "cuda")]
+const Q8_WMMA: &[KernelId] = &[KernelId::MvQ8Wmma, KernelId::QuantX8, KernelId::MvQ8WmmaStaged];
+#[cfg(not(feature = "cuda"))]
+const Q8_WMMA: &[KernelId] = &[KernelId::MvQ8Wmma, KernelId::QuantX8];
 
 pub(super) fn expert_runs(mut selected: u128) -> impl Iterator<Item = std::ops::Range<usize>> {
     std::iter::from_fn(move || {

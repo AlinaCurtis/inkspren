@@ -114,6 +114,7 @@ kernels! {
     SwaAttnTensor => "k_swa_attn_tensor",
     MvQ8Wmma => "k_mv_q8_wmma",
     QuantX8 => "k_quant_x_q8",
+    MvQ8WmmaStaged => "k_mv_q8_wmma_staged",
     MvQkWmma => "k_mv_qk_wmma",
     MvQkWmma64 => "k_mv_qk_wmma64",
     MixB1Attn => "k_mix_b1_attn",

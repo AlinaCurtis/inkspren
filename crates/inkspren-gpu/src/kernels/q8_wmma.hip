@@ -473,3 +473,149 @@ INK_KERNEL(k_mv_q8_wmma) {
     else if (rem >= 32u) project<2>(s, tstride, row0, token, lane, base, A, sh);
     else project<1>(s, tstride, row0, token, lane, base, A, sh);
 }
+
+#if defined(__CUDACC__) && !defined(INK_CUDA_DENSE_GFX12_LAYOUT)
+namespace {
+// k_mv_q8_wmma's pre-quantized path with coalesced staging (CUDA only, 2026-12-05).
+// project_prequant reads each weight fragment as two u16 loads from 8 rows and each activation
+// word from 16-32 token records, so a 32-byte L1 sector carried ~4.5 useful bytes and warps
+// waited on the load queue (L1 at 94 % of peak, tensor pipe at 10 %). Here each 4-block K step
+// copies a row's 136-byte weight segment as 17 uint2 and a token's 36-word activation record as
+// 9 uint4 into shared memory, while the previous step computes from it. Fragments come from
+// shared memory: an even block's quants start 2 bytes past a word boundary (34-byte blocks) and
+// are realigned with one byte_perm. Same tiles, lane layout and accumulation order as
+// project_prequant, so the output is bit-identical. Host conditions: K % 256 == 0, 64-row
+// segments, an 8-byte-aligned weight offset, and a 4-word-aligned stride and activation slot.
+constexpr uint Q8S_PITCH = 36u;            // words per staged row (34 used) or token (36)
+constexpr uint Q8S_STAGE = 64u * Q8S_PITCH;
+
+__device__ __forceinline__ float q8s_half_lo(uint32_t w) { return __half2float(__ushort_as_half(uint16_t(w & 0xFFFFu))); }
+__device__ __forceinline__ float q8s_half_hi(uint32_t w) { return __half2float(__ushort_as_half(uint16_t(w >> 16))); }
+
+// Exact for |x| < 2^22 (|dot| <= 32 * 128 * 127): the INT and FP32 pipes instead of I2F.
+__device__ __forceinline__ float q8s_i2f(int x) { return __int_as_float(x + 0x4B400000) - 12582912.0f; }
+
+template<uint NT>
+__device__ __forceinline__ void project_prequant_staged(
+    const Seg &s, const uint stride, const uint row0, const uint token0,
+    const uchar *base, float *A, uint32_t *ws, uint32_t *xs
+) {
+    const uint tid = threadIdx.x, lane = tid % 32u, warp = tid / 32u;
+    const ink_routed_s8::Layout L{lane};
+    const uint group = L.row(0), kw = L.k_word();
+    const uint ngroups = (s.K >> 5) / 4u;
+    constexpr uint WITEMS = 64u * 17u, XITEMS = 16u * NT * 9u;
+    constexpr uint WPER = (WITEMS + 127u) / 128u, XPER = (XITEMS + 127u) / 128u;
+    uint2 wr[WPER];
+    uint4 xr[XPER];
+    const uchar *wbase = base + size_t(row0) * s.row_bytes;
+    const uint32_t *xbase = reinterpret_cast<const uint32_t *>(A + size_t(token0) * stride + uint(s.in2_off));
+    auto gload = [&](uint g) {
+        #pragma unroll
+        for (uint m = 0; m < WPER; ++m) {
+            const uint i = tid + 128u * m;
+            if (WITEMS % 128u == 0 || i < WITEMS)
+                wr[m] = *reinterpret_cast<const uint2 *>(wbase + size_t(i / 17u) * s.row_bytes + g * 136u + (i % 17u) * 8u);
+        }
+        #pragma unroll
+        for (uint m = 0; m < XPER; ++m) {
+            const uint i = tid + 128u * m;
+            if (XITEMS % 128u == 0 || i < XITEMS)
+                xr[m] = *reinterpret_cast<const uint4 *>(xbase + size_t(i / 9u) * stride + g * 36u + (i % 9u) * 4u);
+        }
+    };
+    auto sstore = [&]() {
+        #pragma unroll
+        for (uint m = 0; m < WPER; ++m) {
+            const uint i = tid + 128u * m;
+            if (WITEMS % 128u == 0 || i < WITEMS)
+                *reinterpret_cast<uint2 *>(ws + (i / 17u) * Q8S_PITCH + (i % 17u) * 2u) = wr[m];
+        }
+        #pragma unroll
+        for (uint m = 0; m < XPER; ++m) {
+            const uint i = tid + 128u * m;
+            if (XITEMS % 128u == 0 || i < XITEMS)
+                *reinterpret_cast<uint4 *>(xs + (i / 9u) * Q8S_PITCH + (i % 9u) * 4u) = xr[m];
+        }
+    };
+    F32x8 c[NT]{};
+    gload(0);
+    sstore();
+    __syncthreads();
+    const uint32_t *wa = ws + (warp * 16u + group) * Q8S_PITCH;
+    const uint32_t *wb = wa + 8u * Q8S_PITCH;
+    for (uint g = 0; g < ngroups; ++g) {
+        const bool more = g + 1u < ngroups;
+        if (more) gload(g + 1u);
+        #pragma unroll
+        for (uint kg = 0; kg < 4u; ++kg) {
+            uint32_t a0_lo, a1_lo, a0_hi, a1_hi;
+            float wd[2];
+            if (kg % 2u == 0u) {
+                // Block at byte 34 * kg = word b: d in the low half of word b, quants from byte 2.
+                const uint b = kg / 2u * 17u;
+                a0_lo = __byte_perm(wa[b + kw], wa[b + kw + 1u], 0x5432);
+                a1_lo = __byte_perm(wb[b + kw], wb[b + kw + 1u], 0x5432);
+                a0_hi = __byte_perm(wa[b + 4u + kw], wa[b + 5u + kw], 0x5432);
+                a1_hi = __byte_perm(wb[b + 4u + kw], wb[b + 5u + kw], 0x5432);
+                wd[0] = q8s_half_lo(wa[b]);
+                wd[1] = q8s_half_lo(wb[b]);
+            } else {
+                // Block at byte 34 * kg = 2 mod 4: d in the high half of word b, quants word aligned.
+                const uint b = kg == 1u ? 8u : 25u;
+                a0_lo = wa[b + 1u + kw];
+                a1_lo = wb[b + 1u + kw];
+                a0_hi = wa[b + 5u + kw];
+                a1_hi = wb[b + 5u + kw];
+                wd[0] = q8s_half_hi(wa[b]);
+                wd[1] = q8s_half_hi(wb[b]);
+            }
+            #pragma unroll
+            for (uint t = 0; t < NT; ++t) {
+                const uint32_t *s0 = xs + (t * 16u + L.b_column(0)) * Q8S_PITCH + 9u * kg;
+                const uint32_t *s1 = xs + (t * 16u + L.b_column(1)) * Q8S_PITCH + 9u * kg;
+                I32x8 dots{};
+                ink_routed_s8::accumulate(a0_lo, a1_lo, s0[kw], s1[kw], dots);
+                ink_routed_s8::accumulate(a0_hi, a1_hi, s0[4u + kw], s1[4u + kw], dots);
+                #pragma unroll
+                for (uint i = 0; i < 8u; ++i) {
+                    const float xd = __uint_as_float(xs[(t * 16u + L.c_column(i)) * Q8S_PITCH + 9u * kg + 8u]);
+                    const float dot = (i & 1u) ? q8s_i2f(dots[i]) : float(dots[i]);
+                    c[t][i] = fmaf(wd[L.c_row_half(i)] * xd, dot, c[t][i]);
+                }
+            }
+        }
+        if (more) {
+            __syncthreads();
+            sstore();
+            __syncthreads();
+        }
+    }
+    const uint row = row0 + warp * 16u;
+    #pragma unroll
+    for (uint t = 0; t < NT; ++t) {
+        #pragma unroll
+        for (uint i = 0; i < 8u; ++i) {
+            A[(token0 + t * 16u + L.c_column(i)) * stride + s.out_off + row + L.c_row(i)] = c[t][i];
+        }
+    }
+}
+} // namespace
+
+// grid x = 64-row tiles over all segments, y = tokens / 64; the host checks the conditions above.
+INK_KERNEL(k_mv_q8_wmma_staged) {
+    (void)KV; (void)CS; (void)toks;
+    uint tstride, tokens;
+    const Seg s = select_q8_wmma_seg(packed_args, blockIdx.x, tstride, tokens);
+    const uint row0 = (blockIdx.x - s.tg_start) * 64u;
+    const uchar *base = (s.weight_src == 1 ? PB : W) + ((ulong(s.w_hi) << 32) | s.w_lo);
+    __shared__ __align__(16) uint32_t ws[Q8S_STAGE];
+    __shared__ __align__(16) uint32_t xs[Q8S_STAGE];
+    const uint token = blockIdx.y * 64u;
+    const uint rem = tokens - token;
+    if (rem >= 64u) project_prequant_staged<4>(s, tstride, row0, token, base, A, ws, xs);
+    else if (rem >= 48u) project_prequant_staged<3>(s, tstride, row0, token, base, A, ws, xs);
+    else if (rem >= 32u) project_prequant_staged<2>(s, tstride, row0, token, base, A, ws, xs);
+    else project_prequant_staged<1>(s, tstride, row0, token, base, A, ws, xs);
+}
+#endif

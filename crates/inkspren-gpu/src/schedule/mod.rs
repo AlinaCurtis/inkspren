@@ -132,6 +132,27 @@ fn qk_staged() -> bool {
     *STAGED.get_or_init(|| std::env::var_os("INK_QK_STAGED").is_none_or(|v| v != "0"))
 }
 
+/// CUDA Q8_0 dense prefill with coalesced staging of weights and pre-quantized activations
+/// (`k_mv_q8_wmma_staged`): on unless `INK_Q8_STAGED=0`. Both kernels give the same output.
+fn q8_staged() -> bool {
+    static STAGED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STAGED.get_or_init(|| std::env::var_os("INK_Q8_STAGED").is_none_or(|v| v != "0"))
+}
+
+/// Whether `k_mv_q8_wmma_staged` can run segment `s`: pre-quantized activations in a 4-word
+/// aligned slot and stride (uint4 copies), K a multiple of 256 so rows are 16-byte multiples and
+/// 4-block weight segments 8-byte aligned (uint2 copies), and whole 64-row tiles.
+fn q8_staged_fits(s: &Seg, stride: u32) -> bool {
+    let offset = (u64::from(s.w_hi) << 32) | u64::from(s.w_lo);
+    s.in2_off >= 0
+        && s.in2_off % 4 == 0
+        && stride % 4 == 0
+        && s.k % 256 == 0
+        && s.row_bytes % 16 == 0
+        && s.nrows % 64 == 0
+        && offset % 8 == 0
+}
+
 /// Key blocks per q load in the KV4 page fold: `INK_FOLD_KB=1|2|4` (default 4). Every setting
 /// gives the same output.
 fn fold_key_blocks() -> usize {
@@ -2424,6 +2445,20 @@ impl<'a> Step<'a> {
         if cfg!(feature = "cuda") && kernel == KernelId::MvQkWmma && qk_staged() {
             return self.go_in(
                 KernelId::MvQkWmma64,
+                &args,
+                (blocks, tokens.div_ceil(64), 1),
+                128,
+                arenas,
+                0,
+            );
+        }
+        if cfg!(feature = "cuda")
+            && kernel == KernelId::MvQ8Wmma
+            && q8_staged()
+            && segs.iter().all(|s| q8_staged_fits(s, stride))
+        {
+            return self.go_in(
+                KernelId::MvQ8WmmaStaged,
                 &args,
                 (blocks, tokens.div_ceil(64), 1),
                 128,
