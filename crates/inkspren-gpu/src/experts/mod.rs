@@ -3,6 +3,7 @@ pub(crate) mod bridge;
 pub(crate) mod dispatch;
 pub(crate) mod routed_mmvq;
 pub(crate) mod spill;
+pub(crate) mod trace;
 
 use self::dispatch::{
     load_formats, stack_range, DownFormat, ExpertRows, GuFormat, PostOffsets,

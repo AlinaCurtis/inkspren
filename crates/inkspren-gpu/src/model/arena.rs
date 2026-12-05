@@ -34,6 +34,9 @@ pub struct Arena {
     pub stride: u32,
 }
 pub(crate) const N_VEC: usize = 16;
+/// `sel_log` offset of an entry past every visit's (`N_SLOT` of 64): the next cold layer's
+/// predicted top-k during decode (see `Spill::predicted`).
+pub(crate) const PREDICTED_SEL: u32 = 63 * 16;
 pub(crate) const ARGMAX_PARTS: usize = 128;
 
 impl Arena {
@@ -188,6 +191,8 @@ mod tests {
                 assert!(arena.fout as usize + E <= arena.rows(0..1).end);
                 let final_row = arena.rows(width - 1..width);
                 assert!(final_row.start + arena.sel_log as usize + 48 * 2 * TOPK <= final_row.end);
+                assert!(48 * 2 * TOPK <= PREDICTED_SEL as usize);
+                assert!(arena.sel_log + PREDICTED_SEL + (2 * TOPK) as u32 <= arena.act);
                 assert!(arena.logits as usize + width * TOPK <= arena.amax as usize);
             }
         }

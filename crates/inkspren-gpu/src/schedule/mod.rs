@@ -26,7 +26,7 @@ impl Routed<'_> {
 }
 
 use super::abi::*;
-use super::arena::{Arena, Live, VecAlloc, ARGMAX_PARTS, N_VEC};
+use super::arena::{Arena, Live, VecAlloc, ARGMAX_PARTS, N_VEC, PREDICTED_SEL};
 use super::KernelId;
 use inkspren_core::traversal::Blocks;
 use arrayvec::ArrayVec;
@@ -2054,6 +2054,9 @@ impl<'a> Step<'a> {
         let recordable = recordable && self.shared_history.is_none();
         #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         let recordable = recordable && self.whole_meta.is_none();
+        // Traced router inputs are read eagerly in `route`, so no visit may replay a graph.
+        #[cfg(feature = "iq3")]
+        let recordable = recordable && !crate::experts::trace::inputs_enabled();
         let hit = recordable && self.device.decode_graphs().unwrap()[visit.slot].is_some();
         if hit {
             return self.replay_decode_graph(pos, visit, cur, blocks, va);
@@ -3231,6 +3234,15 @@ impl<'a> Step<'a> {
         va: &mut VecAlloc,
         pinned: &[usize],
     ) -> Result<(usize, MoeArgs)> {
+        // `INK_EXPERT_TRACE_X=1`: the FFN input before its norm, read before the router runs.
+        #[cfg(feature = "iq3")]
+        let traced_x = if self.generation && crate::experts::trace::inputs_enabled() {
+            let start = self.act_range().start + x_off as usize;
+            let fused = self.prefill.is_fast() && x_off == self.ar.finc;
+            Some((fused, self.device.stream.clone_dtoh(&self.device.act.slice(start..start + E))?))
+        } else {
+            None
+        };
         let x_off = if self.generation && self.prefill.is_fast() && x_off == self.ar.finc {
             let l = &self.model.layers[visit.layer];
             let args = FfnRouterArgs {
@@ -3254,6 +3266,41 @@ impl<'a> Step<'a> {
         };
         let (out, ma) = self.route_args(visit, blocks, mid, x_off, va, pinned);
         self.router_topk(&ma, 1)?;
+        // A cold decode visit ranks the next cold layer's experts from its own normed input,
+        // so their copies can start while it computes. Its logits are free after its top-k.
+        #[cfg(feature = "iq3")]
+        if self.generation && self.recording.is_none() {
+            if let Some(next) = self.device.expert_prefetch_target(visit.slot, visit.layer) {
+                let l = &self.model.layers[next];
+                let seg = Self::seg_pb(l.router, NEXP as u32, E as u32, x_off, self.ar.rlog);
+                self.mv_rows(&[seg], 1)?;
+                let sel_off = self.ar.sel_log + PREDICTED_SEL;
+                let topk = MoeArgs {
+                    logits_off: self.ar.rlog,
+                    bias_off: l.exp_bias,
+                    sel_off,
+                    wscale: self.model.wscale,
+                    ..Default::default()
+                };
+                self.router_topk(&topk, 1)?;
+                let at = self.act_range().start + sel_off as usize;
+                self.device.experts_predicted(visit.layer, next, at);
+            }
+        }
+        #[cfg(feature = "iq3")]
+        if let Some((fused, x)) = traced_x {
+            let sel = self.act_range().start + ma.sel_off as usize;
+            let ids = self.device.stream.clone_dtoh(&self.device.act.slice(sel..sel + TOPK))?;
+            let mut words = vec![
+                crate::experts::trace::ROUTE_TAG,
+                visit.slot as u32,
+                visit.layer as u32,
+                fused.into(),
+            ];
+            words.extend(ids.iter().map(|&id| id as u32));
+            words.extend(x.iter().map(|v| v.to_bits()));
+            crate::experts::trace::write(&words);
+        }
         Ok((out, ma))
     }
 

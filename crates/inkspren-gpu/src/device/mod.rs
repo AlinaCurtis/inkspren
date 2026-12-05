@@ -2075,6 +2075,28 @@ impl Device {
         }
     }
 
+    /// See `Spill::prefetch_target`.
+    #[cfg(feature = "iq3")]
+    pub(super) fn expert_prefetch_target(&self, slot: usize, layer: usize) -> Option<usize> {
+        match &self.weights {
+            WeightStorage::Iq3 {
+                spill: Some(spill), ..
+            } => spill.prefetch_target(slot, layer),
+            _ => None,
+        }
+    }
+
+    /// See `Spill::predicted`.
+    #[cfg(feature = "iq3")]
+    pub(super) fn experts_predicted(&mut self, source: usize, next: usize, at: usize) {
+        if let WeightStorage::Iq3 {
+            spill: Some(spill), ..
+        } = &mut self.weights
+        {
+            spill.predicted(source, next, at);
+        }
+    }
+
     #[cfg(feature = "iq3")]
     pub(super) fn uses_native_experts(&self, generation: bool, tokens: usize) -> bool {
         matches!(
