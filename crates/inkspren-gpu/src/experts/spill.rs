@@ -99,6 +99,8 @@ fn fill_stack(
 pub(crate) struct Placement {
     pub(crate) banks: [Option<Bank>; N_PHYS],
     pub(crate) stage_bytes: usize,
+    /// The cold set came from `INK_COLD_BANKS`, not from the free VRAM.
+    pub(crate) pinned: bool,
 }
 
 impl Placement {
@@ -110,7 +112,14 @@ impl Placement {
             .filter(|(i, _)| *i != crate::model::EMBED_SET)
             .map(|(_, w)| w.size())
             .sum();
-        if total <= budget {
+        let pinned = crate::pin::cold_banks()?;
+        if let Some(cold) = pinned.filter(|cold| !cold.contains(&true)) {
+            if total > budget {
+                return Err(pin_too_large(&cold, total, budget));
+            }
+            return Ok(None);
+        }
+        if pinned.is_none() && total <= budget {
             return Ok(None);
         }
 
@@ -125,13 +134,21 @@ impl Placement {
         let sizes: [usize; N_PHYS] = std::array::from_fn(|i| banks[i].size);
         let fixed = total - sizes.iter().sum::<usize>();
         let available = budget.saturating_sub(Spill::metadata_bytes());
-        let (cold, stage_bytes) = select_banks(sizes, fixed, available).ok_or_else(|| {
-            crate::ModelError::WeightBudgetTooSmall {
-                fixed_bytes: fixed,
-                staging_bytes: sizes.iter().copied().max().unwrap() + Spill::metadata_bytes(),
-                budget,
+        let (cold, stage_bytes) = match pinned {
+            Some(cold) => {
+                let stage = pinned_stage(sizes, fixed, available, cold).ok_or_else(|| {
+                    pin_too_large(&cold, pinned_need(sizes, fixed, cold) + Spill::metadata_bytes(), budget)
+                })?;
+                (cold, stage)
             }
-        })?;
+            None => select_banks(sizes, fixed, available).ok_or_else(|| {
+                crate::ModelError::WeightBudgetTooSmall {
+                    fixed_bytes: fixed,
+                    staging_bytes: sizes.iter().copied().max().unwrap() + Spill::metadata_bytes(),
+                    budget,
+                }
+            })?,
+        };
         let mut banks = banks.into_iter();
         Ok(Some(Self {
             banks: std::array::from_fn(|i| {
@@ -139,8 +156,41 @@ impl Placement {
                 cold[i].then_some(bank)
             }),
             stage_bytes,
+            pinned: pinned.is_some(),
         }))
     }
+}
+
+fn pin_too_large(cold: &[bool], need: usize, budget: usize) -> crate::GpuError {
+    crate::ScheduleError::PinNotHeld {
+        detail: smol_str::format_smolstr!(
+            "{}={}: resident weights and staging need {:.0} MiB, {:.0} MiB is free for them; \
+             make more banks cold or free VRAM",
+            crate::pin::COLD_BANKS,
+            crate::pin::describe_banks(cold),
+            need as f64 / 1048576.0,
+            budget as f64 / 1048576.0,
+        ),
+    }
+    .into()
+}
+
+/// Resident bytes plus the stage that the largest cold bank needs.
+fn pinned_need<const N: usize>(sizes: [usize; N], fixed: usize, cold: [bool; N]) -> usize {
+    let resident: usize = (0..N).filter(|&i| !cold[i]).map(|i| sizes[i]).sum();
+    let stage = (0..N).filter(|&i| cold[i]).map(|i| sizes[i]).max().unwrap_or(0);
+    fixed + resident + stage
+}
+
+/// The stage bytes of a pinned cold set, if its resident banks and stage fit.
+fn pinned_stage<const N: usize>(
+    sizes: [usize; N],
+    fixed: usize,
+    available: usize,
+    cold: [bool; N],
+) -> Option<usize> {
+    let stage = (0..N).filter(|&i| cold[i]).map(|i| sizes[i]).max().unwrap_or(0);
+    (pinned_need(sizes, fixed, cold) <= available).then_some(stage)
 }
 
 fn select_banks<const N: usize>(
@@ -1228,6 +1278,19 @@ mod tests {
             select_banks([10, 20, 30], 100, 130),
             Some(([true, true, true], 30))
         );
+    }
+
+    #[test]
+    fn pinned_banks_fit_or_refuse_without_choosing_others() {
+        let sizes = [10, 20, 30];
+        // Resident 10 + 20, stage 30 for the one cold bank: 100 + 30 + 30 = 160.
+        assert_eq!(pinned_need(sizes, 100, [false, false, true]), 160);
+        assert_eq!(pinned_stage(sizes, 100, 160, [false, false, true]), Some(30));
+        assert_eq!(pinned_stage(sizes, 100, 159, [false, false, true]), None);
+        // The planner would keep all three resident here; a pin may leave banks colder,
+        // and its stage is the largest cold bank.
+        assert_eq!(select_banks(sizes, 100, 200), Some(([false, false, false], 0)));
+        assert_eq!(pinned_stage(sizes, 100, 200, [true, true, false]), Some(20));
     }
 
     #[test]

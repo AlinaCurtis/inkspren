@@ -702,6 +702,9 @@ pub enum ScheduleError {
 
     /// prefix reuse requires a positive multiple of {multiple} below the context limit
     InvalidPrefixReuseGranularity { multiple: usize },
+
+    /// pinned setup not held: {detail}
+    PinNotHeld { detail: SmolStr },
 }
 
 /// Speculative drafter errors.

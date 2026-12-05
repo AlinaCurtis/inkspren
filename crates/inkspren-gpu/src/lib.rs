@@ -13,6 +13,7 @@ pub mod implant;
 mod model;
 #[cfg(any(feature = "rocm", feature = "cuda"))]
 mod multistream;
+mod pin;
 mod schedule;
 #[cfg(feature = "serve")]
 mod serve;
@@ -844,23 +845,48 @@ impl Engine {
             8
         };
         let arena = |width| Arena::new(wide_splits, vocab_pad, width, guidance);
+        let start = end - new_ids;
+        // A pinned width replaces the planner's choice, capped only by the prompt's length.
+        let pinned = match pin::prefill_width()? {
+            Some(0) => return Ok(false),
+            Some(width) => {
+                let rows = new_ids.min(if iq3 { prefill::MAX_IQ3_WIDE } else { 4096 });
+                let unit = prefill::ATTENTION_PREFILL_WIDTH;
+                Some(width.min(rows.div_ceil(unit) * unit))
+            }
+            None => None,
+        };
+        // Narrowest arena the plan must leave room for: the pinned one when pinned.
+        let first_width = pinned.unwrap_or(prefill::MIN_WIDE);
         let min_wide_bytes = Device::wide_prefill_bytes(
-            arena(prefill::MIN_WIDE),
-            prefill::MIN_WIDE,
+            arena(first_width),
+            first_width,
             row_bytes,
             iq3,
             self.device.q4_integer_prefill(),
         );
+        static NARROW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let base_width = self.prefill_width;
+        let narrow = |why: &str| {
+            if let Some(width) = pinned {
+                pin::not_held(&NARROW, || {
+                    format!("{}: width {width} at row {} prefills at {base_width} ({why})",
+                        pin::PREFILL_WIDTH, start)
+                });
+            }
+        };
         let (pager_bytes, wht_plan) = if wht_active {
             let Some((bytes, reserve, half_cap)) =
-                self.prepare_wht_prefill(end - new_ids, end, min_wide_bytes)?
+                self.prepare_wht_prefill(start, end, min_wide_bytes)?
             else {
+                narrow("a KV4 trial is open");
                 return Ok(false);
             };
             (bytes, Some((reserve, half_cap)))
         } else if self.dense_covers(end) {
             (0, None)
         } else {
+            narrow("the KV no longer fits the dense cache");
             return Ok(false);
         };
         let headroom = |device: &Device| -> Result<cache::Headroom> {
@@ -886,33 +912,41 @@ impl Engine {
             new_ids
         };
         let q4_integer = self.device.q4_integer_prefill();
-        let widths = |spare| {
-            prefill::transient_widths(new_ids, cap_spare(spare), |width| {
-                Device::wide_prefill_bytes(arena(width), width, row_bytes, iq3, q4_integer)
-            })
+        let need = |width| Device::wide_prefill_bytes(arena(width), width, row_bytes, iq3, q4_integer);
+        let widths = |spare| -> Vec<usize> {
+            match pinned {
+                // Pinned: the whole spare may hold the arena, and only that width is tried.
+                Some(width) => vec![width],
+                None => prefill::transient_widths(new_ids, cap_spare(spare), need).collect(),
+            }
         };
         let reclaim = self.device.hot_pair_bytes();
+        let pinned_short = |spare: usize| pinned.is_some_and(|width| need(width) > spare);
         if reclaim != 0
-            && widths(live.available()).next()
-                != widths(live.with_reclaim(reclaim).available()).next()
+            && (widths(live.available()).first()
+                != widths(live.with_reclaim(reclaim).available()).first()
+                || pinned_short(live.available()))
         {
             self.device.release_hot_pairs()?;
             live = headroom(&self.device)?;
         }
         if std::env::var_os("INKSPREN_TRACE_PREFILL").is_some() {
             let mib = |bytes: usize| bytes as f64 / (1024.0 * 1024.0);
-            let need = |width| Device::wide_prefill_bytes(arena(width), width, row_bytes, iq3, q4_integer);
             eprintln!(
                 "[prefill] wide end={end} new={new_ids} kv={} reserve={:.0}MiB available={:.0}MiB spare={:.0}MiB \
-                 need(512)={:.0}MiB need(1024)={:.0}MiB widths={:?}",
+                 need(512)={:.0}MiB need(1024)={:.0}MiB widths={:?}{}",
                 match wht_plan { None => "dense", Some((_, false)) => "kv4-resident", Some((_, true)) => "kv4-spilling" },
                 mib(wht_plan.map_or(0, |(reserve, _)| reserve)),
                 mib(live.available()),
                 mib(cap_spare(live.available())),
                 mib(need(512)),
                 mib(need(1024)),
-                widths(live.available()).collect::<Vec<_>>(),
+                widths(live.available()),
+                if pinned.is_some() { " pinned" } else { "" },
             );
+        }
+        if let Some(width) = pinned.filter(|&width| need(width) > live.available()) {
+            return Err(self.width_not_held(width, start, need(width), live.available()));
         }
         for width in widths(live.available()) {
             if self
@@ -934,8 +968,24 @@ impl Engine {
                 self.device.release_hot_pairs()?;
                 return self.try_wide_prefill(end, new_ids, _text_only);
             }
+            if pinned.is_some() {
+                let free = headroom(&self.device)?.available();
+                return Err(self.width_not_held(width, start, need(width), free));
+            }
         }
         Ok(false)
+    }
+
+    fn width_not_held(&self, width: usize, row: usize, need: usize, free: usize) -> GpuError {
+        let mib = |bytes: usize| bytes as f64 / 1048576.0;
+        ScheduleError::PinNotHeld {
+            detail: smol_str::format_smolstr!(
+                "{}: the width-{width} arena at row {row} needs {:.0} MiB, {:.0} MiB is free; \
+                 pin a narrower width, fewer {} or more {}",
+                pin::PREFILL_WIDTH, mib(need), mib(free), pin::KV4_GPU_PAGES, pin::COLD_BANKS,
+            ),
+        }
+        .into()
     }
 
     /// Returns `(pager_bytes, extra_physical_reserve, cap_wide_to_half_free)` for WHT wide prefill.

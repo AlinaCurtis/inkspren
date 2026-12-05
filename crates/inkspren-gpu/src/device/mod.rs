@@ -545,6 +545,7 @@ fn load_iq3(
         })?));
         total += bytes;
     }
+    let pinned = placement.as_ref().is_some_and(|p| p.pinned);
     let spill = placement
         .take()
         .map(|layout| super::expert_spill::Spill::new(stream, model, layout))
@@ -556,7 +557,8 @@ fn load_iq3(
             .filter(|&id| spill.cold(id))
             .collect();
         eprintln!(
-            "[inkspren] {total} packed {quant} weight bytes resident, cold expert banks {cold:?}, {} shared stage bytes ({} pinned host bytes); input embedding in RAM",
+            "[inkspren] {total} packed {quant} weight bytes resident, cold expert banks {cold:?}{}, {} shared stage bytes ({} pinned host bytes); input embedding in RAM",
+            if pinned { " (pinned)" } else { "" },
             spill.bytes(),
             spill.pinned_host_bytes()
         );

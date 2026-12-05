@@ -539,6 +539,8 @@ pub(crate) struct Pool {
     pub fetch: Option<Buffer<u32>>,
     pub recent: Option<Recent>,
     payload_cap: Option<usize>,
+    /// `INK_KV4_GPU_PAGES`: the device page count is held at the cap (see `crate::pin`).
+    pinned_pages: Option<usize>,
     trial: Option<Trial>,
 }
 
@@ -551,6 +553,8 @@ impl Pool {
     ) -> Result<Self> {
         let bytes =
             u64::try_from(limit.div_ceil(PAGE_ROWS))? * visits as u64 * mode.page_bytes() as u64;
+        let pinned_pages = crate::pin::kv4_gpu_pages()?;
+        let payload_cap = pinned_pages.map(|pages| pages * mode.page_bytes()).or(payload_cap);
         Ok(Self {
             mode,
             visits: std::array::from_fn(|_| Visit::default()),
@@ -563,8 +567,20 @@ impl Pool {
             fetch: None,
             recent: None,
             payload_cap,
+            pinned_pages,
             trial: None,
         })
+    }
+
+    /// Logs, once, that VRAM did not hold the pinned device page count.
+    fn pin_short(&self, row: usize, why: &str) {
+        static SHORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if let Some(pinned) = self.pinned_pages {
+            crate::pin::not_held(&SHORT, || {
+                format!("{}={pinned}: {} device pages at row {row} ({why})",
+                    crate::pin::KV4_GPU_PAGES, self.pages)
+            });
+        }
     }
 
     pub fn bytes(&self) -> usize {
@@ -1041,7 +1057,12 @@ impl Pool {
             if !spill {
                 return Ok(false);
             }
+            // Pinned pages stay: the cold cache gives back a segment before one spills.
+            if self.pinned_pages.is_some() && self.cold.shrink_cache(&device.stream)? > 0 {
+                continue;
+            }
             if let Some(owner) = self.evict(device, overhead)? {
+                self.pin_short(end, "KV metadata took the VRAM of a pinned page");
                 owner.retire()?;
             } else if self.cold.shrink_cache(&device.stream)? > 0 {
                 // No resident page is left to spill: the cold cache gives back a segment.
@@ -1076,6 +1097,9 @@ impl Pool {
             visit.table = Some(next);
         }
         let mut new_pages = self.payload_room(free.saturating_sub(bytes));
+        if new_pages < self.payload_room(usize::MAX).min(count) {
+            self.pin_short(end, "free VRAM holds fewer pages than the pin");
+        }
         let page_words = self.mode.page_bytes() / size_of::<u16>();
         for _ in 0..count {
             let mut page = None;
@@ -1091,6 +1115,9 @@ impl Pool {
                 Some(page) => page,
                 None if !spill => return Ok(false),
                 None => {
+                    if attempted {
+                        self.pin_short(end, "a page allocation failed");
+                    }
                     // Commit the old packed bytes before moving the live range.
                     // The same-stream append can then reassign that exact allocation.
                     new_pages = 0;
