@@ -5,6 +5,7 @@
 #include "routed_q8.h"
 #include "cuda_routed_s8.h"
 #include "routed_iq2_q8.h"
+#include "cuda_moe_v2.h"
 
 namespace {
 using namespace ink_routed_gu;
@@ -1011,6 +1012,231 @@ __device__ __forceinline__ void tensor_gu_q8_multi(const uint8_t *stack, const E
     }
 #endif
 }
+
+#if defined(INK_CUDA_ROUTED_S8)
+// ---- v2 gate_up (cuda_moe_v2.h): staged weights, wide loads, one pass per job ----
+// One CTA of 4 warps computes 64 gate and 64 up rows for NT N16 tiles of one expert, as
+// tensor_gu_q8_cuda does, with the same int32 sums, scales and fmaf order per output:
+//   - weight rows go through shared memory (RawStage) one 256-column quant block at a time;
+//   - every octet is decoded once. Formats with one scale per 16 columns (iq2_xs, iq2_s)
+//     hand the octet's two words to the lanes that use them with two quad shuffles;
+//   - 4-tile jobs make one pass over the weights instead of two.
+namespace v2 {
+using namespace ink_moe_v2;
+
+template <Format F>
+constexpr uint32_t raw_stride = (block_bytes<F> + 29) / 16 == 4 ? 80 : (block_bytes<F> + 29) / 16 * 16;
+
+template <Format F, uint32_t NTmax>
+struct GuShared {
+    alignas(16) uint32_t x[NTmax * 16 * xs_words];
+    alignas(16) uint8_t raw[waves][32][raw_stride<F>];
+};
+
+template <Format F>
+using GuRaw = RawStage<32, block_bytes<F>, raw_stride<F>>;
+
+struct Octet2 {
+    uint32_t lo, hi;
+};
+
+// The two s8 words of octet `octet` of q8 group `group` of the quant block at `blk`
+// (shared memory), the same words quant_words_lds returns.
+template <Format F>
+__device__ __forceinline__ Octet2 octet_words(const uint8_t *blk, uint32_t group, uint32_t octet,
+                                              const CodebookLds<F> &cb) {
+    if constexpr (F == Format::iq2_xxs) {
+        const uint32_t meta = lds16(blk + 6 + 8 * group) | lds16(blk + 8 + 8 * group) << 16;
+        const uint32_t signs = signed_octet_mask((meta >> (7 * octet)) & 127);
+        const uint64_t g = cb.table[blk[2 + 8 * group + octet]];
+        return {signed_codebook_word(uint32_t(g), signs & 15), signed_codebook_word(uint32_t(g >> 32), signs >> 4)};
+    } else if constexpr (F == Format::iq2_xs) {
+        const uint32_t code = lds16(blk + 2 + 2 * (4 * group + octet));
+        const uint32_t signs = signed_octet_mask(code >> 9);
+        const uint64_t g = cb.table[code & 511];
+        return {signed_codebook_word(uint32_t(g), signs & 15), signed_codebook_word(uint32_t(g >> 32), signs >> 4)};
+    } else if constexpr (F == Format::iq2_s) {
+        const uint32_t high = (blk[66 + group] >> (2 * octet)) & 3;
+        const uint32_t signs = blk[34 + 4 * group + octet];
+        const uint64_t g = cb.table[blk[2 + 4 * group + octet] | (high << 8)];
+        return {signed_codebook_word(uint32_t(g), signs & 15), signed_codebook_word(uint32_t(g >> 32), signs >> 4)};
+    } else {
+        static_assert(F == Format::iq1_s);
+        const uint32_t m = lds16(blk + 34 + 2 * group);
+        const uint32_t code = blk[2 + 4 * group + octet] | (((m >> (3 * octet)) & 7) << 8);
+        const ink_quant::Iq1Octet q{cb.table[code], (m & 0x8000) ? -1 : 1, 1.0f};
+        return {ink_quant::iq1_s_word(q, 0), ink_quant::iq1_s_word(q, 1)};
+    }
+}
+
+// Row scale of q8 group `group`, K16 step `step`: quant_scale<F>(block, group * 4 + 2 * step, ...).
+template <Format F>
+__device__ __forceinline__ float row_scale(const uint8_t *blk, uint32_t group, uint32_t step, float d) {
+    if constexpr (F == Format::iq2_xxs) {
+        return scale<F>(d, 1 + 2 * (lds16(blk + 8 + 8 * group) >> 12));
+    } else if constexpr (F == Format::iq1_s) {
+        return ink_quant::iq1_s_scale(lds16(blk + 34 + 2 * group), d);
+    } else {
+        const uint32_t byte = blk[block_bytes<F> - 8 + group];
+        return scale<F>(d, 1 + 2 * ((byte >> (4 * step)) & 15));
+    }
+}
+
+// Lane w holds words (lo, hi) of octet w of a 16-column-scale group; the K16 step `step`
+// layout wants word w % 2 of octet 2 * step + w / 2 on lane w. Two quad shuffles move them.
+__device__ __forceinline__ void quad_transpose(Octet2 o, uint32_t w, uint32_t (&out)[2]) {
+    const uint32_t lane = threadIdx.x & 31;
+    const uint32_t src = (lane & ~3u) | ((~w & 1u) << 1) | (w >> 1);  // 2, 0, 3, 1
+    const uint32_t s1 = __shfl_sync(0xffffffffu, w < 2 ? o.hi : o.lo, int(src), 32);
+    const uint32_t s2 = __shfl_xor_sync(0xffffffffu, w >= 2 ? o.hi : o.lo, 3, 32);
+    out[0] = w == 0 ? o.lo : w == 2 ? s2 : s1;
+    out[1] = w == 3 ? o.hi : w == 1 ? s2 : s1;
+}
+
+template <uint32_t NT>
+__device__ __forceinline__ bool live_column(uint32_t count, uint32_t column) {
+    // Multi-tile jobs hold only full N16 descriptors of one expert.
+    return NT > 1 || column < count;
+}
+
+// Adds one group's (or one K16 step's) int32 sums into `out` the way v1 does:
+// out = fmaf(row_scale * column_scale, float(sum), out).
+template <bool Magic, uint32_t NT>
+__device__ __forceinline__ void scale_into(F32x8 (&out)[NT], const I32x8 (&acc)[NT], const float (&rs)[2],
+                                           const uint32_t *xw, uint32_t group, ink_routed_s8::Layout lane) {
+    #pragma unroll
+    for (uint32_t t = 0; t < NT; ++t) {
+        #pragma unroll
+        for (uint32_t i = 0; i < 8; ++i) {
+            const float d = x_scale(xw, t, lane.c_column(i), group);
+            out[t][i] = fmaf(rs[lane.c_row_half(i)] * d, acc_float<Magic>(acc[t][i]), out[t][i]);
+        }
+    }
+}
+
+template <Format F, bool Indirect, uint32_t NT, bool Shuffle = true, bool Magic = true, uint32_t NTmax>
+__device__ __forceinline__ void gate_up_q8(const uint8_t *stack, const ExpertAddress *addresses,
+    const float *scales, const Q8Group *quant, float *act, const uint32_t *perm,
+    Tile tile, uint32_t first, float beta, float lbeta, float inv_beta, float inv_lbeta,
+    GuShared<F, NTmax> &sh, const CodebookLds<F> &cb) {
+    static_assert(F != Format::iq3_xxs, "iq3_xxs keeps the v1 kernel");
+    static_assert(NT <= NTmax);
+    constexpr bool whole = iq2_q8_scale_cols<F> == 32;  // one scale per q8 group: K permuted
+    constexpr uint32_t blocks = width / block_cols;
+    constexpr uint32_t stages = blocks * (groups_per_block / xs_groups);
+    const ink_routed_s8::Layout lane{threadIdx.x & 31};
+    const uint32_t w = lane.k_word();
+    const uint32_t warp = threadIdx.x / 32;
+    const uint32_t output = (blockIdx.x * waves + warp) * tensor_width;
+    const auto base = expert_base<Indirect, true>(stack, addresses, tile.expert, expert_bytes<F>);
+    F32x8 gate[NT]{}, up[NT]{};
+    if (base) {
+        // Warp-local rows 0-15 are gate rows output + r, rows 16-31 the matching up rows.
+        auto row_offset = [&](uint32_t r) {
+            return (output + (r & 15) + (r >= 16 ? hidden : 0)) * row_bytes<F>;
+        };
+        GuRaw<F> raw;
+        raw.init(lane.lane, row_offset);
+        XStage<NT> xs;
+        xs.init([&](uint32_t t, uint32_t column) {
+            return live_column<NT>(tile.count, column)
+                ? (perm[tile.first + t * tensor_width + column] / slots - first) * (q8_groups * 9 / 4) : none;
+        });
+        const auto *xbase = reinterpret_cast<const uint4 *>(quant);
+        uint8_t *slots_w = &sh.raw[warp][0][0];
+        // This lane's four rows: gate r, gate r + 8, up r, up r + 8.
+        const uint32_t r0 = lane.row(0);
+        const uint32_t rows[4]{r0, r0 + 8, r0 + 16, r0 + 24};
+        raw.load(base, lane.lane, 0);
+        xs.load(xbase, 0);
+        #pragma unroll 1
+        for (uint32_t b = 0; b < blocks; ++b) {
+            raw.store(slots_w, lane.lane);
+            if (b + 1 < blocks) raw.load(base, lane.lane, (b + 1) * block_bytes<F>);
+            const uint8_t *blk[4];
+            #pragma unroll
+            for (uint32_t q = 0; q < 4; ++q)
+                blk[q] = slots_w + rows[q] * raw_stride<F> + phase(base, row_offset(rows[q]) + b * block_bytes<F>);
+            float d[4];
+            #pragma unroll 1
+            for (uint32_t half = 0; half < groups_per_block / xs_groups; ++half) {
+                const uint32_t stage = b * (groups_per_block / xs_groups) + half;
+                xs.store(sh.x);
+                __syncthreads();
+                if (stage + 1 < stages) xs.load(xbase, stage + 1);
+                if (half == 0) {
+                    #pragma unroll
+                    for (uint32_t q = 0; q < 4; ++q) d[q] = lds_half(blk[q]);
+                }
+                #pragma unroll 1
+                for (uint32_t gl = 0; gl < xs_groups; ++gl) {
+                    const uint32_t g = half * xs_groups + gl;
+                    // a[q][s]: the A word of row q for K16 step s. Whole-scale formats use the
+                    // octet's own words (K permuted); the others use the canonical layout.
+                    uint32_t a[4][2];
+                    if constexpr (whole || Shuffle) {
+                        #pragma unroll
+                        for (uint32_t q = 0; q < 4; ++q) {
+                            const Octet2 o = octet_words<F>(blk[q], g, w, cb);
+                            if constexpr (whole) { a[q][0] = o.lo; a[q][1] = o.hi; }
+                            else quad_transpose(o, w, a[q]);
+                        }
+                    } else {
+                        #pragma unroll
+                        for (uint32_t step = 0; step < 2; ++step) {
+                            #pragma unroll
+                            for (uint32_t q = 0; q < 4; ++q) {
+                                const Octet2 e = octet_words<F>(blk[q], g, w / 2 + 2 * step, cb);
+                                a[q][step] = w % 2 ? e.hi : e.lo;
+                            }
+                        }
+                    }
+                    #pragma unroll
+                    for (uint32_t step = 0; step < 2; step += whole ? 2 : 1) {
+                        float rs[4];
+                        #pragma unroll
+                        for (uint32_t q = 0; q < 4; ++q) rs[q] = row_scale<F>(blk[q], g, step, d[q]);
+                        #pragma unroll
+                        for (uint32_t m = 0; m < 2; ++m) {  // gate, then up
+                            I32x8 acc[NT];
+                            acc_reset<Magic>(acc);
+                            #pragma unroll
+                            for (uint32_t s = 0; s < (whole ? 2u : 1u); ++s) {
+                                const uint32_t word = whole ? 2 * w + s : 4 * step + w;
+                                const uint32_t a0 = a[2 * m][whole ? s : step];
+                                const uint32_t a1 = a[2 * m + 1][whole ? s : step];
+                                #pragma unroll
+                                for (uint32_t t = 0; t < NT; ++t) {
+                                    const uint32_t b0 = x_word(sh.x, t, lane.b_column(0), gl, word);
+                                    const uint32_t b1 = x_word(sh.x, t, lane.b_column(1), gl, word);
+                                    ink_routed_s8::accumulate(a0, a1, b0, b1, acc[t]);
+                                }
+                            }
+                            const float pair[2]{rs[2 * m], rs[2 * m + 1]};
+                            scale_into<Magic>(m == 0 ? gate : up, acc, pair, sh.x, gl, lane);
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+    const float scale = scales ? scales[tile.expert] : 1.0f;
+    #pragma unroll
+    for (uint32_t t = 0; t < NT; ++t) {
+        #pragma unroll
+        for (uint32_t i = 0; i < 8; ++i) {
+            const uint32_t col = lane.c_column(i);
+            if (live_column<NT>(tile.count, col)) {
+                const uint32_t assignment = perm[tile.first + t * tensor_width + col];
+                act[assignment * hidden + output + lane.c_row(i)] = base
+                    ? situ(gate[t][i], up[t][i], scale, beta, lbeta, inv_beta, inv_lbeta) : invalid_number();
+            }
+        }
+    }
+}
+} // namespace v2
+#endif
 } // namespace
 
 extern "C" __global__ __launch_bounds__(128) void k_route_quantize_q8(
@@ -1048,11 +1274,22 @@ MATRIX_Q8_FORMAT(iq2_xs)
 MATRIX_Q8_FORMAT(iq2_s)
 MATRIX_Q8_FORMAT(iq3_xxs)
 MATRIX_Q8_FORMAT(iq1_s)
+#define MATRIX_Q8_AS_V2(format) \
+    MATRIX_Q8(format, direct, false, _v2, false) MATRIX_Q8(format, indirect, true, _v2, false) \
+    MATRIX_Q8(format, direct, false, _bounded_v2, true) MATRIX_Q8(format, indirect, true, _bounded_v2, true)
+#if !defined(INK_CUDA_ROUTED_S8)
+MATRIX_Q8_AS_V2(iq2_xxs)
+MATRIX_Q8_AS_V2(iq2_xs)
+MATRIX_Q8_AS_V2(iq2_s)
+MATRIX_Q8_AS_V2(iq1_s)
+#endif
+MATRIX_Q8_AS_V2(iq3_xxs)
+#undef MATRIX_Q8_AS_V2
 #undef MATRIX_Q8_FORMAT
 #undef MATRIX_Q8
 
-#define MATRIX_Q8_PAIR(format, mode, indirect) \
-    extern "C" __global__ __launch_bounds__(128) void k_wmma_q8_gu_##format##_##mode##_pair( \
+#define MATRIX_Q8_PAIR(format, mode, indirect, name) \
+    extern "C" __global__ __launch_bounds__(128) void k_wmma_q8_gu_##format##_##mode##_pair##name( \
         const uint8_t *stack, const ExpertAddress *addresses, const float *scales, \
         const Q8Group *quant, float *act, uint32_t first, float beta, float lbeta, float inv_beta, float inv_lbeta, \
         const uint32_t *perm, const Tile *tiles, const uint32_t *counts, uint32_t sparse_capacity, uint32_t matrix_capacity) { \
@@ -1082,13 +1319,95 @@ MATRIX_Q8_FORMAT(iq1_s)
                     first, beta, lbeta, inv_beta, inv_lbeta, staged.single, cb); \
         }); \
     }
-#define MATRIX_Q8_PAIR_FORMAT(format) \
-    MATRIX_Q8_PAIR(format, direct, false) MATRIX_Q8_PAIR(format, indirect, true)
-MATRIX_Q8_PAIR_FORMAT(iq2_xxs)
-MATRIX_Q8_PAIR_FORMAT(iq2_xs)
-MATRIX_Q8_PAIR_FORMAT(iq2_s)
-MATRIX_Q8_PAIR_FORMAT(iq3_xxs)
-MATRIX_Q8_PAIR_FORMAT(iq1_s)
+#define MATRIX_Q8_PAIR_FORMAT(format, name) \
+    MATRIX_Q8_PAIR(format, direct, false, name) MATRIX_Q8_PAIR(format, indirect, true, name)
+MATRIX_Q8_PAIR_FORMAT(iq2_xxs, )
+MATRIX_Q8_PAIR_FORMAT(iq2_xs, )
+MATRIX_Q8_PAIR_FORMAT(iq2_s, )
+MATRIX_Q8_PAIR_FORMAT(iq3_xxs, )
+MATRIX_Q8_PAIR_FORMAT(iq1_s, )
+
+// v2 entry points (`_pair_v2`, and `_v2` after the non-pair names). The engine loads them
+// unless INK_MOE_V2=0. iq3_xxs, and every format on HIP, run the v1 code under the v2 name.
+#if defined(INK_CUDA_ROUTED_S8)
+#define V2_GU(format, indirect, NT, shuffle, magic, tile_value) \
+    v2::gate_up_q8<Format::format, indirect, NT, shuffle, magic>(stack, addresses, scales, quant, act, perm, \
+        tile_value, first, beta, lbeta, inv_beta, inv_lbeta, sh, cb)
+#define MATRIX_Q8_PAIR_V2(format, mode, indirect, name, shuffle, magic, fuse) \
+    extern "C" __global__ __launch_bounds__(128) void k_wmma_q8_gu_##format##_##mode##_pair_v2##name( \
+        const uint8_t *stack, const ExpertAddress *addresses, const float *scales, \
+        const Q8Group *quant, float *act, uint32_t first, float beta, float lbeta, float inv_beta, float inv_lbeta, \
+        const uint32_t *perm, const Tile *tiles, const uint32_t *counts, uint32_t sparse_capacity, uint32_t matrix_capacity) { \
+        if (blockIdx.y >= counts[2]) return; \
+        __shared__ v2::GuShared<Format::format, fuse ? 4 : 2> sh; \
+        __shared__ CodebookLds<Format::format> cb; \
+        cb.load(threadIdx.x); \
+        __syncthreads(); \
+        const auto *m = tiles + sparse_capacity; \
+        const auto *gu = reinterpret_cast<const uint32_t *>(m + matrix_capacity); \
+        launch_tiles<true>(counts[2], [&](uint32_t y) { \
+            const uint32_t job = gu[y]; \
+            const Tile tile = m[job >> 2]; \
+            const uint32_t take = (job & 3u) + 1u; \
+            if constexpr (fuse) { \
+                if (take == 4u) { V2_GU(format, indirect, (fuse ? 4 : 2), shuffle, magic, tile); return; } \
+            } \
+            if (take >= 2u) { \
+                V2_GU(format, indirect, 2, shuffle, magic, tile); \
+                if (take == 4u) \
+                    V2_GU(format, indirect, 2, shuffle, magic, (Tile{tile.expert, tile.first + 2u * tensor_width, tensor_width})); \
+            } else { \
+                V2_GU(format, indirect, 1, shuffle, magic, tile); \
+            } \
+        }); \
+    }
+#define MATRIX_Q8_V2(format, mode, indirect, suffix, bounded) \
+    extern "C" __global__ __launch_bounds__(128) void k_wmma_q8_gu_##format##_##mode##suffix##_v2( \
+        const uint8_t *stack, const ExpertAddress *addresses, const float *scales, \
+        const Q8Group *quant, float *act, uint32_t first, float beta, float lbeta, float inv_beta, float inv_lbeta, \
+        const uint32_t *perm, const Tile *tiles, const uint32_t *counts, uint32_t sparse_capacity) { \
+        if (blockIdx.y >= counts[1]) return; \
+        __shared__ v2::GuShared<Format::format, 1> sh; \
+        __shared__ CodebookLds<Format::format> cb; \
+        cb.load(threadIdx.x); \
+        __syncthreads(); \
+        launch_tiles<bounded>(counts[1], [&](uint32_t y) { \
+            V2_GU(format, indirect, 1, true, true, tiles[sparse_capacity + y]); \
+        }); \
+    }
+#define MATRIX_Q8_V2_FORMAT(format) \
+    MATRIX_Q8_PAIR_V2(format, direct, false, , true, true, true) \
+    MATRIX_Q8_PAIR_V2(format, indirect, true, , true, true, true) \
+    MATRIX_Q8_V2(format, direct, false, , false) MATRIX_Q8_V2(format, indirect, true, , false) \
+    MATRIX_Q8_V2(format, direct, false, _bounded, true) MATRIX_Q8_V2(format, indirect, true, _bounded, true)
+MATRIX_Q8_V2_FORMAT(iq2_xxs)
+MATRIX_Q8_V2_FORMAT(iq2_xs)
+MATRIX_Q8_V2_FORMAT(iq2_s)
+MATRIX_Q8_V2_FORMAT(iq1_s)
+#if defined(INK_MOE_V2_BENCH)
+// Micro-benchmark variants (bench/micro/moe_prefill.cu): one change left out at a time.
+#define MATRIX_Q8_V2_BENCH(format) \
+    MATRIX_Q8_PAIR_V2(format, direct, false, _nofuse, true, true, false) \
+    MATRIX_Q8_PAIR_V2(format, direct, false, _noshuf, false, true, true) \
+    MATRIX_Q8_PAIR_V2(format, direct, false, _i2f, true, false, true)
+MATRIX_Q8_V2_BENCH(iq2_xxs)
+MATRIX_Q8_V2_BENCH(iq2_xs)
+MATRIX_Q8_V2_BENCH(iq2_s)
+MATRIX_Q8_V2_BENCH(iq1_s)
+#undef MATRIX_Q8_V2_BENCH
+#endif
+#undef MATRIX_Q8_V2_FORMAT
+#undef MATRIX_Q8_V2
+#undef MATRIX_Q8_PAIR_V2
+#undef V2_GU
+MATRIX_Q8_PAIR_FORMAT(iq3_xxs, _v2)
+#else
+MATRIX_Q8_PAIR_FORMAT(iq2_xxs, _v2)
+MATRIX_Q8_PAIR_FORMAT(iq2_xs, _v2)
+MATRIX_Q8_PAIR_FORMAT(iq2_s, _v2)
+MATRIX_Q8_PAIR_FORMAT(iq3_xxs, _v2)
+MATRIX_Q8_PAIR_FORMAT(iq1_s, _v2)
+#endif
 #undef MATRIX_Q8_PAIR_FORMAT
 #undef MATRIX_Q8_PAIR
 

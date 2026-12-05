@@ -2,6 +2,7 @@
 #include "routed_down_q8_layout.h"
 #include "routed_q8.h"
 #include "cuda_routed_s8.h"
+#include "cuda_moe_v2.h"
 
 namespace {
 using namespace ink_routed_gu;
@@ -118,6 +119,190 @@ __device__ __forceinline__ void project_cuda(const uint8_t *stack, const ExpertA
         }
     }
 }
+
+// ---- v2 (cuda_moe_v2.h): staged weights, wide loads, one pass per job ----
+// Same outputs and per-output operation order as project_cuda. Each K stage covers 4 q8
+// groups: two 64-column quant blocks per row. q2_0 (one scale per block) permutes K inside
+// each q8 group so a lane reads its two weight bytes with one 16-bit load.
+namespace v2 {
+using namespace ink_moe_v2;
+
+template <Down F>
+constexpr uint32_t stage_bytes = (xs_groups * q8_group_width / down_block_cols<F>) * down_block_bytes<F>;
+template <Down F>
+constexpr uint32_t raw_stride = F == Down::nvfp4 ? 112 : 80;  // 8 rows per access land in distinct banks
+
+template <Down F, uint32_t NTmax>
+struct DownShared {
+    alignas(16) uint32_t x[NTmax * 16 * xs_words];
+    alignas(16) uint8_t raw[waves][16][raw_stride<F>];
+};
+
+template <uint32_t NT>
+__device__ __forceinline__ bool live_column(uint32_t count, uint32_t column) {
+    return NT > 1 || column < count;
+}
+
+template <Down F, bool Indirect, uint32_t NT, bool Magic = true, uint32_t NTmax>
+__device__ __forceinline__ void project(const uint8_t *stack, const ExpertAddress *addresses,
+    const Q8Group *q8, float *out, const uint32_t *perm, const Tile (&tiles)[NT], DownShared<F, NTmax> &sh) {
+    static_assert(F == Down::q2_0 || F == Down::nvfp4, "iq4_nl keeps the v1 kernel");
+    static_assert(NT <= NTmax && down_block_cols<F> == 2 * q8_group_width);
+    constexpr uint32_t bytes = down_block_bytes<F>;
+    constexpr uint32_t stages = q8_groups / xs_groups;
+    using Raw = RawStage<16, stage_bytes<F>, raw_stride<F>>;
+    const ink_routed_s8::Layout lane{threadIdx.x & 31};
+    const uint32_t w = lane.k_word();
+    const uint32_t warp = threadIdx.x / 32;
+    const uint32_t first_row = (blockIdx.x * waves + warp) * matrix_width;
+    const auto *base = Indirect
+        ? reinterpret_cast<const uint8_t *>(addresses[tiles[0].expert].down)
+        : stack + tiles[0].expert * width * down_row_bytes<F>;
+    F32x8 values[NT]{};
+    if (base) {
+        auto row_offset = [&](uint32_t r) { return (first_row + r) * down_row_bytes<F>; };
+        Raw raw;
+        raw.init(lane.lane, row_offset);
+        XStage<NT> xs;
+        xs.init([&](uint32_t t, uint32_t column) {
+            // `t` is a runtime value: select with constant indices so `tiles` stays in registers.
+            uint32_t tile_first = tiles[0].first, tile_count = tiles[0].count;
+            #pragma unroll
+            for (uint32_t u = 1; u < NT; ++u) {
+                if (t == u) { tile_first = tiles[u].first; tile_count = tiles[u].count; }
+            }
+            return live_column<NT>(tile_count, column)
+                ? perm[tile_first + column] * (q8_groups * 9 / 4) : none;
+        });
+        const auto *xbase = reinterpret_cast<const uint4 *>(q8);
+        uint8_t *slots_w = &sh.raw[warp][0][0];
+        const uint32_t rows[2]{lane.row(0), lane.row(1)};
+        raw.load(base, lane.lane, 0);
+        xs.load(xbase, 0);
+        #pragma unroll 1
+        for (uint32_t stage = 0; stage < stages; ++stage) {
+            raw.store(slots_w, lane.lane);
+            xs.store(sh.x);
+            __syncthreads();
+            if (stage + 1 < stages) {
+                raw.load(base, lane.lane, (stage + 1) * stage_bytes<F>);
+                xs.load(xbase, stage + 1);
+            }
+            const uint8_t *row_at[2];
+            #pragma unroll
+            for (uint32_t r = 0; r < 2; ++r)
+                row_at[r] = slots_w + rows[r] * raw_stride<F> + phase(base, row_offset(rows[r]) + stage * stage_bytes<F>);
+            #pragma unroll 1
+            for (uint32_t kk = 0; kk < xs_groups; ++kk) {
+                const uint32_t h = kk % 2;  // q8 group within its quant block
+                const uint8_t *blk[2]{row_at[0] + (kk / 2) * bytes, row_at[1] + (kk / 2) * bytes};
+                if constexpr (F == Down::q2_0) {
+                    // Lane w owns quant bytes 8h + 2w and 8h + 2w + 1, i.e. activation words 2w, 2w + 1.
+                    uint32_t a[2][2];
+                    float dw[2];
+                    #pragma unroll
+                    for (uint32_t r = 0; r < 2; ++r) {
+                        const uint32_t pair = lds16(blk[r] + 2 + 8 * h + 2 * w);
+                        a[r][0] = q2_signed_word(pair & 0xff);
+                        a[r][1] = q2_signed_word(pair >> 8);
+                        dw[r] = lds_half(blk[r]);
+                    }
+                    I32x8 dots[NT];
+                    acc_reset<Magic>(dots);
+                    #pragma unroll
+                    for (uint32_t s = 0; s < 2; ++s) {
+                        #pragma unroll
+                        for (uint32_t t = 0; t < NT; ++t) {
+                            const uint32_t b0 = x_word(sh.x, t, lane.b_column(0), kk, 2 * w + s);
+                            const uint32_t b1 = x_word(sh.x, t, lane.b_column(1), kk, 2 * w + s);
+                            ink_routed_s8::accumulate(a[0][s], a[1][s], b0, b1, dots[t]);
+                        }
+                    }
+                    #pragma unroll
+                    for (uint32_t t = 0; t < NT; ++t) {
+                        #pragma unroll
+                        for (uint32_t i = 0; i < 8; ++i) {
+                            const float d = x_scale(sh.x, t, lane.c_column(i), kk);
+                            values[t][i] += (acc_float<Magic>(dots[t][i]) * dw[lane.c_row_half(i)]) * d;
+                        }
+                    }
+                } else {
+                    #pragma unroll
+                    for (uint32_t s = 0; s < 2; ++s) {
+                        const uint32_t sub = 2 * h + s;
+                        uint32_t a[2];
+                        float dw[2];
+                        #pragma unroll
+                        for (uint32_t r = 0; r < 2; ++r) {
+                            // down_q8_word<nvfp4>(blk[r], 8h + 4s + w), with one 4-byte load
+                            // (stacks are 128-byte aligned and rows multiples of 4 bytes).
+                            const uint32_t raw4 = lds32(blk[r] + 4 + 8 * sub + 4 * (w & 1)) >> ((w & 2) ? 4 : 0);
+                            a[r] = uint32_t(uint8_t(nvfp4_level(raw4 & 15u))) |
+                                   uint32_t(uint8_t(nvfp4_level((raw4 >> 8) & 15u))) << 8 |
+                                   uint32_t(uint8_t(nvfp4_level((raw4 >> 16) & 15u))) << 16 |
+                                   uint32_t(uint8_t(nvfp4_level((raw4 >> 24) & 15u))) << 24;
+                            dw[r] = nvfp4_scale(blk[r][sub]);
+                        }
+                        I32x8 dots[NT];
+                        acc_reset<Magic>(dots);
+                        #pragma unroll
+                        for (uint32_t t = 0; t < NT; ++t) {
+                            const uint32_t b0 = x_word(sh.x, t, lane.b_column(0), kk, 4 * s + w);
+                            const uint32_t b1 = x_word(sh.x, t, lane.b_column(1), kk, 4 * s + w);
+                            ink_routed_s8::accumulate(a[0], a[1], b0, b1, dots[t]);
+                        }
+                        #pragma unroll
+                        for (uint32_t t = 0; t < NT; ++t) {
+                            #pragma unroll
+                            for (uint32_t i = 0; i < 8; ++i) {
+                                const float d = x_scale(sh.x, t, lane.c_column(i), kk);
+                                values[t][i] += (acc_float<Magic>(dots[t][i]) * dw[lane.c_row_half(i)]) * d;
+                            }
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    #pragma unroll
+    for (uint32_t t = 0; t < NT; ++t) {
+        #pragma unroll
+        for (uint32_t i = 0; i < 8; ++i) {
+            const uint32_t col = lane.c_column(i);
+            if (live_column<NT>(tiles[t].count, col))
+                out[perm[tiles[t].first + col] * width + first_row + lane.c_row(i)] =
+                    base ? values[t][i] : __int_as_float(0x7fc00000);
+        }
+    }
+}
+// One queued pair job (take 1, 2 or 4 consecutive N16 tiles of one expert).
+template <Down F, bool Indirect, bool Magic, bool Fuse, uint32_t NTmax>
+__device__ __forceinline__ void pair_job(const uint8_t *stack, const ExpertAddress *addresses,
+    const Q8Group *q8, float *out, const uint32_t *perm, const Tile *matrix, uint32_t job,
+    DownShared<F, NTmax> &sh) {
+    const uint32_t bt = job >> 2;
+    const uint32_t take = (job & 3u) + 1u;
+    if constexpr (Fuse) {
+        if (take == 4u) {
+            const Tile t4[4]{matrix[bt], matrix[bt + 1], matrix[bt + 2], matrix[bt + 3]};
+            project<F, Indirect, 4, Magic>(stack, addresses, q8, out, perm, t4, sh);
+            return;
+        }
+    }
+    if (take >= 2u) {
+        const Tile p0[2]{matrix[bt], matrix[bt + 1]};
+        project<F, Indirect, 2, Magic>(stack, addresses, q8, out, perm, p0, sh);
+        if (take == 4u) {
+            const Tile p1[2]{matrix[bt + 2], matrix[bt + 3]};
+            project<F, Indirect, 2, Magic>(stack, addresses, q8, out, perm, p1, sh);
+        }
+    } else {
+        const Tile t1[1]{matrix[bt]};
+        project<F, Indirect, 1, Magic>(stack, addresses, q8, out, perm, t1, sh);
+    }
+}
+} // namespace v2
 #endif
 
 template <Down F, bool Indirect>
@@ -328,8 +513,8 @@ extern "C" __global__ __launch_bounds__(128) void k_routed_down_quant_q8(const f
     }
 }
 
-#define DOWN_MMQ(format, mode, indirect) \
-    extern "C" __global__ __launch_bounds__(128) void k_routed_down_mmq_##format##_##mode( \
+#define DOWN_MMQ(format, mode, indirect, name) \
+    extern "C" __global__ __launch_bounds__(128) void k_routed_down_mmq_##format##_##mode##name( \
         const uint8_t *stack, const ExpertAddress *addresses, const Q8Group *q8, float *out, \
         const uint32_t *perm, const Tile *tiles, const uint32_t *counts, uint32_t sparse_capacity) { \
         __shared__ Q8Group staged[4][4][matrix_width]; \
@@ -337,16 +522,38 @@ extern "C" __global__ __launch_bounds__(128) void k_routed_down_quant_q8(const f
             project<Down::format, indirect>(stack, addresses, q8, out, perm, tiles[sparse_capacity + y], staged); \
         } \
     }
-DOWN_MMQ(iq4_nl, direct, false)
-DOWN_MMQ(iq4_nl, indirect, true)
-DOWN_MMQ(nvfp4, direct, false)
-DOWN_MMQ(nvfp4, indirect, true)
-DOWN_MMQ(q2_0, direct, false)
-DOWN_MMQ(q2_0, indirect, true)
+#define DOWN_MMQ_FORMAT(format, name) DOWN_MMQ(format, direct, false, name) DOWN_MMQ(format, indirect, true, name)
+DOWN_MMQ_FORMAT(iq4_nl, )
+DOWN_MMQ_FORMAT(nvfp4, )
+DOWN_MMQ_FORMAT(q2_0, )
+// v2 names (`_v2`, `_pair_v2`); the engine loads them unless INK_MOE_V2=0. iq4_nl, and
+// every format on HIP, run the v1 code under the v2 name.
+DOWN_MMQ_FORMAT(iq4_nl, _v2)
+#if defined(INK_CUDA_ROUTED_S8)
+#define DOWN_MMQ_V2(format, mode, indirect) \
+    extern "C" __global__ __launch_bounds__(128) void k_routed_down_mmq_##format##_##mode##_v2( \
+        const uint8_t *stack, const ExpertAddress *addresses, const Q8Group *q8, float *out, \
+        const uint32_t *perm, const Tile *tiles, const uint32_t *counts, uint32_t sparse_capacity) { \
+        __shared__ v2::DownShared<Down::format, 1> sh; \
+        for (uint32_t y = blockIdx.y; y < counts[1]; y += gridDim.y) { \
+            const Tile t1[1]{tiles[sparse_capacity + y]}; \
+            v2::project<Down::format, indirect, 1>(stack, addresses, q8, out, perm, t1, sh); \
+        } \
+    }
+DOWN_MMQ_V2(nvfp4, direct, false)
+DOWN_MMQ_V2(nvfp4, indirect, true)
+DOWN_MMQ_V2(q2_0, direct, false)
+DOWN_MMQ_V2(q2_0, indirect, true)
+#undef DOWN_MMQ_V2
+#else
+DOWN_MMQ_FORMAT(nvfp4, _v2)
+DOWN_MMQ_FORMAT(q2_0, _v2)
+#endif
+#undef DOWN_MMQ_FORMAT
 #undef DOWN_MMQ
 
-#define DOWN_PAIR(format, mode, indirect) \
-    extern "C" __global__ __launch_bounds__(128) void k_routed_down_mmq_##format##_##mode##_pair( \
+#define DOWN_PAIR(format, mode, indirect, name) \
+    extern "C" __global__ __launch_bounds__(128) void k_routed_down_mmq_##format##_##mode##_pair##name( \
         const uint8_t *stack, const ExpertAddress *addresses, const Q8Group *q8, float *out, \
         const uint32_t *perm, const Tile *tiles, const uint32_t *counts, uint32_t sparse_capacity, \
         uint32_t matrix_capacity) { \
@@ -365,10 +572,38 @@ DOWN_MMQ(q2_0, indirect, true)
                 project<Down::format, indirect>(stack, addresses, q8, out, perm, matrix[base_tile], staged); \
         } \
     }
-DOWN_PAIR(iq4_nl, direct, false)
-DOWN_PAIR(iq4_nl, indirect, true)
-DOWN_PAIR(nvfp4, direct, false)
-DOWN_PAIR(nvfp4, indirect, true)
-DOWN_PAIR(q2_0, direct, false)
-DOWN_PAIR(q2_0, indirect, true)
+#define DOWN_PAIR_FORMAT(format, name) DOWN_PAIR(format, direct, false, name) DOWN_PAIR(format, indirect, true, name)
+DOWN_PAIR_FORMAT(iq4_nl, )
+DOWN_PAIR_FORMAT(nvfp4, )
+DOWN_PAIR_FORMAT(q2_0, )
+DOWN_PAIR_FORMAT(iq4_nl, _v2)
+#if defined(INK_CUDA_ROUTED_S8)
+#define DOWN_PAIR_V2(format, mode, indirect, name, magic, fuse) \
+    extern "C" __global__ __launch_bounds__(128) void k_routed_down_mmq_##format##_##mode##_pair_v2##name( \
+        const uint8_t *stack, const ExpertAddress *addresses, const Q8Group *q8, float *out, \
+        const uint32_t *perm, const Tile *tiles, const uint32_t *counts, uint32_t sparse_capacity, \
+        uint32_t matrix_capacity) { \
+        __shared__ v2::DownShared<Down::format, fuse ? 4 : 2> sh; \
+        const auto *matrix = tiles + sparse_capacity; \
+        const auto *queue = reinterpret_cast<const uint32_t *>(matrix + matrix_capacity); \
+        for (uint32_t y = blockIdx.y; y < counts[2]; y += gridDim.y) { \
+            v2::pair_job<Down::format, indirect, magic, fuse>(stack, addresses, q8, out, perm, matrix, queue[y], sh); \
+        } \
+    }
+DOWN_PAIR_V2(nvfp4, direct, false, , true, true)
+DOWN_PAIR_V2(nvfp4, indirect, true, , true, true)
+DOWN_PAIR_V2(q2_0, direct, false, , true, true)
+DOWN_PAIR_V2(q2_0, indirect, true, , true, true)
+#if defined(INK_MOE_V2_BENCH)
+DOWN_PAIR_V2(nvfp4, direct, false, _nofuse, true, false)
+DOWN_PAIR_V2(nvfp4, direct, false, _i2f, false, true)
+DOWN_PAIR_V2(q2_0, direct, false, _nofuse, true, false)
+DOWN_PAIR_V2(q2_0, direct, false, _i2f, false, true)
+#endif
+#undef DOWN_PAIR_V2
+#else
+DOWN_PAIR_FORMAT(nvfp4, _v2)
+DOWN_PAIR_FORMAT(q2_0, _v2)
+#endif
+#undef DOWN_PAIR_FORMAT
 #undef DOWN_PAIR

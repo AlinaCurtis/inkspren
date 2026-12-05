@@ -113,6 +113,23 @@ fn native_expert_comparison_options_override_defaults() {
     }
 }
 
+/// Kernel-name suffix for the MoE prefill matrix kernels: `_v2` (staged weights, wide loads,
+/// one pass per job; bit-identical to v1) unless `INK_MOE_V2=0` asks for the v1 kernels.
+fn moe_v2_suffix(value: Option<&OsStr>) -> &'static str {
+    if value.is_some_and(|value| value == "0") {
+        ""
+    } else {
+        "_v2"
+    }
+}
+
+#[test]
+fn moe_v2_is_default() {
+    assert_eq!(moe_v2_suffix(None), "_v2");
+    assert_eq!(moe_v2_suffix(Some(OsStr::new("1"))), "_v2");
+    assert_eq!(moe_v2_suffix(Some(OsStr::new("0"))), "");
+}
+
 fn mmvq_full(value: Option<&OsStr>, fast_defaults: bool) -> Result<Option<bool>> {
     match value {
         None => Ok(fast_defaults.then_some(true)),
@@ -281,6 +298,7 @@ impl NativeExperts {
         let matrix = if capacity >= MATRIX_MIN {
             let bounded = capacity == FAST_PREFILL_WIDTH;
             let suffix = if bounded { "_bounded" } else { "" };
+            let v2 = moe_v2_suffix(std::env::var_os("INK_MOE_V2").as_deref());
             let projection = |family: &str, name: &str| -> Result<MatrixProjection> {
                 Ok(MatrixProjection {
                     direct: module.load_function(&format!("k_{family}_{name}_direct{suffix}"))?,
@@ -305,9 +323,10 @@ impl NativeExperts {
                     let projection = |name| -> Result<_> {
                         Ok(MatrixProjection {
                             direct: module
-                                .load_function(&format!("k_wmma_q8_gu_{name}_direct_pair"))?,
-                            indirect: module
-                                .load_function(&format!("k_wmma_q8_gu_{name}_indirect_pair"))?,
+                                .load_function(&format!("k_wmma_q8_gu_{name}_direct_pair{v2}"))?,
+                            indirect: module.load_function(&format!(
+                                "k_wmma_q8_gu_{name}_indirect_pair{v2}"
+                            ))?,
                         })
                     };
                     Ok(PairGu {
@@ -328,7 +347,15 @@ impl NativeExperts {
                             all_formats,
                             quantize: module.load_function("k_route_quantize_q8")?,
                             projection: load_formats(GuFormat::ALL, |f| {
-                                projection("wmma_q8", &format!("gu_{}", f.suffix()))
+                                let name = format!("gu_{}", f.suffix());
+                                Ok(MatrixProjection {
+                                    direct: module.load_function(&format!(
+                                        "k_wmma_q8_{name}_direct{suffix}{v2}"
+                                    ))?,
+                                    indirect: module.load_function(&format!(
+                                        "k_wmma_q8_{name}_indirect{suffix}{v2}"
+                                    ))?,
+                                })
                             })?,
                         })
                     })
@@ -342,7 +369,7 @@ impl NativeExperts {
                         ctx,
                         include_bytes!(concat!(env!("OUT_DIR"), "/routed_down_q8.module")),
                     )?;
-                    let load = |t, suffix| -> Result<_> {
+                    let load = |t: &str, suffix: &str| -> Result<_> {
                         Ok(MatrixProjection {
                             direct: module
                                 .load_function(&format!("k_routed_down_mmq_{t}_direct{suffix}"))?,
@@ -353,8 +380,10 @@ impl NativeExperts {
                     };
                     Ok(Q8Down {
                         quantize: module.load_function("k_routed_down_quant_q8")?,
-                        projection: load_formats(DownFormat::ALL, |f| load(f.suffix(), ""))?,
-                        pair: load_formats(DownFormat::ALL, |f| load(f.suffix(), "_pair"))?,
+                        projection: load_formats(DownFormat::ALL, |f| load(f.suffix(), v2))?,
+                        pair: load_formats(DownFormat::ALL, |f| {
+                            load(f.suffix(), &format!("_pair{v2}"))
+                        })?,
                     })
                 })
                 .transpose()?,
