@@ -632,6 +632,14 @@ impl Pool {
                 + self.fetch_growth(end)? * size_of::<u32>()
                 + self.next_partial_bytes(end),
         )?;
+        let metadata = self.selection.as_ref().map_or(0, |s| {
+            s.scratch_growth_bytes(end) + s.summary_growth(slot, end) * size_of::<u32>()
+        });
+        let occupied = if metadata != 0 && self.shrink_cold_cache_for(device, overhead, metadata)? {
+            overhead + self.allocation()
+        } else {
+            occupied
+        };
         self.selection.as_mut().unwrap().grow(device, occupied, slot, previous, end)?;
         // One union mask per KV head.
         let words = NKV * count.div_ceil(32);
@@ -691,6 +699,23 @@ impl Pool {
             visit.rows += PAGE_ROWS;
         }
         Ok(())
+    }
+
+    /// Hybrid decode fills VRAM with resident pages up to the live headroom, so selector
+    /// metadata grows inside that headroom. A summary doubling can outgrow it (8 slots ×
+    /// 27 → 54.5 MB at 2^20 rows), so cold-cache segments go back while fewer than
+    /// `bytes` plus a margin are physically free. The cache only holds copies of host pages:
+    /// this costs hits, not data. Returns whether the cache shrank.
+    fn shrink_cold_cache_for(&mut self, device: &Device, overhead: usize, bytes: usize) -> Result<bool> {
+        const MARGIN: usize = 64 << 20;
+        let mut shrunk = false;
+        loop {
+            let room = device.pager_headroom(overhead + self.allocation(), 0)?;
+            if room.hip_free.min(room.pci_free) >= bytes + MARGIN || self.cold.shrink_cache(&device.stream)? == 0 {
+                return Ok(shrunk);
+            }
+            shrunk = true;
+        }
     }
 
     pub fn reserve_decode_partial(
@@ -1018,6 +1043,11 @@ impl Pool {
             }
             if let Some(owner) = self.evict(device, overhead)? {
                 owner.retire()?;
+            } else if self.cold.shrink_cache(&device.stream)? > 0 {
+                // No resident page is left to spill: the cold cache gives back a segment.
+                // It grew into free VRAM with only the next 64K rows of metadata kept free,
+                // so a summary doubling further out (8,193 pages per slot at 2^20 rows)
+                // would otherwise find no room.
             } else {
                 // Estimates guide placement; mandated metadata still gets an actual attempt.
                 break free;

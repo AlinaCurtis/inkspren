@@ -337,6 +337,38 @@ impl HeadCache {
         self.mru = frame as u32;
     }
 
+    /// Drops the frames from `cap` on and forgets the pages they hold. The remaining frames
+    /// keep their recency order.
+    fn truncate(&mut self, cap: usize) {
+        if cap >= self.slots.len() {
+            return;
+        }
+        for frame in cap..self.slots.len() {
+            if let Some(place) = self.slots[frame] {
+                self.index.remove(&place);
+            }
+        }
+        let mut order = Vec::with_capacity(cap);
+        let mut frame = self.lru;
+        while frame != NIL {
+            if (frame as usize) < cap {
+                order.push(frame);
+            }
+            frame = self.next[frame as usize];
+        }
+        self.slots.truncate(cap);
+        self.used_at.truncate(cap);
+        self.hits.truncate(cap);
+        self.prev.truncate(cap);
+        self.next.truncate(cap);
+        for (i, &frame) in order.iter().enumerate() {
+            self.prev[frame as usize] = if i == 0 { NIL } else { order[i - 1] };
+            self.next[frame as usize] = order.get(i + 1).copied().unwrap_or(NIL);
+        }
+        self.lru = order.first().copied().unwrap_or(NIL);
+        self.mru = order.last().copied().unwrap_or(NIL);
+    }
+
     /// The `missing` least recently used frames not used at `now`, in eviction order.
     fn lru_victims(&self, now: u64, missing: usize) -> Vec<usize> {
         let mut victims = Vec::with_capacity(missing);
@@ -403,6 +435,22 @@ impl ColdCache {
             head.resize(self.cap);
         }
         Ok(true)
+    }
+
+    /// Frees the newest segment and forgets the pages cached in it. Returns its frame count,
+    /// or 0 when only the first pool is left. Frame addresses are looked up per fetch, so no
+    /// table outlives this; the caller drains the stream first.
+    fn shrink(&mut self) -> Result<usize> {
+        let Some(segment) = self.segments.pop() else {
+            return Ok(0);
+        };
+        let pages = self.cap - segment.first;
+        self.cap = segment.first;
+        for head in &mut self.heads {
+            head.truncate(self.cap);
+        }
+        segment.pool.retire()?;
+        Ok(pages)
     }
 
     fn ensure_table(&mut self, stream: &Arc<Stream>, needed: usize) -> Result<()> {
@@ -613,6 +661,27 @@ impl Cold {
             );
         }
         Ok(())
+    }
+
+    /// Gives the cache's newest segment back to the device, for KV metadata that must grow
+    /// (the WHT summaries double at 2^k pages per slot). The cache only holds copies of host
+    /// pages, so this costs hits, not data. Returns the bytes freed; 0 when only the first
+    /// pool is left.
+    pub(crate) fn shrink_cache(&mut self, stream: &Arc<Stream>) -> Result<usize> {
+        let n = self.backing.page_bytes;
+        let Some(cache) = self.cache.as_mut() else { return Ok(0) };
+        if cache.segments.is_empty() {
+            return Ok(0);
+        }
+        // Queued gathers and folds may still read frames of the segment.
+        stream.synchronize()?;
+        let pages = cache.shrink()?;
+        eprintln!(
+            "[wht] cold cache shrunk by {pages} pages to {} ({:.1} MiB) for KV metadata",
+            cache.cap,
+            (cache.cap * n) as f64 / (1024.0 * 1024.0)
+        );
+        Ok(pages * n)
     }
 
     pub(crate) fn read_page(&self, place: Location) -> Result<Vec<u16>> {
@@ -1059,6 +1128,52 @@ fn recency_list_matches_ranked_lru() {
 }
 
 #[test]
+fn truncated_head_cache_keeps_recency_order_and_index() {
+    let walk = |head: &HeadCache| -> (Vec<u32>, Vec<u32>) {
+        let (mut forward, mut backward) = (Vec::new(), Vec::new());
+        let mut frame = head.lru;
+        while frame != NIL {
+            forward.push(frame);
+            frame = head.next[frame as usize];
+        }
+        let mut frame = head.mru;
+        while frame != NIL {
+            backward.push(frame);
+            frame = head.prev[frame as usize];
+        }
+        backward.reverse();
+        (forward, backward)
+    };
+    let mut head = HeadCache::new(12);
+    // Frames 9, 10 and 11 stay empty; the rest hold pages, used in a scrambled order.
+    for (now, frame) in [3usize, 7, 0, 5, 8, 1, 6, 2, 4, 7, 0].into_iter().enumerate() {
+        let place = Location::Ram(100 + frame as u64);
+        if head.slots[frame].replace(place).is_none() {
+            head.index.insert(place, frame);
+        }
+        head.touch(frame, now as u64 + 1);
+    }
+    let (before, _) = walk(&head);
+    head.truncate(5);
+    let (forward, backward) = walk(&head);
+    let kept: Vec<u32> = before.into_iter().filter(|&frame| frame < 5).collect();
+    assert_eq!(forward, kept);
+    assert_eq!(backward, kept);
+    assert_eq!(head.slots.len(), 5);
+    assert_eq!(head.index.len(), 5);
+    for (&place, &frame) in &head.index {
+        assert!(frame < 5);
+        assert_eq!(head.slots[frame], Some(place));
+    }
+    assert_eq!(head.lru_victims(100, 5), kept.iter().map(|&f| f as usize).collect::<Vec<_>>());
+    // Growing again adds empty frames in front, as after a fresh allocation.
+    head.resize(7);
+    assert_eq!(head.lru_victims(100, 2), vec![5, 6]);
+    head.truncate(9);
+    assert_eq!(head.slots.len(), 7);
+}
+
+#[test]
 fn sparse_batch_compacts_payload_and_clears_holes_on_stage_reuse() -> Result<()> {
     use Location::Ram;
     let mut table = [u64::MAX; FETCH_PAGES];
@@ -1202,6 +1317,87 @@ fn staging_reuse_waits_for_queued_copies() -> Result<()> {
             .count();
         assert_eq!(stale, 0, "{stale} of {PAGES} fetched {tier} pages hold another page's bytes");
     }
+    Ok(())
+}
+
+// A shrunk cache forgets the pages of its dropped segment and fetches them again into the
+// frames it keeps, while pages in kept frames stay cached.
+#[cfg(any(feature = "rocm", feature = "cuda"))]
+#[test]
+#[ignore = "requires an explicitly assigned ROCm or CUDA GPU; no model required"]
+fn shrunk_cache_refetches_pages_of_its_dropped_segment() -> Result<()> {
+    const WORDS: usize = 8192;
+    const PAGES: usize = 120;
+    let pattern = |page: usize| -> Vec<u16> {
+        (0..WORDS)
+            .map(|word| (page as u16).wrapping_mul(31_337) ^ (word as u16).wrapping_mul(7_919) ^ 0xa5a5)
+            .collect()
+    };
+    use crate::driver::{LaunchConfig, PushKernelArg};
+    let ctx = crate::driver::new_context(crate::driver::device_ordinal()?)?;
+    let stream = ctx.new_stream()?;
+    let module = crate::driver::load_module(
+        &ctx,
+        include_bytes!(concat!(env!("OUT_DIR"), "/wht_attention.module")),
+    )?;
+    let gather_heads = module.load_function(crate::model::kernel::KernelId::WhtGatherHeads.name())?;
+    let params: Buffer<f32> = stream.alloc_zeros(16)?;
+    let arena: Buffer<f32> = stream.alloc_zeros(16)?;
+    let null = 0u64;
+    let gather = |args: GatherArgs, count: usize| -> Result<()> {
+        let packed = crate::model::abi::ArgPack::new(&[args]);
+        let mut builder = stream.launch_builder(&gather_heads);
+        builder.arg(&null).arg(&params).arg(&arena).arg(&null).arg(&null).arg(&null).arg(&packed);
+        let grid = (count as u32, 4, 1);
+        unsafe { builder.launch(LaunchConfig { grid_dim: grid, block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+        Ok(())
+    };
+    let bytes = (2 * PAGES * WORDS * size_of::<u16>()) as u64;
+    let mut cold = Cold::new(Backing::new(WORDS * size_of::<u16>(), bytes, bytes, None)).with_cache_reserve(64);
+    let places = (0..PAGES)
+        .map(|index| cold.spill_host(&stream, &pattern(index), |_| Ok(())))
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(cold.shrink_cache(&stream)?, 0, "the first pool is never given back");
+    assert!(cold.cache.as_mut().expect("64-page cold cache").grow(&stream, 64, WORDS)?);
+    assert_eq!(cold.cache_pages(), 128);
+    let select = |range: std::ops::Range<usize>| -> Vec<_> { range.map(|i| (i, places[i], 0xffu8)).collect() };
+    // Growth puts the segment's empty frames at the front of the recency list, so 100 pages
+    // fill its 64 frames first and then 36 of the first pool's frames.
+    assert!(cold.fetch_cached_range(&stream, PAGES, &select(0..100), Victims::Lru, gather)?.is_some());
+    let in_segment: Vec<usize> = (0..100)
+        .filter(|&i| cold.cache.as_ref().unwrap().heads[0].index[&places[i]] >= 64)
+        .collect();
+    assert_eq!(in_segment.len(), 64);
+
+    assert_eq!(cold.shrink_cache(&stream)?, 64 * WORDS * size_of::<u16>());
+    assert_eq!(cold.cache_pages(), 64);
+    let cache = cold.cache.as_ref().unwrap();
+    for head in &cache.heads {
+        assert_eq!(head.slots.len(), 64);
+        assert!(head.index.values().all(|&frame| frame < 64));
+        assert!(in_segment.iter().all(|&i| !head.index.contains_key(&places[i])));
+    }
+
+    // The dropped pages miss and come back into kept frames; pages still cached hit.
+    let again: Vec<usize> = in_segment.iter().copied().take(20).chain((0..100).filter(|i| !in_segment.contains(i)).take(30)).collect();
+    let selected: Vec<_> = again.iter().map(|&i| (i, places[i], 0xffu8)).collect();
+    let misses = cold.traffic.cache_misses;
+    assert!(cold.fetch_cached_range(&stream, PAGES, &selected, Victims::Lru, gather)?.is_some());
+    assert_eq!(cold.traffic.cache_misses - misses, 20 * NKV as u64);
+    let cache = cold.cache.as_ref().unwrap();
+    let pool = stream.clone_dtoh(&cache.pool)?;
+    stream.synchronize()?;
+    let share = WORDS / NKV;
+    let stale = again
+        .iter()
+        .filter(|&&index| {
+            cache.heads.iter().enumerate().any(|(g, head)| {
+                let at = head.index[&places[index]] * WORDS + g * share;
+                pool[at..at + share] != pattern(index)[g * share..(g + 1) * share]
+            })
+        })
+        .count();
+    assert_eq!(stale, 0, "{stale} of {} pages hold another page's bytes after the shrink", again.len());
     Ok(())
 }
 
