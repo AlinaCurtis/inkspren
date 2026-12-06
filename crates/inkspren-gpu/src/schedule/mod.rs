@@ -638,131 +638,208 @@ impl<'a> Step<'a> {
             let fold = |device: &mut Device, table, range, emit| fold_with(device, table, range, emit, false);
             if hot.start != 0 {
                 let cold = &mut pool.cold;
-                let heads = if let Some(a) = scored {
-                    assert!(
-                        hot.start <= a.far as usize,
-                        "wht hot.start > a.far: slot={slot} pos={pos} rows={rows} hybrid={hybrid} hot={hot:?} a_far={} visit_rows={} visit_pages={}",
-                        a.far,
-                        visit.rows,
-                        visit.pages.len()
-                    );
-                    let words = hot.start.div_ceil(32);
-                    let fetch = pool.fetch.as_mut().unwrap();
-                    let wait = std::time::Instant::now();
-                    let (ptr, guard) = fetch.device_ptr_mut(&stream);
-                    issue(
-                        device,
-                        if independent { KernelId::WhtFetchUnionIndependent } else { KernelId::WhtFetchUnion },
-                        &ArgPack::new(&[FetchArgs::new(a, ptr as usize, words)]),
-                        (words.div_ceil(128) as u32, 1, 1),
-                        None,
-                    )?;
-                    drop(guard);
-                    // One mask per KV head, `words` apart.
-                    let heads = stream.clone_dtoh(&fetch.slice(..NKV * words))?;
-                    stream.synchronize()?;
-                    cold.traffic.selector_readback += (NKV * words * size_of::<u32>()) as u64;
-                    cold.traffic.selector_wait += wait.elapsed();
-                    if rows == 1 {
-                        trace_head_masks(&stream, &a, slot, pos, hot.start, cold.cache_pages());
-                    }
-                    Some(heads)
-                } else {
-                    None
-                };
-                let union: Option<Vec<u32>> = heads.as_ref().map(|heads| {
-                    let words = heads.len() / NKV;
-                    (0..words).map(|w| (0..NKV).fold(0, |bits, g| bits | heads[g * words + w])).collect()
-                });
-                let all_selected = union.is_none() && sparse.is_none_or(|a| a.top >= a.far);
-                // Decode replays the last token's pages; prefill sweeps far more than fit.
-                let victims = if rows == 1 {
-                    super::cache::pager::wht::cold::Victims::Lru
-                } else {
-                    super::cache::pager::wht::cold::Victims::ScanResistant
-                };
-                // (logical page, place, mask of the KV heads that read it exactly)
-                let mut selected: Vec<(usize, super::cache::pager::wht::cold::Location, u8)> = Vec::new();
-                if let (Some(mask), Some(heads)) = (union.as_ref(), heads.as_ref()) {
-                    let words = mask.len();
-                    for (word_idx, &word) in mask.iter().enumerate() {
-                        let mut bits = word;
-                        let base = word_idx * 32;
-                        while bits != 0 {
-                            let bit = bits.trailing_zeros() as usize;
-                            let logical = base + bit;
-                            if logical >= hot.start {
-                                break;
-                            }
-                            let Page::Backed(place) = visit.pages[logical] else {
-                                unreachable!("cold prefix")
-                            };
-                            let readers = (0..NKV).fold(0u8, |readers, g| {
-                                readers | (((heads[g * words + word_idx] >> bit) & 1) as u8) << g
-                            });
-                            selected.push((logical, place, readers));
-                            bits &= bits - 1;
+                let mut gpu_done = false;
+                if rows == 1 && super::cache::pager::wht::cold::gpu_cache_enabled() {
+                    if let Some(a) = scored {
+                        assert!(
+                            hot.start <= a.far as usize,
+                            "wht hot.start > a.far: slot={slot} pos={pos} rows={rows} hybrid={hybrid} hot={hot:?} a_far={} visit_rows={} visit_pages={}",
+                            a.far,
+                            visit.rows,
+                            visit.pages.len()
+                        );
+                        let cache_pages = cold.cache_pages();
+                        if let Some(table_buf) = cold.fetch_cached_gpu(
+                            &stream,
+                            slot,
+                            &visit.pages,
+                            hot.start,
+                            &a,
+                            |lookup_args, gather_args, grid_x| {
+                                let p_lookup = ArgPack::new(&[lookup_args]);
+                                launch(device, KernelId::WhtCacheLookup, &p_lookup, (1, 1, 1), 256, None)?;
+                                let p_gather = ArgPack::new(&[gather_args]);
+                                launch(
+                                    device,
+                                    KernelId::WhtGatherHeadsIndirect,
+                                    &p_gather,
+                                    (grid_x, 4, 1),
+                                    256,
+                                    None,
+                                )
+                            },
+                        )? {
+                            trace_head_masks(&stream, &a, slot, pos, hot.start, cache_pages);
+                            let (ptr, guard) = table_buf.device_ptr(&stream);
+                            fold_with(device, ptr as usize, 0..hot.start, false, true)?;
+                            drop(guard);
+                            gpu_done = true;
                         }
                     }
-                } else if all_selected {
-                    selected.reserve(hot.start);
-                    for logical in 0..hot.start {
-                        let Page::Backed(place) = visit.pages[logical] else {
-                            unreachable!("cold prefix")
-                        };
-                        selected.push((logical, place, u8::MAX));
-                    }
                 }
-                if selected.is_empty() {
-                    cold.traffic.skipped_cold += hot.start as u64;
-                    fold(device, 0, 0..hot.start, false)?;
-                } else if let Some(table_buf) =
-                    cold.fetch_cached_range(&stream, hot.start, &selected, victims, |args, count| {
-                        let args = ArgPack::new(&[args]);
-                        launch(device, KernelId::WhtGatherHeads, &args, (count as u32, 4, 1), 256, None)
-                    })?
-                {
-                    let (ptr, guard) = table_buf.device_ptr(&stream);
-                    fold_with(device, ptr as usize, 0..hot.start, false, true)?;
-                    drop(guard);
-                } else {
-                    use super::cache::pager::wht::cold::FETCH_PAGES;
-                    let mut empty_start: Option<usize> = None;
-                    let mut stage_slot = 0usize;
-                    for start in (0..hot.start).step_by(FETCH_PAGES) {
-                        let stop = (start + FETCH_PAGES).min(hot.start);
-                        let mut places = [None; FETCH_PAGES];
-                        let mut any_selected = false;
-                        for logical in start..stop {
-                            let is_sel = union
-                                .as_ref()
-                                .map_or(all_selected, |mask| {
-                                    mask[logical / 32] & (1 << (logical % 32)) != 0
-                                });
-                            if is_sel {
+                if !gpu_done {
+                    let cold_pages = hot.start;
+                    let cache_pages = cold.cache_pages();
+                    let mut host_select_t0 = None;
+                    let heads = if let Some(a) = scored {
+                        assert!(
+                            hot.start <= a.far as usize,
+                            "wht hot.start > a.far: slot={slot} pos={pos} rows={rows} hybrid={hybrid} hot={hot:?} a_far={} visit_rows={} visit_pages={}",
+                            a.far,
+                            visit.rows,
+                            visit.pages.len()
+                        );
+                        if rows == 1 {
+                            if let Some(prof) = cold.profile.as_mut() {
+                                prof.on_visit_start(&stream, pos, cold_pages, cache_pages)?;
+                            }
+                        }
+                        let words = hot.start.div_ceil(32);
+                        let fetch = pool.fetch.as_mut().unwrap();
+                        let wait = std::time::Instant::now();
+                        let (ptr, guard) = fetch.device_ptr_mut(&stream);
+                        issue(
+                            device,
+                            if independent { KernelId::WhtFetchUnionIndependent } else { KernelId::WhtFetchUnion },
+                            &ArgPack::new(&[FetchArgs::new(a, ptr as usize, words)]),
+                            (words.div_ceil(128) as u32, 1, 1),
+                            None,
+                        )?;
+                        drop(guard);
+                        if rows == 1 {
+                            if let Some(prof) = cold.profile.as_mut() {
+                                prof.on_after_union(&stream)?;
+                            }
+                        }
+                        // One mask per KV head, `words` apart.
+                        let heads = stream.clone_dtoh(&fetch.slice(..NKV * words))?;
+                        if rows == 1 {
+                            if let Some(prof) = cold.profile.as_mut() {
+                                prof.on_after_dtoh(&stream)?;
+                            }
+                        }
+                        stream.synchronize()?;
+                        if rows == 1 {
+                            if let Some(prof) = cold.profile.as_mut() {
+                                prof.on_after_sync()?;
+                                host_select_t0 = Some(std::time::Instant::now());
+                            }
+                        }
+                        cold.traffic.selector_readback += (NKV * words * size_of::<u32>()) as u64;
+                        cold.traffic.selector_wait += wait.elapsed();
+                        if rows == 1 {
+                            trace_head_masks(&stream, &a, slot, pos, hot.start, cold.cache_pages());
+                        }
+                        Some(heads)
+                    } else {
+                        None
+                    };
+                    let union: Option<Vec<u32>> = heads.as_ref().map(|heads| {
+                        let words = heads.len() / NKV;
+                        (0..words).map(|w| (0..NKV).fold(0, |bits, g| bits | heads[g * words + w])).collect()
+                    });
+                    let all_selected = union.is_none() && sparse.is_none_or(|a| a.top >= a.far);
+                    // Decode replays the last token's pages; prefill sweeps far more than fit.
+                    let victims = if rows == 1 {
+                        super::cache::pager::wht::cold::Victims::Lru
+                    } else {
+                        super::cache::pager::wht::cold::Victims::ScanResistant
+                    };
+                    // (logical page, place, mask of the KV heads that read it exactly)
+                    let mut selected: Vec<(usize, super::cache::pager::wht::cold::Location, u8)> = Vec::new();
+                    if let (Some(mask), Some(heads)) = (union.as_ref(), heads.as_ref()) {
+                        let words = mask.len();
+                        for (word_idx, &word) in mask.iter().enumerate() {
+                            let mut bits = word;
+                            let base = word_idx * 32;
+                            while bits != 0 {
+                                let bit = bits.trailing_zeros() as usize;
+                                let logical = base + bit;
+                                if logical >= hot.start {
+                                    break;
+                                }
                                 let Page::Backed(place) = visit.pages[logical] else {
                                     unreachable!("cold prefix")
                                 };
-                                places[logical - start] = Some(place);
-                                any_selected = true;
+                                let readers = (0..NKV).fold(0u8, |readers, g| {
+                                    readers | (((heads[g * words + word_idx] >> bit) & 1) as u8) << g
+                                });
+                                selected.push((logical, place, readers));
+                                bits &= bits - 1;
                             }
                         }
-                        if any_selected {
-                            if let Some(es) = empty_start.take() {
-                                // Coalesce contiguous unselected cold spans into a single centroid-only fold.
-                                fold(device, 0, es..start, false)?;
-                            }
-                            let staged = cold.fetch_batch(&stream, &places[..stop - start], stage_slot % 2)?;
-                            stage_slot += 1;
-                            let (ptr, guard) = staged.device_ptr(&stream);
-                            fold(device, ptr as usize, start..stop, false)?;
-                            drop(guard);
-                        } else if empty_start.is_none() {
-                            empty_start = Some(start);
+                    } else if all_selected {
+                        selected.reserve(hot.start);
+                        for logical in 0..hot.start {
+                            let Page::Backed(place) = visit.pages[logical] else {
+                                unreachable!("cold prefix")
+                            };
+                            selected.push((logical, place, u8::MAX));
                         }
                     }
-                    if let Some(es) = empty_start.take() {
-                        fold(device, 0, es..hot.start, false)?;
+                    if let (Some(prof), Some(t0)) = (cold.profile.as_mut(), host_select_t0) {
+                        prof.add_host_select(t0.elapsed().as_secs_f64() * 1000.0);
+                        prof.in_visit = true;
+                    }
+                    if selected.is_empty() {
+                        cold.traffic.skipped_cold += hot.start as u64;
+                        fold(device, 0, 0..hot.start, false)?;
+                    } else if let Some(table_buf) =
+                        cold.fetch_cached_range(&stream, hot.start, &selected, victims, |args, count| {
+                            let args = ArgPack::new(&[args]);
+                            launch(device, KernelId::WhtGatherHeads, &args, (count as u32, 4, 1), 256, None)
+                        })?
+                    {
+                        let (ptr, guard) = table_buf.device_ptr(&stream);
+                        fold_with(device, ptr as usize, 0..hot.start, false, true)?;
+                        drop(guard);
+                        if rows == 1 {
+                            if let Some(prof) = cold.profile.as_mut() {
+                                prof.on_after_fold(&stream)?;
+                            }
+                        }
+                    } else {
+                        use super::cache::pager::wht::cold::FETCH_PAGES;
+                        let mut empty_start: Option<usize> = None;
+                        let mut stage_slot = 0usize;
+                        for start in (0..hot.start).step_by(FETCH_PAGES) {
+                            let stop = (start + FETCH_PAGES).min(hot.start);
+                            let mut places = [None; FETCH_PAGES];
+                            let mut any_selected = false;
+                            for logical in start..stop {
+                                let is_sel = union
+                                    .as_ref()
+                                    .map_or(all_selected, |mask| {
+                                        mask[logical / 32] & (1 << (logical % 32)) != 0
+                                    });
+                                if is_sel {
+                                    let Page::Backed(place) = visit.pages[logical] else {
+                                        unreachable!("cold prefix")
+                                    };
+                                    places[logical - start] = Some(place);
+                                    any_selected = true;
+                                }
+                            }
+                            if any_selected {
+                                if let Some(es) = empty_start.take() {
+                                    // Coalesce contiguous unselected cold spans into a single centroid-only fold.
+                                    fold(device, 0, es..start, false)?;
+                                }
+                                let staged = cold.fetch_batch(&stream, &places[..stop - start], stage_slot % 2)?;
+                                stage_slot += 1;
+                                let (ptr, guard) = staged.device_ptr(&stream);
+                                fold(device, ptr as usize, start..stop, false)?;
+                                drop(guard);
+                            } else if empty_start.is_none() {
+                                empty_start = Some(start);
+                            }
+                        }
+                        if let Some(es) = empty_start.take() {
+                            fold(device, 0, es..hot.start, false)?;
+                        }
+                    }
+                    if let Some(prof) = cold.profile.as_mut() {
+                        prof.in_visit = false;
                     }
                 }
             }

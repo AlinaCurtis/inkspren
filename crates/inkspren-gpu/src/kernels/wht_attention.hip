@@ -1168,6 +1168,51 @@ struct GatherArgs {
     uint regions[4][3];
 };
 static_assert(sizeof(GatherArgs) == 60 && alignof(GatherArgs) == 4);
+
+struct CacheLookupArgs {
+    WideWords work;
+    WideWords visit_slots;
+    WideWords pinned_bases;
+    WideWords page_to_frame;
+    WideWords frame_slot;
+    WideWords frame_meta;
+    WideWords clock_hand;
+    WideWords table;
+    WideWords miss_descs;
+    WideWords miss_count;
+    WideWords stats;
+    WideWords seg_bases[9];
+    uint seg_firsts[9];
+    uint num_segs;
+    uint cap;
+    uint max_frames;
+    uint far;
+    uint mask_words;
+    uint hot_start;
+    uint page_bytes;
+    uint epoch;
+};
+static_assert(sizeof(CacheLookupArgs) == 228 && alignof(CacheLookupArgs) == 4);
+
+struct GatherIndirectArgs {
+    WideWords descs;
+    WideWords count_ptr;
+    uint regions[4][3];
+};
+static_assert(sizeof(GatherIndirectArgs) == 64 && alignof(GatherIndirectArgs) == 4);
+
+__device__ __forceinline__ uint64_t cache_frame_addr(const CacheLookupArgs &a, uint frame) {
+    uint64_t base = a.seg_bases[0].value();
+    uint first = a.seg_firsts[0];
+    #pragma unroll
+    for (uint s = 1; s < 9; ++s) {
+        if (s < a.num_segs && a.seg_firsts[s] <= frame) {
+            base = a.seg_bases[s].value();
+            first = a.seg_firsts[s];
+        }
+    }
+    return base + uint64_t(frame - first) * uint64_t(a.page_bytes);
+}
 } // namespace
 
 INK_KERNEL(k_wht_gather_heads) {
@@ -1182,6 +1227,187 @@ INK_KERNEL(k_wht_gather_heads) {
         auto *to = reinterpret_cast<uint4 *>((target & ~uint64_t(7)) + at);
         for (uint v = threadIdx.x; v < region[2] / 16u; v += blockDim.x) to[v] = from[v];
     }
+}
+
+INK_KERNEL(k_wht_gather_heads_indirect) {
+    const auto a = arg<GatherIndirectArgs>(packed_args);
+    const uint count = *reinterpret_cast<const uint *>(a.count_ptr.value());
+    if (count == 0u) return;
+    const auto *descs = reinterpret_cast<const uint64_t *>(a.descs.value());
+    for (uint i = blockIdx.x; i < count; i += gridDim.x) {
+        const uint64_t source = descs[2 * i], target = descs[2 * i + 1];
+        const uint g = uint(target & 7u);
+        const uint *region = a.regions[blockIdx.y];
+        const uint64_t at = region[0] + uint64_t(g) * region[1];
+        const auto *from = reinterpret_cast<const uint4 *>(source + at);
+        auto *to = reinterpret_cast<uint4 *>((target & ~uint64_t(7)) + at);
+        for (uint v = threadIdx.x; v < region[2] / 16u; v += blockDim.x) to[v] = from[v];
+    }
+}
+
+// GPU-side per-head CLOCK cold page cache lookup & eviction (decode, batch=1).
+// One warp per KV head (8 warps = 256 threads). Reads selector masks directly from `work`,
+// updates `page_to_frame` / `frame_slot` / `frame_meta` / `clock_hand`, writes `table`, and
+// emits `[source, target | head]` descriptors for `k_wht_gather_heads_indirect`.
+INK_KERNEL(k_wht_cache_lookup) {
+    const auto a = arg<CacheLookupArgs>(packed_args);
+    const uint g = threadIdx.x >> 5;
+    const uint lane = threadIdx.x & 31u;
+
+    __shared__ uint s_logical[NKV][128];
+    __shared__ uint s_pslot[NKV][128];
+    __shared__ uint s_head_hits[NKV];
+    __shared__ uint s_head_misses[NKV];
+    __shared__ uint s_miss_base[NKV];
+    __shared__ uint8_t s_miss[NKV][128];
+
+    // Step A: warp-parallel deterministic scan of head g's selector mask over 0..hot_start.
+    const uint *mask = reinterpret_cast<const uint *>(a.work.value())
+        + size_t(g) * (a.far + a.mask_words) + a.far;
+    const uint cold_words = (a.hot_start + 31u) >> 5;
+    uint n_sel = 0u;
+    for (uint base_w = 0u; base_w < cold_words; base_w += 32u) {
+        const uint w = base_w + lane;
+        uint bits = (w < cold_words) ? mask[w] : 0u;
+        if (w < cold_words) {
+            const uint rem = a.hot_start - (w << 5);
+            if (rem < 32u) bits &= (1u << rem) - 1u;
+        }
+        const uint cnt = __popc(bits);
+        uint inc = cnt;
+        #pragma unroll
+        for (uint d = 1u; d < 32u; d <<= 1) {
+            const uint below = simd_shuffle(inc, int(lane >= d ? lane - d : lane));
+            if (lane >= d) inc += below;
+        }
+        uint pos = n_sel + (inc - cnt);
+        while (bits != 0u) {
+            const uint b = uint(__ffs(int(bits)) - 1);
+            if (pos < 128u) s_logical[g][pos] = (w << 5) + b;
+            ++pos;
+            bits &= bits - 1u;
+        }
+        n_sel += simd_shuffle(inc, 31);
+        if (n_sel >= 128u) {
+            n_sel = 128u;
+            break;
+        }
+    }
+
+    // Step B: Pass 1 - hit check and pin used frames with ref=1, used=epoch.
+    const auto *visit_slots = reinterpret_cast<const uint *>(a.visit_slots.value());
+    const auto *chunk_bases = reinterpret_cast<const uint64_t *>(a.pinned_bases.value());
+    auto *p2f = reinterpret_cast<uint16_t *>(a.page_to_frame.value());
+    auto *fslot = reinterpret_cast<uint *>(a.frame_slot.value()) + size_t(g) * a.max_frames;
+    auto *fmeta = reinterpret_cast<uint *>(a.frame_meta.value()) + size_t(g) * a.max_frames;
+    auto *hands = reinterpret_cast<uint *>(a.clock_hand.value());
+    auto *table = reinterpret_cast<uint64_t *>(a.table.value());
+    auto *descs = reinterpret_cast<uint64_t *>(a.miss_descs.value());
+
+    uint local_hits = 0u, local_misses = 0u;
+    for (uint i = lane; i < n_sel; i += 32u) {
+        const uint logical = s_logical[g][i];
+        const uint pslot = visit_slots[logical];
+        s_pslot[g][i] = pslot;
+        const uint16_t entry = p2f[size_t(pslot) * NKV + g];
+        if (entry != 0u) {
+            const uint frame = uint(entry) - 1u;
+            fmeta[frame] = 0x80000000u | a.epoch;
+            table[size_t(logical) * NKV + g] = cache_frame_addr(a, frame);
+            s_miss[g][i] = 0u;
+            ++local_hits;
+        } else {
+            s_miss[g][i] = 1u;
+            ++local_misses;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_hits += simd_shuffle_xor(local_hits, off);
+        local_misses += simd_shuffle_xor(local_misses, off);
+    }
+    if (lane == 0u) {
+        s_head_hits[g] = local_hits;
+        s_head_misses[g] = local_misses;
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0u) {
+        uint total_h = 0u, total_m = 0u;
+        #pragma unroll
+        for (uint h = 0u; h < NKV; ++h) {
+            s_miss_base[h] = total_m;
+            total_h += s_head_hits[h];
+            total_m += s_head_misses[h];
+        }
+        *reinterpret_cast<uint *>(a.miss_count.value()) = total_m;
+        auto *stats = reinterpret_cast<uint64_t *>(a.stats.value());
+        stats[0] += uint64_t(total_h);
+        stats[1] += uint64_t(total_m);
+    }
+    __syncthreads();
+
+    // Step C: Pass 2 - warp-parallel CLOCK victim selection per head.
+    if (s_head_misses[g] == 0u) return;
+
+    const uint cap = a.cap;
+    const uint step = cap < 32u ? cap : 32u;
+    uint hand = hands[g];
+    if (hand >= cap) hand = 0u;
+    uint out_idx = s_miss_base[g];
+
+    for (uint i = 0u; i < n_sel; ++i) {
+        if (!s_miss[g][i]) continue;
+        uint victim = 0u;
+        for (;;) {
+            const bool active = lane < step;
+            uint f = hand + lane;
+            if (f >= cap) f -= cap;
+            const uint meta = active ? fmeta[f] : 0x80000000u;
+            const bool busy = (meta & 0x7FFFFFFFu) == a.epoch;
+            const bool ref = (meta & 0x80000000u) != 0u;
+            const uint avail_mask = uint(ink_ballot32(active && !busy && !ref));
+            if (avail_mask != 0u) {
+                const uint first = uint(__ffs(int(avail_mask)) - 1);
+                if (active && lane < first && ref) fmeta[f] = meta & 0x7FFFFFFFu;
+                victim = hand + first;
+                if (victim >= cap) victim -= cap;
+                hand = victim + 1u;
+                if (hand >= cap) hand = 0u;
+                break;
+            } else {
+                if (active && ref) fmeta[f] = meta & 0x7FFFFFFFu;
+                hand += step;
+                if (hand >= cap) hand -= cap;
+            }
+            #ifdef __CUDACC__
+            __syncwarp();
+            #endif
+        }
+        #ifdef __CUDACC__
+        __syncwarp();
+        #endif
+        if (lane == 0u) {
+            const uint old_entry = fslot[victim];
+            if (old_entry != 0u) p2f[size_t(old_entry - 1u) * NKV + g] = 0u;
+            const uint pslot = s_pslot[g][i];
+            const uint logical = s_logical[g][i];
+            fslot[victim] = pslot + 1u;
+            fmeta[victim] = a.epoch;
+            p2f[size_t(pslot) * NKV + g] = uint16_t(victim + 1u);
+            const uint64_t faddr = cache_frame_addr(a, victim);
+            table[size_t(logical) * NKV + g] = faddr;
+            const uint64_t src = chunk_bases[pslot >> 8]
+                + uint64_t(pslot & 255u) * uint64_t(a.page_bytes);
+            descs[2u * out_idx] = src;
+            descs[2u * out_idx + 1u] = faddr | uint64_t(g);
+        }
+        ++out_idx;
+        #ifdef __CUDACC__
+        __syncwarp();
+        #endif
+    }
+    if (lane == 0u) hands[g] = hand;
 }
 
 INK_KERNEL(k_wht_fetch_union) {

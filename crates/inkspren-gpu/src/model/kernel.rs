@@ -142,6 +142,8 @@ kernels! {
     WhtFetchUnion => "k_wht_fetch_union",
     WhtFetchUnionIndependent => "k_wht_fetch_union_independent",
     WhtGatherHeads => "k_wht_gather_heads",
+    WhtCacheLookup => "k_wht_cache_lookup",
+    WhtGatherHeadsIndirect => "k_wht_gather_heads_indirect",
     WhtMergePages => "k_wht_merge_pages",
     WhtSealChunk => "k_wht_seal_chunk",
     WhtSelect => "k_wht_select",

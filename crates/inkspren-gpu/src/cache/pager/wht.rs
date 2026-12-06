@@ -199,6 +199,58 @@ impl FetchArgs {
     }
 }
 
+pub(crate) fn wide_u64(p: u64) -> [u32; 2] {
+    [p as u32, (p >> 32) as u32]
+}
+
+pub(crate) const MAX_CACHE_SEGS_TOTAL: usize = 1 + cold::MAX_CACHE_SEGMENTS;
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(crate) struct CacheLookupArgs {
+    pub work: [u32; 2],
+    pub visit_slots: [u32; 2],
+    pub pinned_bases: [u32; 2],
+    pub page_to_frame: [u32; 2],
+    pub frame_slot: [u32; 2],
+    pub frame_meta: [u32; 2],
+    pub clock_hand: [u32; 2],
+    pub table: [u32; 2],
+    pub miss_descs: [u32; 2],
+    pub miss_count: [u32; 2],
+    pub stats: [u32; 2],
+    pub seg_bases: [[u32; 2]; MAX_CACHE_SEGS_TOTAL],
+    pub seg_firsts: [u32; MAX_CACHE_SEGS_TOTAL],
+    pub num_segs: u32,
+    pub cap: u32,
+    pub max_frames: u32,
+    pub far: u32,
+    pub mask_words: u32,
+    pub hot_start: u32,
+    pub page_bytes: u32,
+    pub epoch: u32,
+}
+const _: () = assert!(size_of::<CacheLookupArgs>() == 228 && align_of::<CacheLookupArgs>() == 4);
+unsafe impl Argument for CacheLookupArgs {}
+
+/// Arguments of `k_wht_gather_heads_indirect`: `descs` pairs `[source page, frame | head]`,
+/// count read from device `*count_ptr`.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(crate) struct GatherIndirectArgs {
+    descs: [u32; 2],
+    count_ptr: [u32; 2],
+    regions: [[u32; 3]; 4],
+}
+const _: () = assert!(size_of::<GatherIndirectArgs>() == 64 && align_of::<GatherIndirectArgs>() == 4);
+unsafe impl Argument for GatherIndirectArgs {}
+
+impl GatherIndirectArgs {
+    pub fn new(descs: u64, count_ptr: u64, regions: [[u32; 3]; 4]) -> Self {
+        Self { descs: wide_u64(descs), count_ptr: wide_u64(count_ptr), regions }
+    }
+}
+
 fn address(p: usize) -> [u32; 2] {
     [p as u32, (p >> 32) as u32]
 }

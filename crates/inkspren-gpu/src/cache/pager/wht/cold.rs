@@ -1,8 +1,8 @@
 use super::super::{PageBacking, host_fits_page, open_disk};
 use super::{GatherArgs, Result};
 use crate::driver::{
-    Buffer, DevicePtr, DeviceRepr, HostBuffer, HostPrefix, HostRange, Stream, ValidAsZeroBits,
-    alloc_pinned, host_device_address, mark_host_read,
+    Buffer, DevicePtr, DevicePtrMut, DeviceRepr, HostBuffer, HostPrefix, HostRange, Stream,
+    TimingEvent, ValidAsZeroBits, alloc_pinned, host_device_address, mark_host_read,
 };
 use crate::model::NKV;
 use std::{
@@ -24,6 +24,7 @@ pub(crate) enum Location {
 }
 
 const PINNED_CHUNK_PAGES: usize = 256;
+const _: () = assert!(PINNED_CHUNK_PAGES == 256);
 const PINNED_HOST_HEADROOM: u64 = 2 << 30;
 
 /// Page-locked slots for cold pages. A spill copies a device page straight into a slot and a
@@ -111,6 +112,320 @@ pub struct Traffic {
     pub selector_wait: Duration,
     pub cache_hits: u64,
     pub cache_misses: u64,
+}
+
+#[derive(Default, Clone)]
+struct ProfileBucket {
+    tokens: u64,
+    visits: u64,
+    gpu_visits: u64,
+    wall_ms: f64,
+    gpu_union_ms: f64,
+    gpu_dtoh_ms: f64,
+    gpu_idle_host_ms: f64,
+    gpu_table_h2d_ms: f64,
+    gpu_gather_ms: f64,
+    gpu_fold_ms: f64,
+    host_select_ms: f64,
+    host_cache_ms: f64,
+    host_launch_ms: f64,
+    hits: u64,
+    misses: u64,
+    pinned_misses: u64,
+    non_pinned_misses: u64,
+    table_h2d_bytes: u64,
+    gather_h2d_bytes: u64,
+}
+
+impl ProfileBucket {
+    fn format_line(&self, tag: &str, pos: usize, cold_pages: usize, cache_pages: usize) -> String {
+        let visits = self.visits.max(1) as f64;
+        let gvisits = self.gpu_visits.max(1) as f64;
+        let tokens = self.tokens.max(1) as f64;
+        let wall_tok = self.wall_ms / tokens;
+        let tok_s = if self.wall_ms > 0.0 { tokens * 1000.0 / self.wall_ms } else { 0.0 };
+        let per_tok = 8.0;
+        let union_tok = self.gpu_union_ms / gvisits * per_tok;
+        let dtoh_tok = self.gpu_dtoh_ms / gvisits * per_tok;
+        let idle_tok = self.gpu_idle_host_ms / gvisits * per_tok;
+        let table_tok = self.gpu_table_h2d_ms / gvisits * per_tok;
+        let roundtrip_tok = union_tok + dtoh_tok + idle_tok + table_tok;
+        let gather_tok = self.gpu_gather_ms / gvisits * per_tok;
+        let fold_tok = self.gpu_fold_ms / gvisits * per_tok;
+        let h_sel_tok = self.host_select_ms / visits * per_tok;
+        let h_cache_tok = self.host_cache_ms / visits * per_tok;
+        let h_launch_tok = self.host_launch_ms / visits * per_tok;
+        let total_lookups = self.hits + self.misses;
+        let hit_pct = if total_lookups > 0 { 100.0 * self.hits as f64 / total_lookups as f64 } else { 0.0 };
+        let misses_tok = self.misses as f64 / visits * per_tok;
+        let pinned_pct = if self.misses > 0 { 100.0 * self.pinned_misses as f64 / self.misses as f64 } else { 0.0 };
+        let table_kib_tok = self.table_h2d_bytes as f64 / visits * per_tok / 1024.0;
+        let gather_kib_tok = self.gather_h2d_bytes as f64 / visits * per_tok / 1024.0;
+        format!(
+            "[wht-profile] {tag} pos={pos} tokens={} visits={} cold_pages={cold_pages} cache_pages={cache_pages} \
+             wall_ms/tok={wall_tok:.3} tok/s={tok_s:.2} \
+             roundtrip_ms/tok={roundtrip_tok:.3} (union={union_tok:.3} dtoh={dtoh_tok:.3} gpu_idle={idle_tok:.3} table_h2d={table_tok:.3}) \
+             gather_ms/tok={gather_tok:.3} fold_ms/tok={fold_tok:.3} \
+             host_ms/tok={:.3} (select={h_sel_tok:.3} cache={h_cache_tok:.3} launch={h_launch_tok:.3}) \
+             hit_pct={hit_pct:.2} misses/tok={misses_tok:.2} pinned_miss_pct={pinned_pct:.1} \
+             table_kib/tok={table_kib_tok:.1} gather_kib/tok={gather_kib_tok:.1}",
+            self.tokens,
+            self.visits,
+            h_sel_tok + h_cache_tok + h_launch_tok,
+        )
+    }
+}
+
+struct ProfileEvents {
+    ev_before_union: TimingEvent,
+    ev_after_union: TimingEvent,
+    ev_after_dtoh: TimingEvent,
+    ev_before_table_h2d: TimingEvent,
+    ev_after_table_h2d: TimingEvent,
+    ev_after_gather: TimingEvent,
+    ev_after_fold: TimingEvent,
+}
+
+impl ProfileEvents {
+    fn new(stream: &Stream) -> Result<Self> {
+        Ok(Self {
+            ev_before_union: TimingEvent::new(stream)?,
+            ev_after_union: TimingEvent::new(stream)?,
+            ev_after_dtoh: TimingEvent::new(stream)?,
+            ev_before_table_h2d: TimingEvent::new(stream)?,
+            ev_after_table_h2d: TimingEvent::new(stream)?,
+            ev_after_gather: TimingEvent::new(stream)?,
+            ev_after_fold: TimingEvent::new(stream)?,
+        })
+    }
+}
+
+/// Opt-in Phase 1 decode round-trip profiler (`INK_WHT_PROFILE=1`).
+pub(crate) struct DecodeProfile {
+    events: Option<[ProfileEvents; 2]>,
+    cur: usize,
+    pub(crate) in_visit: bool,
+    has_pending_gpu: bool,
+    pending_in_steady: bool,
+    last_pos: Option<usize>,
+    last_token_start: Option<Instant>,
+    tokens: u64,
+    last_cold_pages: usize,
+    last_cache_pages: usize,
+    window: ProfileBucket,
+    steady: ProfileBucket,
+}
+
+impl DecodeProfile {
+    fn from_env() -> Option<Self> {
+        std::env::var_os("INK_WHT_PROFILE")
+            .is_some_and(|v| v != "0" && !v.is_empty())
+            .then(|| Self {
+                events: None,
+                cur: 0,
+                in_visit: false,
+                has_pending_gpu: false,
+                pending_in_steady: false,
+                last_pos: None,
+                last_token_start: None,
+                tokens: 0,
+                last_cold_pages: 0,
+                last_cache_pages: 0,
+                window: ProfileBucket::default(),
+                steady: ProfileBucket::default(),
+            })
+    }
+
+    fn current_events(&mut self, stream: &Stream) -> Result<&ProfileEvents> {
+        if self.events.is_none() {
+            self.events = Some([ProfileEvents::new(stream)?, ProfileEvents::new(stream)?]);
+        }
+        Ok(&self.events.as_ref().unwrap()[self.cur])
+    }
+
+    pub(crate) fn on_visit_start(
+        &mut self,
+        stream: &Stream,
+        pos: usize,
+        cold_pages: usize,
+        cache_pages: usize,
+    ) -> Result<()> {
+        self.last_cold_pages = cold_pages;
+        self.last_cache_pages = cache_pages;
+        if self.last_pos != Some(pos) {
+            if let (Some(prev_pos), Some(t0)) = (self.last_pos, self.last_token_start) {
+                let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                self.window.wall_ms += wall_ms;
+                self.window.tokens += 1;
+                if self.tokens >= 64 {
+                    self.steady.wall_ms += wall_ms;
+                    self.steady.tokens += 1;
+                }
+                self.tokens += 1;
+                if self.tokens.is_multiple_of(64) {
+                    eprintln!(
+                        "{}",
+                        self.window.format_line("window", prev_pos, cold_pages, cache_pages)
+                    );
+                    if self.steady.visits > 0 {
+                        eprintln!(
+                            "{}",
+                            self.steady.format_line("steady", prev_pos, cold_pages, cache_pages)
+                        );
+                    }
+                    self.window = ProfileBucket::default();
+                }
+            }
+            self.last_pos = Some(pos);
+            self.last_token_start = Some(Instant::now());
+        }
+        self.current_events(stream)?.ev_before_union.record(stream)?;
+        Ok(())
+    }
+
+    pub(crate) fn on_after_union(&mut self, stream: &Stream) -> Result<()> {
+        if let Some(ev) = &self.events {
+            ev[self.cur].ev_after_union.record(stream)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn on_after_dtoh(&mut self, stream: &Stream) -> Result<()> {
+        if let Some(ev) = &self.events {
+            ev[self.cur].ev_after_dtoh.record(stream)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn on_after_sync(&mut self) -> Result<()> {
+        if !self.has_pending_gpu {
+            return Ok(());
+        }
+        self.has_pending_gpu = false;
+        let Some(events) = &self.events else { return Ok(()) };
+        let ev = &events[self.cur ^ 1];
+        let u = ev.ev_before_union.elapsed_ms(&ev.ev_after_union)? as f64;
+        let dtoh = ev.ev_after_union.elapsed_ms(&ev.ev_after_dtoh)? as f64;
+        let idle = ev.ev_after_dtoh.elapsed_ms(&ev.ev_before_table_h2d)? as f64;
+        let t_h2d = ev.ev_before_table_h2d.elapsed_ms(&ev.ev_after_table_h2d)? as f64;
+        let gather = ev.ev_after_table_h2d.elapsed_ms(&ev.ev_after_gather)? as f64;
+        let fold = ev.ev_after_gather.elapsed_ms(&ev.ev_after_fold)? as f64;
+        let add = |b: &mut ProfileBucket| {
+            b.gpu_visits += 1;
+            b.gpu_union_ms += u;
+            b.gpu_dtoh_ms += dtoh;
+            b.gpu_idle_host_ms += idle;
+            b.gpu_table_h2d_ms += t_h2d;
+            b.gpu_gather_ms += gather;
+            b.gpu_fold_ms += fold;
+        };
+        add(&mut self.window);
+        if self.pending_in_steady {
+            add(&mut self.steady);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn add_host_select(&mut self, ms: f64) {
+        self.window.host_select_ms += ms;
+        if self.tokens >= 64 {
+            self.steady.host_select_ms += ms;
+        }
+    }
+
+    pub(crate) fn on_before_table_h2d(&mut self, stream: &Stream) -> Result<()> {
+        if let Some(ev) = &self.events {
+            ev[self.cur].ev_before_table_h2d.record(stream)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn on_after_table_h2d(&mut self, stream: &Stream) -> Result<()> {
+        if let Some(ev) = &self.events {
+            ev[self.cur].ev_after_table_h2d.record(stream)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_after_gather(
+        &mut self,
+        stream: &Stream,
+        host_cache_ms: f64,
+        host_launch_ms: f64,
+        hits: u64,
+        misses: u64,
+        pinned_misses: u64,
+        non_pinned_misses: u64,
+        table_h2d_bytes: u64,
+        gather_h2d_bytes: u64,
+    ) -> Result<()> {
+        if let Some(ev) = &self.events {
+            ev[self.cur].ev_after_gather.record(stream)?;
+        }
+        let add = |b: &mut ProfileBucket| {
+            b.visits += 1;
+            b.host_cache_ms += host_cache_ms;
+            b.host_launch_ms += host_launch_ms;
+            b.hits += hits;
+            b.misses += misses;
+            b.pinned_misses += pinned_misses;
+            b.non_pinned_misses += non_pinned_misses;
+            b.table_h2d_bytes += table_h2d_bytes;
+            b.gather_h2d_bytes += gather_h2d_bytes;
+        };
+        add(&mut self.window);
+        if self.tokens >= 64 {
+            add(&mut self.steady);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn on_after_fold(&mut self, stream: &Stream) -> Result<()> {
+        if let Some(ev) = &self.events {
+            ev[self.cur].ev_after_fold.record(stream)?;
+            self.has_pending_gpu = true;
+            self.pending_in_steady = self.tokens >= 64;
+            self.cur ^= 1;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DecodeProfile {
+    fn drop(&mut self) {
+        if let (Some(pos), Some(t0)) = (self.last_pos, self.last_token_start.take()) {
+            let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            self.window.wall_ms += wall_ms;
+            self.window.tokens += 1;
+            if self.tokens >= 64 {
+                self.steady.wall_ms += wall_ms;
+                self.steady.tokens += 1;
+            }
+            if self.window.visits > 0 {
+                eprintln!(
+                    "{}",
+                    self.window.format_line(
+                        "final-window",
+                        pos,
+                        self.last_cold_pages,
+                        self.last_cache_pages,
+                    )
+                );
+            }
+            if self.steady.visits > 0 {
+                eprintln!(
+                    "{}",
+                    self.steady.format_line(
+                        "final-steady",
+                        pos,
+                        self.last_cold_pages,
+                        self.last_cache_pages,
+                    )
+                );
+            }
+        }
+    }
 }
 
 pub(super) struct Backing {
@@ -247,7 +562,7 @@ struct Segment {
 
 const MAX_CACHE_PAGES: usize = 16_384;
 const MIN_CACHE_GROWTH: usize = 256;
-const MAX_CACHE_SEGMENTS: usize = 8;
+pub(super) const MAX_CACHE_SEGMENTS: usize = 8;
 const CACHE_GROWTH_INTERVAL: u32 = 256;
 
 struct ColdCache {
@@ -466,9 +781,184 @@ impl ColdCache {
     }
 }
 
+const GPU_GATHER_GRID_X: u32 = 64;
+const MAX_GPU_SELECT_PER_HEAD: usize = 128;
+
+/// GPU-side CLOCK decode cold page cache (`INK_WHT_GPU_CACHE=0` disables).
+pub(crate) fn gpu_cache_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("INK_WHT_GPU_CACHE").is_none_or(|v| v != "0"))
+}
+
+struct VisitGpuSlots {
+    dev: Buffer<u32>,
+    synced: usize,
+    all_pinned: bool,
+}
+
+struct GpuClockCache {
+    stream: Arc<Stream>,
+    page_to_frame: Buffer<u16>,
+    slot_cap: usize,
+    frame_slot: Buffer<u32>,
+    frame_meta: Buffer<u32>,
+    clock_hand: Buffer<u32>,
+    pinned_bases: Buffer<u64>,
+    synced_chunks: usize,
+    table_dev: Buffer<u64>,
+    miss_descs: Buffer<u64>,
+    miss_count: Buffer<u32>,
+    stats: Buffer<u64>,
+    synced_hits: u64,
+    synced_misses: u64,
+    visits: Vec<Option<VisitGpuSlots>>,
+    epoch: u32,
+    gpu_visits: u64,
+    head_bytes: u64,
+}
+
+impl GpuClockCache {
+    fn new(stream: &Arc<Stream>, init_slots: usize, init_chunks: usize, init_table: usize, page_bytes: usize) -> Result<Self> {
+        let slot_cap = init_slots.next_power_of_two().max(256);
+        let chunk_cap = init_chunks.next_power_of_two().max(16);
+        let table_cap = init_table.next_power_of_two().max(256 * NKV);
+        let mut visits = Vec::with_capacity(crate::model::N_SLOT);
+        for _ in 0..crate::model::N_SLOT {
+            visits.push(None);
+        }
+        Ok(Self {
+            stream: stream.clone(),
+            page_to_frame: stream.alloc_zeros(slot_cap * NKV)?,
+            slot_cap,
+            frame_slot: stream.alloc_zeros(NKV * MAX_CACHE_PAGES)?,
+            frame_meta: stream.alloc_zeros(NKV * MAX_CACHE_PAGES)?,
+            clock_hand: stream.alloc_zeros(NKV)?,
+            pinned_bases: stream.alloc_zeros(chunk_cap)?,
+            synced_chunks: 0,
+            table_dev: stream.alloc_zeros(table_cap)?,
+            miss_descs: stream.alloc_zeros(2 * NKV * MAX_GPU_SELECT_PER_HEAD)?,
+            miss_count: stream.alloc_zeros(1)?,
+            stats: stream.alloc_zeros(2)?,
+            synced_hits: 0,
+            synced_misses: 0,
+            visits,
+            epoch: 0,
+            gpu_visits: 0,
+            head_bytes: (page_bytes / NKV) as u64,
+        })
+    }
+
+    fn bytes(&self) -> usize {
+        self.page_to_frame.num_bytes()
+            + self.frame_slot.num_bytes()
+            + self.frame_meta.num_bytes()
+            + self.clock_hand.num_bytes()
+            + self.pinned_bases.num_bytes()
+            + self.table_dev.num_bytes()
+            + self.miss_descs.num_bytes()
+            + self.miss_count.num_bytes()
+            + self.stats.num_bytes()
+            + self
+                .visits
+                .iter()
+                .flatten()
+                .map(|v| v.dev.num_bytes())
+                .sum::<usize>()
+    }
+
+    fn seed_from_host(&mut self, stream: &Arc<Stream>, cache: &ColdCache) -> Result<()> {
+        stream.memset_zeros(&mut self.frame_slot)?;
+        stream.memset_zeros(&mut self.frame_meta)?;
+        let mut p2f = vec![0u16; self.slot_cap * NKV];
+        let mut hands = [0u32; NKV];
+        for (g, head) in cache.heads.iter().enumerate() {
+            let mut head_fslot = vec![0u32; cache.cap];
+            let mut first_empty = None;
+            for (frame, &slot_opt) in head.slots[..cache.cap].iter().enumerate() {
+                if let Some(Location::Pinned(pslot)) = slot_opt {
+                    let idx = pslot as usize;
+                    if idx < self.slot_cap {
+                        head_fslot[frame] = (idx + 1) as u32;
+                        p2f[idx * NKV + g] = (frame + 1) as u16;
+                    } else if first_empty.is_none() {
+                        first_empty = Some(frame as u32);
+                    }
+                } else if first_empty.is_none() {
+                    first_empty = Some(frame as u32);
+                }
+            }
+            hands[g] = first_empty.unwrap_or(0);
+            let off = g * MAX_CACHE_PAGES;
+            stream.memcpy_htod(
+                &head_fslot,
+                &mut self.frame_slot.slice_mut(off..off + cache.cap),
+            )?;
+        }
+        stream.memcpy_htod(&p2f, &mut self.page_to_frame)?;
+        stream.memcpy_htod(&hands, &mut self.clock_hand)?;
+        self.epoch = 0;
+        Ok(())
+    }
+
+    fn on_grow(&mut self, stream: &Arc<Stream>, old_cap: usize) -> Result<()> {
+        let hands = [old_cap as u32; NKV];
+        stream.memcpy_htod(&hands, &mut self.clock_hand)?;
+        Ok(())
+    }
+
+    /// Invalidates frames in `new_cap..old_cap` after `ColdCache::shrink` drops a segment.
+    /// Caller has already called `stream.synchronize()?`.
+    fn on_shrink(&mut self, stream: &Arc<Stream>, old_cap: usize, new_cap: usize) -> Result<()> {
+        if new_cap >= old_cap {
+            return Ok(());
+        }
+        let mut p2f = stream.clone_dtoh(&self.page_to_frame)?;
+        let mut hands = stream.clone_dtoh(&self.clock_hand)?;
+        for (g, hand) in hands.iter_mut().enumerate() {
+            let off = g * MAX_CACHE_PAGES;
+            let dropped = stream.clone_dtoh(&self.frame_slot.slice(off + new_cap..off + old_cap))?;
+            for entry in dropped {
+                if entry != 0 {
+                    let pslot = (entry - 1) as usize;
+                    if pslot < self.slot_cap {
+                        p2f[pslot * NKV + g] = 0;
+                    }
+                }
+            }
+            stream.memset_zeros(&mut self.frame_slot.slice_mut(off + new_cap..off + old_cap))?;
+            stream.memset_zeros(&mut self.frame_meta.slice_mut(off + new_cap..off + old_cap))?;
+            if *hand >= new_cap as u32 {
+                *hand = 0;
+            }
+        }
+        stream.memcpy_htod(&p2f, &mut self.page_to_frame)?;
+        stream.memcpy_htod(&hands, &mut self.clock_hand)?;
+        Ok(())
+    }
+}
+
+impl Drop for GpuClockCache {
+    fn drop(&mut self) {
+        if self.gpu_visits > 0 && self.stream.synchronize().is_ok() {
+            if let Ok(s) = self.stream.clone_dtoh(&self.stats) {
+                let (hits, misses) = (s[0], s[1]);
+                let total = hits + misses;
+                let pct = if total > 0 { 100.0 * hits as f64 / total as f64 } else { 0.0 };
+                let h2d_mib = (misses * self.head_bytes) as f64 / (1024.0 * 1024.0);
+                eprintln!(
+                    "[wht] decode cache (gpu): visits={} hits={} misses={} ({pct:.2}% hit, {h2d_mib:.1} MiB H2D)",
+                    self.gpu_visits, hits, misses
+                );
+            }
+        }
+    }
+}
+
 pub(crate) struct Cold {
     stages: Option<[Stage; 2]>,
     cache: Option<ColdCache>,
+    gpu_cache: Option<GpuClockCache>,
+    gpu_active: bool,
     cache_reserve_pages: usize,
     backing: Backing,
     pinned: PinnedArena,
@@ -476,6 +966,31 @@ pub(crate) struct Cold {
     /// One KV head's regions of a page, `{offset of head 0, head stride, bytes}`.
     regions: [[u32; 3]; 4],
     pub(crate) traffic: Traffic,
+    pub(crate) profile: Option<DecodeProfile>,
+    decode_host_visits: u64,
+    decode_host_hits: u64,
+    decode_host_misses: u64,
+    decode_host_h2d: u64,
+}
+
+impl Drop for Cold {
+    fn drop(&mut self) {
+        if self.decode_host_visits > 0 {
+            let total = self.decode_host_hits + self.decode_host_misses;
+            let pct = if total > 0 {
+                100.0 * self.decode_host_hits as f64 / total as f64
+            } else {
+                0.0
+            };
+            eprintln!(
+                "[wht] decode cache (host): visits={} hits={} misses={} ({pct:.2}% hit, {:.1} MiB H2D)",
+                self.decode_host_visits,
+                self.decode_host_hits,
+                self.decode_host_misses,
+                self.decode_host_h2d as f64 / (1024.0 * 1024.0),
+            );
+        }
+    }
 }
 
 impl Cold {
@@ -483,6 +998,8 @@ impl Cold {
         Self {
             stages: None,
             cache: None,
+            gpu_cache: None,
+            gpu_active: false,
             cache_reserve_pages: 0,
             pinned: PinnedArena::new(backing.page_bytes / size_of::<u16>()),
             regions: {
@@ -493,6 +1010,11 @@ impl Cold {
             backing,
             growth_check: 0,
             traffic: Traffic::default(),
+            profile: DecodeProfile::from_env(),
+            decode_host_visits: 0,
+            decode_host_hits: 0,
+            decode_host_misses: 0,
+            decode_host_h2d: 0,
         }
     }
 
@@ -576,7 +1098,8 @@ impl Cold {
             .cache
             .as_ref()
             .map_or([0, 0], |c| c.bytes(self.backing.page_bytes));
-        [staged + cdev, staged + chost]
+        let gdev = self.gpu_cache.as_ref().map_or(0, GpuClockCache::bytes);
+        [staged + cdev + gdev, staged + chost]
     }
 
     fn stage_bytes(&self) -> usize {
@@ -653,12 +1176,18 @@ impl Cold {
         if pages < MIN_CACHE_GROWTH {
             return Ok(());
         }
+        let old_cap = cache.cap;
         if cache.grow(stream, pages, n / size_of::<u16>())? {
             eprintln!(
                 "[wht] cold cache grown by {pages} pages to {} ({:.1} MiB)",
                 cache.cap,
                 (cache.cap * n) as f64 / (1024.0 * 1024.0)
             );
+            if self.gpu_active {
+                if let Some(gpu) = self.gpu_cache.as_mut() {
+                    gpu.on_grow(stream, old_cap)?;
+                }
+            }
         }
         Ok(())
     }
@@ -675,13 +1204,280 @@ impl Cold {
         }
         // Queued gathers and folds may still read frames of the segment.
         stream.synchronize()?;
+        let old_cap = cache.cap;
         let pages = cache.shrink()?;
+        let new_cap = cache.cap;
         eprintln!(
             "[wht] cold cache shrunk by {pages} pages to {} ({:.1} MiB) for KV metadata",
-            cache.cap,
-            (cache.cap * n) as f64 / (1024.0 * 1024.0)
+            new_cap,
+            (new_cap * n) as f64 / (1024.0 * 1024.0)
         );
+        if self.gpu_active {
+            self.sync_gpu_stats(stream)?;
+            if let Some(gpu) = self.gpu_cache.as_mut() {
+                gpu.on_shrink(stream, old_cap, new_cap)?;
+            }
+        }
         Ok(pages * n)
+    }
+
+    pub(crate) fn sync_gpu_stats(&mut self, stream: &Arc<Stream>) -> Result<()> {
+        let Some(gpu) = self.gpu_cache.as_mut() else { return Ok(()) };
+        stream.synchronize()?;
+        let s = stream.clone_dtoh(&gpu.stats)?;
+        let dh = s[0].saturating_sub(gpu.synced_hits);
+        let dm = s[1].saturating_sub(gpu.synced_misses);
+        gpu.synced_hits = s[0];
+        gpu.synced_misses = s[1];
+        self.traffic.cache_hits += dh;
+        self.traffic.cache_misses += dm;
+        self.traffic.h2d += dm * gpu.head_bytes;
+        self.traffic.ram_read += dm * gpu.head_bytes;
+        Ok(())
+    }
+
+    fn deactivate_gpu_cache(&mut self, stream: &Arc<Stream>) -> Result<()> {
+        if !self.gpu_active {
+            return Ok(());
+        }
+        self.sync_gpu_stats(stream)?;
+        if let Some(cache) = self.cache.as_mut() {
+            for head in &mut cache.heads {
+                *head = HeadCache::new(cache.cap);
+            }
+        }
+        self.gpu_active = false;
+        Ok(())
+    }
+
+    /// Resolves decode cold-page selections directly on the GPU using a per-head CLOCK policy,
+    /// filling misses from the pinned arena with no host round trip. Returns `Ok(None)` when
+    /// preconditions aren't met (no cache, non-pinned pages, or demand > cap), leaving the
+    /// caller to use the host path.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fetch_cached_gpu(
+        &mut self,
+        stream: &Arc<Stream>,
+        visit_slot: usize,
+        visit_pages: &[super::Page],
+        hot_start: usize,
+        sparse: &super::SparseArgs,
+        mut launch_gpu: impl FnMut(super::CacheLookupArgs, super::GatherIndirectArgs, u32) -> Result<()>,
+    ) -> Result<Option<&Buffer<u64>>> {
+        let Some(cache) = self.cache.as_ref() else {
+            return Ok(None);
+        };
+        if hot_start == 0
+            || hot_start > sparse.far as usize
+            || (sparse.top as usize) > MAX_GPU_SELECT_PER_HEAD
+            || cache.cap < (sparse.top as usize).min(hot_start)
+        {
+            return Ok(None);
+        }
+        let synced_start = if let Some(gpu) = &self.gpu_cache {
+            if let Some(Some(v)) = gpu.visits.get(visit_slot) {
+                if !v.all_pinned {
+                    return Ok(None);
+                }
+                v.synced
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let mut new_slots = Vec::new();
+        if synced_start < hot_start {
+            new_slots.reserve(hot_start - synced_start);
+            for p in &visit_pages[synced_start..hot_start] {
+                if let super::Page::Backed(Location::Pinned(pslot)) = p {
+                    new_slots.push(*pslot as u32);
+                } else {
+                    if let Some(gpu) = &mut self.gpu_cache {
+                        if let Some(Some(v)) = gpu.visits.get_mut(visit_slot) {
+                            v.all_pinned = false;
+                        }
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+
+        if self.gpu_cache.is_none() {
+            self.gpu_cache = Some(GpuClockCache::new(
+                stream,
+                self.pinned.used,
+                self.pinned.bases.len(),
+                hot_start * NKV,
+                self.backing.page_bytes,
+            )?);
+        }
+        let gpu = self.gpu_cache.as_mut().unwrap();
+
+        if gpu.visits[visit_slot].is_none() {
+            let cap = hot_start.next_power_of_two().max(256);
+            gpu.visits[visit_slot] = Some(VisitGpuSlots {
+                dev: stream.alloc_zeros(cap)?,
+                synced: 0,
+                all_pinned: true,
+            });
+        }
+        let v = gpu.visits[visit_slot].as_mut().unwrap();
+        if !new_slots.is_empty() {
+            if hot_start > v.dev.len() {
+                let next = hot_start.next_power_of_two().max(256);
+                stream.synchronize()?;
+                let mut buf = stream.alloc_zeros(next)?;
+                if v.synced > 0 {
+                    stream.memcpy_dtod(&v.dev.slice(..v.synced), &mut buf.slice_mut(..v.synced))?;
+                }
+                v.dev = buf;
+            }
+            stream.memcpy_htod(&new_slots, &mut v.dev.slice_mut(v.synced..hot_start))?;
+            v.synced = hot_start;
+        }
+
+        if self.pinned.used > gpu.slot_cap {
+            let next = self.pinned.used.next_power_of_two().max(256);
+            stream.synchronize()?;
+            let mut buf = stream.alloc_zeros(next * NKV)?;
+            stream.memcpy_dtod(&gpu.page_to_frame, &mut buf.slice_mut(..gpu.slot_cap * NKV))?;
+            gpu.page_to_frame = buf;
+            gpu.slot_cap = next;
+        }
+
+        if self.pinned.bases.len() > gpu.synced_chunks {
+            if self.pinned.bases.len() > gpu.pinned_bases.len() {
+                let next = self.pinned.bases.len().next_power_of_two().max(16);
+                stream.synchronize()?;
+                let mut buf = stream.alloc_zeros(next)?;
+                if gpu.synced_chunks > 0 {
+                    stream.memcpy_dtod(
+                        &gpu.pinned_bases.slice(..gpu.synced_chunks),
+                        &mut buf.slice_mut(..gpu.synced_chunks),
+                    )?;
+                }
+                gpu.pinned_bases = buf;
+            }
+            stream.memcpy_htod(
+                &self.pinned.bases[gpu.synced_chunks..],
+                &mut gpu.pinned_bases.slice_mut(gpu.synced_chunks..self.pinned.bases.len()),
+            )?;
+            gpu.synced_chunks = self.pinned.bases.len();
+        }
+
+        if hot_start * NKV > gpu.table_dev.len() {
+            let next = (hot_start * NKV).next_power_of_two().max(256 * NKV);
+            stream.synchronize()?;
+            gpu.table_dev = stream.alloc_zeros(next)?;
+        }
+
+        if !self.gpu_active {
+            gpu.seed_from_host(stream, cache)?;
+            self.gpu_active = true;
+        }
+
+        gpu.epoch += 1;
+        if gpu.epoch >= 0x8000_0000 {
+            stream.memset_zeros(&mut gpu.frame_meta)?;
+            gpu.epoch = 1;
+        }
+
+        let mut seg_bases = [[0u32; 2]; super::MAX_CACHE_SEGS_TOTAL];
+        let mut seg_firsts = [0u32; super::MAX_CACHE_SEGS_TOTAL];
+        seg_bases[0] = super::wide_u64(cache.pool_base);
+        seg_firsts[0] = 0;
+        let num_segs = 1 + cache.segments.len();
+        assert!(num_segs <= super::MAX_CACHE_SEGS_TOTAL);
+        for (idx, seg) in cache.segments.iter().enumerate() {
+            seg_bases[1 + idx] = super::wide_u64(seg.base);
+            seg_firsts[1 + idx] = seg.first as u32;
+        }
+
+        let visit_slots_ptr = {
+            let (p, g) = gpu.visits[visit_slot].as_ref().unwrap().dev.device_ptr(stream);
+            drop(g);
+            p as u64
+        };
+        let pinned_bases_ptr = {
+            let (p, g) = gpu.pinned_bases.device_ptr(stream);
+            drop(g);
+            p as u64
+        };
+        let p2f_ptr = {
+            let (p, g) = gpu.page_to_frame.device_ptr_mut(stream);
+            drop(g);
+            p as u64
+        };
+        let fslot_ptr = {
+            let (p, g) = gpu.frame_slot.device_ptr_mut(stream);
+            drop(g);
+            p as u64
+        };
+        let fmeta_ptr = {
+            let (p, g) = gpu.frame_meta.device_ptr_mut(stream);
+            drop(g);
+            p as u64
+        };
+        let hand_ptr = {
+            let (p, g) = gpu.clock_hand.device_ptr_mut(stream);
+            drop(g);
+            p as u64
+        };
+        let table_ptr = {
+            let (p, g) = gpu.table_dev.device_ptr_mut(stream);
+            drop(g);
+            p as u64
+        };
+        let descs_ptr = {
+            let (p, g) = gpu.miss_descs.device_ptr_mut(stream);
+            drop(g);
+            p as u64
+        };
+        let count_ptr = {
+            let (p, g) = gpu.miss_count.device_ptr_mut(stream);
+            drop(g);
+            p as u64
+        };
+        let stats_ptr = {
+            let (p, g) = gpu.stats.device_ptr_mut(stream);
+            drop(g);
+            p as u64
+        };
+
+        let lookup_args = super::CacheLookupArgs {
+            work: super::wide_u64(sparse.work_address()),
+            visit_slots: super::wide_u64(visit_slots_ptr),
+            pinned_bases: super::wide_u64(pinned_bases_ptr),
+            page_to_frame: super::wide_u64(p2f_ptr),
+            frame_slot: super::wide_u64(fslot_ptr),
+            frame_meta: super::wide_u64(fmeta_ptr),
+            clock_hand: super::wide_u64(hand_ptr),
+            table: super::wide_u64(table_ptr),
+            miss_descs: super::wide_u64(descs_ptr),
+            miss_count: super::wide_u64(count_ptr),
+            stats: super::wide_u64(stats_ptr),
+            seg_bases,
+            seg_firsts,
+            num_segs: num_segs as u32,
+            cap: cache.cap as u32,
+            max_frames: MAX_CACHE_PAGES as u32,
+            far: sparse.far,
+            mask_words: sparse.mask_words() as u32,
+            hot_start: hot_start as u32,
+            page_bytes: self.backing.page_bytes as u32,
+            epoch: gpu.epoch,
+        };
+        launch_gpu(
+            lookup_args,
+            super::GatherIndirectArgs::new(descs_ptr, count_ptr, self.regions),
+            GPU_GATHER_GRID_X,
+        )?;
+        for chunk in &self.pinned.chunks {
+            mark_host_read(chunk, stream);
+        }
+        gpu.gpu_visits += 1;
+        Ok(Some(&gpu.table_dev))
     }
 
     pub(crate) fn read_page(&self, place: Location) -> Result<Vec<u16>> {
@@ -760,9 +1556,12 @@ impl Cold {
         victims: Victims,
         mut gather: impl FnMut(GatherArgs, usize) -> Result<()>,
     ) -> Result<Option<&Buffer<u64>>> {
+        self.deactivate_gpu_cache(stream)?;
         let Some(cache) = self.cache.as_mut() else {
             return Ok(None);
         };
+        let prof_active = self.profile.as_ref().is_some_and(|p| p.in_visit);
+        let cache_t0 = prof_active.then(Instant::now);
         let mut demand = [0usize; NKV];
         for &(_, _, heads) in selected {
             for (g, count) in demand.iter_mut().enumerate() {
@@ -800,9 +1599,13 @@ impl Cold {
         // Pass 2: per KV head, victim frames for its missed pages, in `victims` order.
         let cap = cache.cap;
         let mut misses: Vec<(Location, usize, usize)> = Vec::new();
+        let mut visit_hits = 0u64;
+        let mut visit_misses = 0u64;
         for (g, head) in cache.heads.iter_mut().enumerate() {
             let wanted = selected.iter().filter(|&&(_, _, heads)| heads >> g & 1 != 0);
             let missing = wanted.clone().filter(|(_, loc, _)| !head.index.contains_key(loc)).count();
+            visit_hits += (demand[g] - missing) as u64;
+            visit_misses += missing as u64;
             self.traffic.cache_hits += (demand[g] - missing) as u64;
             self.traffic.cache_misses += missing as u64;
             let mut victims = match victims {
@@ -877,11 +1680,24 @@ impl Cold {
         cache.table_host[tslot].as_mut_slice()?[..len].copy_from_slice(&words);
         cache.table_scratch = words;
         self.traffic.pinned_reuse_wait += started.elapsed();
+        let host_cache_ms = cache_t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+        let launch_t0 = prof_active.then(Instant::now);
+        if prof_active {
+            if let Some(prof) = self.profile.as_mut() {
+                prof.on_before_table_h2d(stream)?;
+            }
+        }
         stream.memcpy_htod(
             &HostPrefix(&mut cache.table_host[tslot], len),
             &mut cache.table_dev[tslot],
         )?;
-        self.traffic.table_h2d += (len * size_of::<u64>()) as u64;
+        if prof_active {
+            if let Some(prof) = self.profile.as_mut() {
+                prof.on_after_table_h2d(stream)?;
+            }
+        }
+        let table_h2d_bytes = (len * size_of::<u64>()) as u64;
+        self.traffic.table_h2d += table_h2d_bytes;
         self.traffic.table_uploads += 1;
         self.traffic.skipped_cold += range_len.saturating_sub(selected.len()) as u64;
         let descs = {
@@ -893,14 +1709,17 @@ impl Cold {
         let launch = |gather: &mut dyn FnMut(GatherArgs, usize) -> Result<()>, from: usize, to: usize| {
             gather(GatherArgs::new(descs + (2 * from * size_of::<u64>()) as u64, to - from, self.regions), to - from)
         };
+        let mut gather_h2d_bytes = 0u64;
         if pinned > 0 {
             launch(&mut gather, 0, pinned)?;
             // Arena slots are written once, but keep any later host write behind this read.
             for chunk in &self.pinned.chunks {
                 mark_host_read(chunk, stream);
             }
-            self.traffic.h2d += pinned as u64 * head_bytes;
-            self.traffic.ram_read += pinned as u64 * head_bytes;
+            let bytes = pinned as u64 * head_bytes;
+            gather_h2d_bytes += bytes;
+            self.traffic.h2d += bytes;
+            self.traffic.ram_read += bytes;
             self.traffic.h2d_calls += 1;
         }
         let page_words = n / size_of::<u16>();
@@ -920,8 +1739,32 @@ impl Cold {
             let (from, to) = (batches[batch], batches[batch + 1]);
             launch(&mut gather, from, to)?;
             mark_host_read(&io.host, stream);
-            self.traffic.h2d += (to - from) as u64 * head_bytes;
+            let bytes = (to - from) as u64 * head_bytes;
+            gather_h2d_bytes += bytes;
+            self.traffic.h2d += bytes;
             self.traffic.h2d_calls += 1;
+        }
+        if matches!(victims, Victims::Lru) {
+            self.decode_host_visits += 1;
+            self.decode_host_hits += visit_hits;
+            self.decode_host_misses += visit_misses;
+            self.decode_host_h2d += gather_h2d_bytes;
+        }
+        if prof_active {
+            let host_launch_ms = launch_t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+            if let Some(prof) = self.profile.as_mut() {
+                prof.on_after_gather(
+                    stream,
+                    host_cache_ms,
+                    host_launch_ms,
+                    visit_hits,
+                    visit_misses,
+                    pinned as u64,
+                    (misses.len() - pinned) as u64,
+                    table_h2d_bytes,
+                    gather_h2d_bytes,
+                )?;
+            }
         }
         Ok(Some(&cache.table_dev[tslot]))
     }
@@ -934,6 +1777,7 @@ impl Cold {
         places: &[Option<Location>],
         stage: usize,
     ) -> Result<&Buffer<u64>> {
+        self.deactivate_gpu_cache(stream)?;
         assert!(!places.is_empty() && places.len() <= FETCH_PAGES);
         let io = &mut self.stages.as_mut().expect("cold pages have staging")[stage];
         let n = self.backing.page_bytes;
@@ -1424,5 +2268,388 @@ fn backing_moves_from_ram_to_private_file_without_reencoding() -> Result<()> {
         store.read(place, &mut words)?;
         assert_eq!(words, input);
     }
+    Ok(())
+}
+
+#[cfg(test)]
+struct ClockRef {
+    cap: usize,
+    page_to_frame: Vec<u16>,
+    frame_slot: Vec<u32>,
+    frame_meta: Vec<u32>,
+    hand: usize,
+    epoch: u32,
+}
+
+#[cfg(test)]
+impl ClockRef {
+    fn new(cap: usize, slots: usize) -> Self {
+        Self {
+            cap,
+            page_to_frame: vec![0; slots],
+            frame_slot: vec![0; cap],
+            frame_meta: vec![0; cap],
+            hand: 0,
+            epoch: 0,
+        }
+    }
+
+    fn grow(&mut self, new_cap: usize) {
+        let old = self.cap;
+        self.frame_slot.resize(new_cap, 0);
+        self.frame_meta.resize(new_cap, 0);
+        self.cap = new_cap;
+        self.hand = old;
+    }
+
+    fn shrink(&mut self, new_cap: usize) {
+        if new_cap >= self.cap {
+            return;
+        }
+        for frame in new_cap..self.cap {
+            let entry = self.frame_slot[frame];
+            if entry != 0 {
+                let pslot = (entry - 1) as usize;
+                if pslot < self.page_to_frame.len() {
+                    self.page_to_frame[pslot] = 0;
+                }
+            }
+        }
+        self.frame_slot.truncate(new_cap);
+        self.frame_meta.truncate(new_cap);
+        self.cap = new_cap;
+        if self.hand >= new_cap {
+            self.hand = 0;
+        }
+    }
+
+    fn visit(&mut self, selected: &[usize]) -> (u64, u64, Vec<usize>) {
+        self.epoch += 1;
+        let epoch = self.epoch;
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+        let mut is_miss = vec![false; selected.len()];
+        let mut out_frames = vec![0usize; selected.len()];
+        for (i, &pslot) in selected.iter().enumerate() {
+            let entry = self.page_to_frame[pslot];
+            if entry != 0 {
+                let frame = (entry - 1) as usize;
+                self.frame_meta[frame] = 0x8000_0000 | epoch;
+                out_frames[i] = frame;
+                hits += 1;
+            } else {
+                is_miss[i] = true;
+                misses += 1;
+            }
+        }
+        for (i, &pslot) in selected.iter().enumerate() {
+            if !is_miss[i] {
+                continue;
+            }
+            loop {
+                let meta = self.frame_meta[self.hand];
+                let busy = (meta & 0x7FFF_FFFF) == epoch;
+                let r = (meta & 0x8000_0000) != 0;
+                if !busy && !r {
+                    break;
+                }
+                if r {
+                    self.frame_meta[self.hand] = meta & 0x7FFF_FFFF;
+                }
+                self.hand = (self.hand + 1) % self.cap;
+            }
+            let victim = self.hand;
+            self.hand = (victim + 1) % self.cap;
+            let old_entry = self.frame_slot[victim];
+            if old_entry != 0 {
+                self.page_to_frame[(old_entry - 1) as usize] = 0;
+            }
+            self.frame_slot[victim] = (pslot + 1) as u32;
+            self.frame_meta[victim] = epoch;
+            self.page_to_frame[pslot] = (victim + 1) as u16;
+            out_frames[i] = victim;
+        }
+        (hits, misses, out_frames)
+    }
+}
+
+#[test]
+fn clock_bookkeeping_second_chance_and_visit_pinning() {
+    let mut clk = ClockRef::new(4, 16);
+    // Cold fill into frames 0, 1, 2, 3.
+    let (h, m, f) = clk.visit(&[10, 11, 12, 13]);
+    assert_eq!((h, m), (0, 4));
+    assert_eq!(f, vec![0, 1, 2, 3]);
+    assert_eq!(clk.hand, 0);
+
+    // Hit on 10 (frame 0) and 12 (frame 2) sets their ref bits, plus miss on 14.
+    // Hand starts at 0: skips frame 0 (ref=1 -> clears ref), takes frame 1 (ref=0)!
+    let (h, m, f) = clk.visit(&[10, 12, 14]);
+    assert_eq!((h, m), (2, 1));
+    assert_eq!(f, vec![0, 2, 1]);
+    assert_eq!(clk.page_to_frame[11], 0);
+    assert_eq!(clk.page_to_frame[14], 2);
+    assert_eq!(clk.hand, 2);
+
+    // Next visit hits frame 3 (ref=1, epoch-pinned) and misses on 15 & 9.
+    // Hand at 2: skips frame 2 (pinned in this visit! ref cleared), skips frame 3 (pinned!),
+    // takes frame 0 (not pinned, ref was cleared earlier), then advances past 1 -> takes 1?
+    // Wait: frame 1 had ref=0 and was NOT used in this visit, so 9 takes frame 1!
+    let (h, m, f) = clk.visit(&[12, 13, 15, 9]);
+    assert_eq!((h, m), (2, 2));
+    assert_eq!(f, vec![2, 3, 0, 1]);
+    // Both 12 and 13 stayed resident (neither was evicted by 15 or 9).
+    assert_ne!(clk.page_to_frame[12], 0);
+    assert_ne!(clk.page_to_frame[13], 0);
+}
+
+#[test]
+fn clock_grow_fills_new_frames_first_and_shrink_invalidates_dropped() {
+    let mut clk = ClockRef::new(4, 16);
+    let _ = clk.visit(&[0, 1, 2, 3]);
+    // Grow from 4 to 8: hand jumps to 4, so next 4 misses fill frames 4..8 first.
+    clk.grow(8);
+    assert_eq!(clk.hand, 4);
+    let (h, m, f) = clk.visit(&[4, 5, 6, 7]);
+    assert_eq!((h, m), (0, 4));
+    assert_eq!(f, vec![4, 5, 6, 7]);
+    // All 8 slots 0..8 are now cached simultaneously!
+    for p in 0..8usize {
+        assert_eq!(clk.page_to_frame[p], (p + 1) as u16);
+    }
+    // Set hand into the dropped region to test wrap on shrink.
+    clk.hand = 6;
+    clk.shrink(4);
+    assert_eq!(clk.hand, 0);
+    for p in 0..4usize {
+        assert_eq!(clk.page_to_frame[p], (p + 1) as u16);
+    }
+    for p in 4..8usize {
+        assert_eq!(clk.page_to_frame[p], 0);
+    }
+    // Visiting [4, 5, 0, 1] hits 0 and 1, misses 4 and 5 (refetched into 2 and 3).
+    let (h, m, f) = clk.visit(&[4, 5, 0, 1]);
+    assert_eq!((h, m), (2, 2));
+    assert_ne!(clk.page_to_frame[4], 0);
+    assert_ne!(clk.page_to_frame[5], 0);
+    assert_eq!(f[2], 0);
+    assert_eq!(f[3], 1);
+}
+
+#[cfg(any(feature = "rocm", feature = "cuda"))]
+#[test]
+#[ignore = "requires an explicitly assigned ROCm or CUDA GPU; no model required"]
+fn gpu_clock_cache_matches_reference_and_handles_grow_shrink() -> Result<()> {
+    use crate::cache::paged_attention::PagedArgs;
+    use crate::driver::{LaunchConfig, PushKernelArg};
+    use crate::model::abi::ArgPack;
+    use crate::model::kernel::KernelId;
+    const WORDS: usize = 8192;
+    const PAGES: usize = 512;
+    const TOP: usize = 24;
+    let pattern = |page: usize| -> Vec<u16> {
+        (0..WORDS)
+            .map(|word| (page as u16).wrapping_mul(31_337) ^ (word as u16).wrapping_mul(7_919) ^ 0xa5a5)
+            .collect()
+    };
+    let ctx = crate::driver::new_context(crate::driver::device_ordinal()?)?;
+    let stream = ctx.new_stream()?;
+    let module = crate::driver::load_module(
+        &ctx,
+        include_bytes!(concat!(env!("OUT_DIR"), "/wht_attention.module")),
+    )?;
+    let lookup_fn = module.load_function(KernelId::WhtCacheLookup.name())?;
+    let gather_ind_fn = module.load_function(KernelId::WhtGatherHeadsIndirect.name())?;
+    let gather_fn = module.load_function(KernelId::WhtGatherHeads.name())?;
+    let params: Buffer<f32> = stream.alloc_zeros(16)?;
+    let arena: Buffer<f32> = stream.alloc_zeros(16)?;
+    let null = 0u64;
+
+    let launch_gpu = |lookup_args: super::CacheLookupArgs, gather_args: super::GatherIndirectArgs, grid_x: u32| -> Result<()> {
+        let p_lookup = ArgPack::new(&[lookup_args]);
+        let mut b1 = stream.launch_builder(&lookup_fn);
+        b1.arg(&null).arg(&params).arg(&arena).arg(&null).arg(&null).arg(&null).arg(&p_lookup);
+        unsafe { b1.launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+        let p_gather = ArgPack::new(&[gather_args]);
+        let mut b2 = stream.launch_builder(&gather_ind_fn);
+        b2.arg(&null).arg(&params).arg(&arena).arg(&null).arg(&null).arg(&null).arg(&p_gather);
+        unsafe { b2.launch(LaunchConfig { grid_dim: (grid_x, 4, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+        Ok(())
+    };
+    let launch_gather = |args: GatherArgs, count: usize| -> Result<()> {
+        let packed = ArgPack::new(&[args]);
+        let mut builder = stream.launch_builder(&gather_fn);
+        builder.arg(&null).arg(&params).arg(&arena).arg(&null).arg(&null).arg(&null).arg(&packed);
+        unsafe { builder.launch(LaunchConfig { grid_dim: (count as u32, 4, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })? };
+        Ok(())
+    };
+
+    let bytes = (2 * PAGES * WORDS * size_of::<u16>()) as u64;
+    let mut cold = Cold::new(Backing::new(WORDS * size_of::<u16>(), bytes, bytes, None))
+        .with_cache_reserve(256);
+    let places = (0..PAGES)
+        .map(|index| cold.spill_host(&stream, &pattern(index), |_| Ok(())))
+        .collect::<Result<Vec<_>>>()?;
+    assert!(places.iter().all(|p| matches!(p, Location::Pinned(_))));
+    let visit_pages: Vec<super::Page> = places.iter().map(|&p| super::Page::Backed(p)).collect();
+
+    let far = PAGES;
+    let mask_words = far.div_ceil(32);
+    let work: Buffer<u32> = stream.alloc_zeros(NKV * (far + mask_words))?;
+    let work_addr = work.device_ptr(&stream).0 as u64;
+    let sparse = super::SparseArgs {
+        base: super::WhtArgs {
+            chunk: PagedArgs::new(crate::model::abi::AttnArgs::default(), 0, 0, &[1.0]),
+            visit: 0,
+            mode: super::Mode::Kv4,
+            page_start: 0,
+            valid_rows: 0,
+            first_row: 0,
+            row_count: 0,
+        },
+        summary: [0, 0],
+        work: super::wide_u64(work_addr),
+        pins: [0, 0],
+        counters: [0, 0],
+        style: 1,
+        far: far as u32,
+        top: TOP as u32,
+        words: mask_words as u32,
+    };
+
+    let share = WORDS / NKV;
+    let verify_visit = |cold: &mut Cold, refs: &mut [ClockRef; NKV], per_head: &[Vec<usize>; NKV]| -> Result<()> {
+        let mut host_work = vec![0u32; NKV * (far + mask_words)];
+        for (g, list) in per_head.iter().enumerate() {
+            let base = g * (far + mask_words) + far;
+            for &logical in list {
+                host_work[base + logical / 32] |= 1u32 << (logical % 32);
+            }
+        }
+        let mut work_mut = unsafe { crate::driver::upgrade_ptr::<u32>(&stream, work_addr, host_work.len())? };
+        stream.memcpy_htod(&host_work, &mut work_mut)?;
+        crate::driver::leak_slice(work_mut);
+
+        let hits_before = cold.traffic.cache_hits;
+        let misses_before = cold.traffic.cache_misses;
+        let table = cold
+            .fetch_cached_gpu(&stream, 0, &visit_pages, PAGES, &sparse, launch_gpu)?
+            .expect("gpu cache active");
+        let table_host = stream.clone_dtoh(table)?;
+        cold.sync_gpu_stats(&stream)?;
+
+        let mut want_hits = 0u64;
+        let mut want_misses = 0u64;
+        let mut want_frames = Vec::with_capacity(NKV);
+        for g in 0..NKV {
+            let (h, m, frames) = refs[g].visit(&per_head[g]);
+            want_hits += h;
+            want_misses += m;
+            want_frames.push(frames);
+        }
+        assert_eq!(cold.traffic.cache_hits - hits_before, want_hits);
+        assert_eq!(cold.traffic.cache_misses - misses_before, want_misses);
+
+        let cache = cold.cache.as_ref().unwrap();
+        let page_bytes = WORDS * size_of::<u16>();
+        let mut seg_pools = vec![stream.clone_dtoh(&cache.pool)?];
+        for seg in &cache.segments {
+            seg_pools.push(stream.clone_dtoh(seg.pool.buffer())?);
+        }
+        stream.synchronize()?;
+
+        for g in 0..NKV {
+            for (i, &logical) in per_head[g].iter().enumerate() {
+                let got_addr = table_host[logical * NKV + g];
+                let expected_frame = want_frames[g][i];
+                let expected_addr = cache.address(expected_frame, page_bytes);
+                assert_eq!(got_addr, expected_addr, "head {g} page {logical}");
+                let (seg_idx, first) = match cache.segments.iter().enumerate().rev().find(|(_, s)| s.first <= expected_frame) {
+                    Some((idx, s)) => (idx + 1, s.first),
+                    None => (0, 0),
+                };
+                let at = (expected_frame - first) * WORDS + g * share;
+                assert_eq!(
+                    &seg_pools[seg_idx][at..at + share],
+                    &pattern(logical)[g * share..(g + 1) * share],
+                    "stale bytes head {g} page {logical}"
+                );
+            }
+        }
+        Ok(())
+    };
+
+    let mut refs: [ClockRef; NKV] = std::array::from_fn(|_| ClockRef::new(256, PAGES));
+    // Phase 1: fill initial 256-frame pool and trigger evictions (350 distinct pages > 256).
+    for step in 0..20usize {
+        let per_head: [Vec<usize>; NKV] = std::array::from_fn(|g| {
+            let mut v: Vec<usize> = (0..20).map(|k| (step * 17 + g * 7 + k * 3) % 350).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        });
+        verify_visit(&mut cold, &mut refs, &per_head)?;
+    }
+
+    // Phase 2: grow 256 -> 512, verify new frames 256..512 fill first.
+    cold.grow_cache(&stream, 256 * WORDS * size_of::<u16>())?;
+    assert_eq!(cold.cache_pages(), 512);
+    for r in &mut refs {
+        r.grow(512);
+    }
+    for step in 0..8usize {
+        let per_head: [Vec<usize>; NKV] = std::array::from_fn(|g| {
+            let mut v: Vec<usize> = (0..24).map(|k| (350 + step * 19 + g * 5 + k) % PAGES).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        });
+        verify_visit(&mut cold, &mut refs, &per_head)?;
+    }
+
+    // Phase 3: shrink 512 -> 256, verify dropped frames invalidate and kept frames hit.
+    assert_eq!(cold.shrink_cache(&stream)?, 256 * WORDS * size_of::<u16>());
+    assert_eq!(cold.cache_pages(), 256);
+    for r in &mut refs {
+        r.shrink(256);
+    }
+    for step in 0..6usize {
+        let per_head: [Vec<usize>; NKV] = std::array::from_fn(|g| {
+            let mut v: Vec<usize> = (0..24).map(|k| (350 + step * 11 + g * 3 + k) % PAGES).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        });
+        verify_visit(&mut cold, &mut refs, &per_head)?;
+    }
+
+    // Phase 4: GPU -> host -> GPU transition preserves host-cached frames and exact bytes.
+    let host_sel: Vec<_> = (0..16).map(|i| (i, places[i], 0xffu8)).collect();
+    assert!(cold.fetch_cached_range(&stream, PAGES, &host_sel, Victims::Lru, launch_gather)?.is_some());
+    assert!(!cold.gpu_active);
+    let mut seeded_refs: [ClockRef; NKV] = {
+        let cache = cold.cache.as_ref().unwrap();
+        std::array::from_fn(|g| {
+            let mut r = ClockRef::new(256, PAGES);
+            let mut first_empty = None;
+            for (frame, &slot_opt) in cache.heads[g].slots[..256].iter().enumerate() {
+                if let Some(Location::Pinned(pslot)) = slot_opt {
+                    r.frame_slot[frame] = (pslot + 1) as u32;
+                    r.page_to_frame[pslot as usize] = (frame + 1) as u16;
+                } else if first_empty.is_none() {
+                    first_empty = Some(frame);
+                }
+            }
+            r.hand = first_empty.unwrap_or(0);
+            r
+        })
+    };
+    let per_head: [Vec<usize>; NKV] = std::array::from_fn(|_| (0..24).collect());
+    let hits_before = cold.traffic.cache_hits;
+    let misses_before = cold.traffic.cache_misses;
+    verify_visit(&mut cold, &mut seeded_refs, &per_head)?;
+    assert_eq!(cold.traffic.cache_hits - hits_before, 16 * NKV as u64);
+    assert_eq!(cold.traffic.cache_misses - misses_before, 8 * NKV as u64);
+    assert!(cold.gpu_active);
     Ok(())
 }

@@ -2383,6 +2383,8 @@ impl Device {
                 KernelId::WhtFetchUnion,
                 KernelId::WhtFetchUnionIndependent,
                 KernelId::WhtGatherHeads,
+                KernelId::WhtCacheLookup,
+                KernelId::WhtGatherHeadsIndirect,
                 KernelId::WhtMergePages,
                 KernelId::WhtSealChunk,
                 KernelId::WhtSelect,

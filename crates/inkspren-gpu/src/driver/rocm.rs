@@ -522,3 +522,20 @@ mod unit_tests {
 
 /// CUDA-only profiling window (`INK_PROFILE_FROM`); a no-op on ROCm.
 pub(crate) fn profile_window(_pos: usize) {}
+
+/// No-op timing event stub on ROCm.
+pub(crate) struct TimingEvent;
+
+impl TimingEvent {
+    pub(crate) fn new(_stream: &Stream) -> Result<Self, Error> {
+        Ok(Self)
+    }
+
+    pub(crate) fn record(&self, _stream: &Stream) -> Result<(), Error> {
+        Ok(())
+    }
+
+    pub(crate) fn elapsed_ms(&self, _end: &Self) -> Result<f32, Error> {
+        Ok(0.0)
+    }
+}

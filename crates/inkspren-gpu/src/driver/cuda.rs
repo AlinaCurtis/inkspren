@@ -141,6 +141,42 @@ pub(crate) fn mark_host_read<T>(buffer: &HostBuffer<T>, stream: &Stream) {
     buffer.order_after_other_stream(stream);
 }
 
+/// CUDA timing event for Phase 1 decode round-trip profiling (`INK_WHT_PROFILE=1`).
+pub(crate) struct TimingEvent {
+    ctx: Arc<Context>,
+    ev: sys::CUevent,
+}
+
+// SAFETY: CUevent handle owned by context; CUDA driver API is thread-safe.
+unsafe impl Send for TimingEvent {}
+unsafe impl Sync for TimingEvent {}
+
+impl TimingEvent {
+    pub(crate) fn new(stream: &Stream) -> Result<Self, Error> {
+        let ctx = stream.context().clone();
+        ctx.bind_to_thread()?;
+        let ev = result::event::create(sys::CUevent_flags::CU_EVENT_DEFAULT)?;
+        Ok(Self { ctx, ev })
+    }
+
+    pub(crate) fn record(&self, stream: &Stream) -> Result<(), Error> {
+        self.ctx.bind_to_thread()?;
+        unsafe { result::event::record(self.ev, stream.cu_stream()) }
+    }
+
+    pub(crate) fn elapsed_ms(&self, end: &Self) -> Result<f32, Error> {
+        self.ctx.bind_to_thread()?;
+        unsafe { result::event::elapsed(self.ev, end.ev) }
+    }
+}
+
+impl Drop for TimingEvent {
+    fn drop(&mut self) {
+        self.ctx.record_err(self.ctx.bind_to_thread());
+        self.ctx.record_err(unsafe { result::event::destroy(self.ev) });
+    }
+}
+
 pub(crate) struct ReadBack<T> {
     owner: HostBuffer<T>,
     ptr: *mut T,
