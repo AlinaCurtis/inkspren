@@ -43,6 +43,32 @@ use inkspren_core::gguf::{T_BF16, T_IQ3_XXS, T_IQ4_XS, T_Q4_K, T_Q5_K, T_Q6_K, T
 use crate::driver::LaunchConfig;
 use inkspren_core::traversal::Visit;
 use std::ops::Range;
+use std::sync::OnceLock;
+
+pub(crate) fn swa_flash_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cfg!(feature = "cuda") && std::env::var_os("INK_SWA_FLASH").is_some_and(|v| v == "1"))
+}
+
+pub(crate) fn swa_wide_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        swa_flash_enabled() && std::env::var_os("INK_SWA_WIDE").is_some_and(|v| v == "1")
+    })
+}
+
+pub(crate) fn log_swa_switches(encoding: super::cache::Encoding) {
+    if !swa_flash_enabled() {
+        return;
+    }
+    if encoding.is_kv8() {
+        eprintln!("[inkspren] CUDA SWA: INK_SWA_FLASH=1 ignored under KV8 (falling back to old kernel)");
+    } else if swa_wide_enabled() {
+        eprintln!("[inkspren] CUDA SWA: flash kernel + wide launch enabled (INK_SWA_FLASH=1 INK_SWA_WIDE=1)");
+    } else {
+        eprintln!("[inkspren] CUDA SWA: flash kernel enabled (INK_SWA_FLASH=1)");
+    }
+}
 
 mod controller;
 mod loopcd;
@@ -2808,7 +2834,23 @@ impl<'a> Step<'a> {
             }
         };
         #[cfg(not(feature = "rocm"))]
-        let width = super::prefill::ATTENTION_PREFILL_WIDTH;
+        let width = {
+            let swa = self.model.layers[visit.layer].swa;
+            let cap = self.cache.slot(visit.slot).2 as usize;
+            let wide_swa = cfg!(feature = "cuda")
+                && swa
+                && swa_wide_enabled()
+                && !self.cache.encoding().is_kv8()
+                && !self.is_verify_live()
+                && query_start <= positions.start
+                && positions.len() >= TENSOR_QUERY_TILE
+                && cap == EXT;
+            if wide_swa {
+                EXT
+            } else {
+                super::prefill::ATTENTION_PREFILL_WIDTH
+            }
+        };
         for (tile, start) in (positions.start..positions.end).step_by(width).enumerate() {
             let end = (start + width).min(positions.end);
             let first = start.max(query_start);
@@ -3071,9 +3113,16 @@ impl<'a> Step<'a> {
         let rocm_tensor = tensor;
         #[cfg(not(feature = "rocm"))]
         let rocm_tensor = false;
-        let queries = if rocm_tensor {
-            args.tau[0] = self.model.log_alpha;
-            args.tau[1] = self.model.log_floor;
+        let cuda_swa_flash = cfg!(feature = "cuda")
+            && swa
+            && tensor
+            && swa_flash_enabled()
+            && !self.cache.encoding().is_kv8();
+        let queries = if rocm_tensor || cuda_swa_flash {
+            if rocm_tensor {
+                args.tau[0] = self.model.log_alpha;
+                args.tau[1] = self.model.log_floor;
+            }
             (0, 0, 0)
         } else {
             let visit_args = self.visit_args(visit);
@@ -3173,17 +3222,30 @@ impl<'a> Step<'a> {
     ) -> Result<()> {
         debug_assert_eq!(args.chunk.attn.cap as usize, EXT);
         #[cfg(feature = "rocm")]
-        let (grid, block) = (
+        let (kernel, grid, block) = (
+            KernelId::SwaAttnTensor,
             (((args.chunk.tokens as usize) * (NH / NKV)).div_ceil(128), NKV),
             256,
         );
         #[cfg(not(feature = "rocm"))]
-        let (grid, block) = (
-            ((args.chunk.tokens as usize).div_ceil(TENSOR_QUERY_TILE), NH),
-            128,
-        );
+        let (kernel, grid, block) = if cfg!(feature = "cuda")
+            && swa_flash_enabled()
+            && !self.cache.encoding().is_kv8()
+        {
+            (
+                KernelId::SwaAttnFlash,
+                (((args.chunk.tokens as usize) * (NH / NKV)).div_ceil(64), NKV),
+                128,
+            )
+        } else {
+            (
+                KernelId::SwaAttnTensor,
+                ((args.chunk.tokens as usize).div_ceil(TENSOR_QUERY_TILE), NH),
+                128,
+            )
+        };
         self.go_in(
-            KernelId::SwaAttnTensor,
+            kernel,
             args,
             (grid.0, grid.1, 1),
             block,

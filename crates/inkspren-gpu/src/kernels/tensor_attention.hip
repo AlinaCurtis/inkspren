@@ -574,6 +574,16 @@ INK_TENSOR_KERNEL(k_swa_attn_tensor) {
     const auto args = arg<SlidingAttentionArgs>(packed_args);
     tensor_attention<true>(args.chunk, args.kv_stage_off, PB, A, KV);
 }
+#if defined(__CUDACC__) && !defined(INK_KV8)
+extern "C" __global__ __launch_bounds__(128, 2) void k_swa_attn_flash(
+    [[maybe_unused]] const uchar *W, [[maybe_unused]] const uchar *PB,
+    [[maybe_unused]] float *A, [[maybe_unused]] half *KV, [[maybe_unused]] float *CS,
+    [[maybe_unused]] int *toks, INK_PACK_PARAM
+) {
+    const auto args = arg<SlidingAttentionArgs>(packed_args);
+    swa_flash_f32_smem_pipev(args, PB, A, KV);
+}
+#endif
 #else
 INK_TENSOR_KERNEL(k_full_attn_tensor) {
     const auto chunk = arg<FullAttentionArgs>(packed_args);

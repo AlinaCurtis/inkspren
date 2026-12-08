@@ -2303,6 +2303,7 @@ fn report_policy(engine: &Engine) {
     if engine.guidance() == Guidance::Hidden {
         eprintln!("[inkspren] generation: LoopCD-Hidden (alpha=0.30, passes=3)");
     }
+    schedule::log_swa_switches(engine.cache.encoding());
 }
 
 #[cfg(test)]

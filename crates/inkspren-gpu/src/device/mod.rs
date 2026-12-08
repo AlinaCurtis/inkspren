@@ -896,6 +896,13 @@ impl Device {
             for &id in names {
                 functions.bind(id, module.load_function(id.name())?);
             }
+            #[cfg(feature = "cuda")]
+            if !encoding.is_kv8() && names.contains(&KernelId::SwaAttnTensor) {
+                functions.bind(
+                    KernelId::SwaAttnFlash,
+                    module.load_function(KernelId::SwaAttnFlash.name())?,
+                );
+            }
             if prefill.is_fast() && !model.uses_packed_iq() && names.contains(&KernelId::MoeGu) {
                 for id in [
                     KernelId::MoeGuHot,
