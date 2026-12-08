@@ -45,28 +45,34 @@ use inkspren_core::traversal::Visit;
 use std::ops::Range;
 use std::sync::OnceLock;
 
+/// The flash sliding-window prefill kernel (lever 24). On by default on CUDA since 2026-12-08;
+/// `INK_SWA_FLASH=0` brings back the old kernel. KV8 caches always use the old kernel.
 pub(crate) fn swa_flash_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| cfg!(feature = "cuda") && std::env::var_os("INK_SWA_FLASH").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| cfg!(feature = "cuda") && !env_is_zero("INK_SWA_FLASH"))
 }
 
+/// One launch per sliding-window visit instead of 128-row tiles (with the flash kernel only).
+/// On by default; `INK_SWA_WIDE=0` turns it off.
 pub(crate) fn swa_wide_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        swa_flash_enabled() && std::env::var_os("INK_SWA_WIDE").is_some_and(|v| v == "1")
-    })
+    *ON.get_or_init(|| swa_flash_enabled() && !env_is_zero("INK_SWA_WIDE"))
+}
+
+fn env_is_zero(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| v == "0")
 }
 
 pub(crate) fn log_swa_switches(encoding: super::cache::Encoding) {
-    if !swa_flash_enabled() {
+    if !cfg!(feature = "cuda") || encoding.is_kv8() {
         return;
     }
-    if encoding.is_kv8() {
-        eprintln!("[inkspren] CUDA SWA: INK_SWA_FLASH=1 ignored under KV8 (falling back to old kernel)");
+    if !swa_flash_enabled() {
+        eprintln!("[inkspren] CUDA SWA: old kernel (INK_SWA_FLASH=0)");
     } else if swa_wide_enabled() {
-        eprintln!("[inkspren] CUDA SWA: flash kernel + wide launch enabled (INK_SWA_FLASH=1 INK_SWA_WIDE=1)");
+        eprintln!("[inkspren] CUDA SWA: flash kernel + wide launch enabled (default; INK_SWA_FLASH=0 or INK_SWA_WIDE=0 turns them off)");
     } else {
-        eprintln!("[inkspren] CUDA SWA: flash kernel enabled (INK_SWA_FLASH=1)");
+        eprintln!("[inkspren] CUDA SWA: flash kernel enabled, wide launch off (INK_SWA_WIDE=0)");
     }
 }
 
