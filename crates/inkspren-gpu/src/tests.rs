@@ -162,3 +162,64 @@ fn profile_keeps_layout_separate_from_chunk_width() {
         }
     }
 }
+
+#[test]
+fn choose_prefill_cache_tier_only_lowers_when_needed_to_fit_min_wide() -> Result<()> {
+    let page_bytes = 135_168;
+    let min_wide = 287 << 20;
+    let base_reserve = 502 << 20;
+    let avail = |phys: usize| move |reserve: usize| Ok(phys.saturating_sub(reserve));
+
+    // Fits at 2048: keep 2048.
+    assert_eq!(
+        super::choose_prefill_cache_tier(2048, page_bytes, base_reserve, min_wide, avail(795 << 20))?,
+        None
+    );
+
+    // 45 MiB short at 2048: 1536 saves 66 MiB and fits.
+    let phys_1536 = 744 << 20;
+    let (tier, res) = super::choose_prefill_cache_tier(
+        2048,
+        page_bytes,
+        base_reserve,
+        min_wide,
+        avail(phys_1536),
+    )?
+    .expect("1536 tier should fit");
+    assert_eq!(tier, 1536);
+    assert_eq!(res, base_reserve - 512 * page_bytes);
+
+    // 1536 still short, 1024 saves 132 MiB and fits.
+    let phys_1024 = 700 << 20;
+    let (tier, res) = super::choose_prefill_cache_tier(
+        2048,
+        page_bytes,
+        base_reserve,
+        min_wide,
+        avail(phys_1024),
+    )?
+    .expect("1024 tier should fit");
+    assert_eq!(tier, 1024);
+    assert_eq!(res, base_reserve - 1024 * page_bytes);
+
+    // Even 1024 cannot fit min_wide (e.g., tight 48K spill with extra resident banks): keep 2048.
+    assert_eq!(
+        super::choose_prefill_cache_tier(2048, page_bytes, base_reserve, min_wide, avail(550 << 20))?,
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn choose_wide_splits_keeps_8_unless_slim_unlocks_wider_or_fits_pinned() {
+    let need8 = |w: usize| (w * 658 << 20) / 1024;
+    // Same best width (640 vs 640 or 1024 vs 1024): keep 8 splits for bit-identical parity.
+    assert_eq!(super::choose_wide_splits(None, 420 << 20, Some(640), Some(640), need8), 8);
+    assert_eq!(super::choose_wide_splits(None, 720 << 20, Some(1024), Some(1024), need8), 8);
+    // Slim unlocks wider width (640 > 512 at 322K, 512 > None at 557K/979K): pick 1 split.
+    assert_eq!(super::choose_wide_splits(None, 389 << 20, Some(512), Some(640), need8), 1);
+    assert_eq!(super::choose_wide_splits(None, 310 << 20, None, Some(512), need8), 1);
+    // Pinned width: keep 8 when it fits, drop to 1 when 8 would not fit.
+    assert_eq!(super::choose_wide_splits(Some(896), 726 << 20, None, None, need8), 8);
+    assert_eq!(super::choose_wide_splits(Some(640), 389 << 20, None, None, need8), 1);
+}

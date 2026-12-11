@@ -25,26 +25,115 @@ pub(crate) enum Location {
 
 const PINNED_CHUNK_PAGES: usize = 256;
 const _: () = assert!(PINNED_CHUNK_PAGES == 256);
-const PINNED_HOST_HEADROOM: u64 = 2 << 30;
+const DEFAULT_PINNED_HOST_HEADROOM_MIB: u64 = 2048;
+const PINNED_HOST_HEADROOM: u64 = DEFAULT_PINNED_HOST_HEADROOM_MIB << 20;
+const PINNED_ALLOC_RETRY_SPILLS: u32 = 64;
+
+fn parse_pinned_headroom_bytes(raw: Option<&str>) -> u64 {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return PINNED_HOST_HEADROOM;
+    };
+    match raw.parse::<u64>() {
+        Ok(mib) => mib.saturating_mul(1 << 20),
+        Err(_) => {
+            eprintln!(
+                "[wht] ignoring invalid INK_PINNED_HEADROOM_MIB={raw:?}; using default {DEFAULT_PINNED_HOST_HEADROOM_MIB} MiB"
+            );
+            PINNED_HOST_HEADROOM
+        }
+    }
+}
+
+struct PinnedGrowthGate {
+    headroom: u64,
+    disabled: bool,
+    paused: bool,
+    alloc_backoff: u32,
+}
+
+impl PinnedGrowthGate {
+    fn from_env() -> Self {
+        let disabled = std::env::var("INK_PIN_COLD_KV").is_ok_and(|value| value == "0");
+        let headroom = parse_pinned_headroom_bytes(
+            std::env::var("INK_PINNED_HEADROOM_MIB").ok().as_deref(),
+        );
+        Self { headroom, disabled, paused: false, alloc_backoff: 0 }
+    }
+
+    fn begin_grow(
+        &mut self,
+        bytes: u64,
+        used: usize,
+        mem_avail: impl FnOnce() -> Option<u64>,
+    ) -> bool {
+        if self.disabled {
+            return false;
+        }
+        if self.alloc_backoff > 0 {
+            self.alloc_backoff -= 1;
+            return false;
+        }
+        let avail = mem_avail();
+        if avail.is_some_and(|available| available >= bytes.saturating_add(self.headroom)) {
+            true
+        } else {
+            if !self.paused {
+                self.paused = true;
+                eprintln!(
+                    "[wht] pinned KV arena paused: MemAvailable={} MiB < chunk+headroom={} MiB (used={} pages, headroom={} MiB)",
+                    avail.unwrap_or(0) >> 20,
+                    bytes.saturating_add(self.headroom) >> 20,
+                    used,
+                    self.headroom >> 20,
+                );
+            }
+            false
+        }
+    }
+
+    fn finish_grow(&mut self, succeeded: bool, used: usize, chunks_len: usize, avail_mib: u64) {
+        if succeeded {
+            if self.paused {
+                self.paused = false;
+                eprintln!(
+                    "[wht] pinned KV arena resumed: MemAvailable={avail_mib} MiB (chunks={chunks_len}, used={used} pages)"
+                );
+            }
+        } else {
+            if !self.paused {
+                self.paused = true;
+                eprintln!(
+                    "[wht] pinned KV arena alloc failed (MemAvailable={avail_mib} MiB); retrying after {PINNED_ALLOC_RETRY_SPILLS} spills"
+                );
+            }
+            self.alloc_backoff = PINNED_ALLOC_RETRY_SPILLS;
+        }
+    }
+}
 
 /// Page-locked slots for cold pages. A spill copies a device page straight into a slot and a
 /// fetch copies it straight back, both queued on the stream with no host copy or host wait;
 /// the pageable RAM and file tiers stage every page through the CPU instead. Chunks are
-/// added only while the system keeps `PINNED_HOST_HEADROOM` available; `INK_PIN_COLD_KV=0`
-/// turns the arena off.
+/// added only while the system keeps `INK_PINNED_HEADROOM_MIB` (default 2 GiB) available,
+/// retrying on later spills once memory is free again; `INK_PIN_COLD_KV=0` turns the arena off.
 struct PinnedArena {
     chunks: Vec<HostBuffer<u16>>,
     /// Device-visible address of each chunk, for `k_wht_gather_heads`.
     bases: Vec<u64>,
     used: usize,
     page_words: usize,
-    full: bool,
+    gate: PinnedGrowthGate,
 }
 
 impl PinnedArena {
     fn new(page_words: usize) -> Self {
-        let full = std::env::var("INK_PIN_COLD_KV").is_ok_and(|value| value == "0");
-        Self { chunks: Vec::new(), bases: Vec::new(), used: 0, page_words, full }
+        Self {
+            chunks: Vec::new(),
+            bases: Vec::new(),
+            used: 0,
+            page_words,
+            gate: PinnedGrowthGate::from_env(),
+        }
     }
 
     fn bytes(&self) -> u64 {
@@ -53,22 +142,40 @@ impl PinnedArena {
 
     /// Claims the next slot, growing the arena by one chunk when the host can spare it.
     fn claim(&mut self, stream: &Arc<Stream>) -> Option<usize> {
-        if self.full {
+        if self.gate.disabled {
             return None;
         }
         if self.used == self.chunks.len() * PINNED_CHUNK_PAGES {
             let words = PINNED_CHUNK_PAGES * self.page_words;
             let bytes = (words * size_of::<u16>()) as u64;
-            let room = crate::driver::host_mem_available_bytes()
-                .is_ok_and(|available| available >= bytes + PINNED_HOST_HEADROOM);
-            let chunk = room.then(|| pinned::<u16>(stream, words)).and_then(Result::ok);
-            match chunk.and_then(|chunk| Some((host_device_address(&chunk).ok()?, chunk))) {
+            let mut avail = None;
+            if !self.gate.begin_grow(bytes, self.used, || {
+                avail = crate::driver::host_mem_available_bytes().ok();
+                avail
+            }) {
+                return None;
+            }
+            let chunk = pinned::<u16>(stream, words)
+                .ok()
+                .and_then(|chunk| Some((host_device_address(&chunk).ok()?, chunk)));
+            match chunk {
                 Some((base, chunk)) => {
                     self.bases.push(base);
                     self.chunks.push(chunk);
+                    self.gate.finish_grow(
+                        true,
+                        self.used,
+                        self.chunks.len(),
+                        avail.unwrap_or(0) >> 20,
+                    );
                 }
                 None => {
-                    self.full = true;
+                    self.gate.finish_grow(
+                        false,
+                        self.used,
+                        self.chunks.len(),
+                        avail.unwrap_or(0) >> 20,
+                    );
                     return None;
                 }
             }
@@ -1041,7 +1148,7 @@ impl Cold {
     pub(super) fn restrict_backing(&mut self, ram: Option<u64>, file: Option<u64>) {
         assert_eq!(self.bytes(), [0, 0]);
         // The limits describe the pageable tiers.
-        self.pinned.full = true;
+        self.pinned.gate.disabled = true;
         if let Some(bytes) = ram {
             self.backing.ram_limit = bytes;
             self.backing.ram = PageBacking::ram(bytes);
@@ -1053,6 +1160,19 @@ impl Cold {
 
     pub(crate) fn cache_pages(&self) -> usize {
         self.cache.as_ref().map_or(0, |cache| cache.cap)
+    }
+
+    pub(crate) fn can_lower_cache_reserve(&self) -> bool {
+        self.stages.is_none() && self.cache_reserve_pages > 1024
+    }
+
+    pub(crate) fn cache_reserve_pages(&self) -> usize {
+        self.cache_reserve_pages
+    }
+
+    pub(crate) fn set_cache_reserve(&mut self, pages: usize) {
+        assert!(self.stages.is_none());
+        self.cache_reserve_pages = pages;
     }
 
     pub(crate) fn staging_pending_bytes(&self) -> usize {
@@ -2114,7 +2234,7 @@ fn staging_reuse_waits_for_queued_copies() -> Result<()> {
     for pinned in [true, false] {
         let backing = || {
             let mut cold = Cold::new(Backing::new(WORDS * size_of::<u16>(), bytes, bytes, None));
-            cold.pinned.full = !pinned;
+            cold.pinned.gate.disabled = !pinned;
             cold
         };
         let tier = if pinned { "pinned" } else { "pageable" };
@@ -2651,5 +2771,78 @@ fn gpu_clock_cache_matches_reference_and_handles_grow_shrink() -> Result<()> {
     assert_eq!(cold.traffic.cache_hits - hits_before, 16 * NKV as u64);
     assert_eq!(cold.traffic.cache_misses - misses_before, 8 * NKV as u64);
     assert!(cold.gpu_active);
+    Ok(())
+}
+
+#[test]
+fn pinned_headroom_parsing_and_retry_gate() {
+    assert_eq!(parse_pinned_headroom_bytes(None), 2 << 30);
+    assert_eq!(parse_pinned_headroom_bytes(Some("")), 2 << 30);
+    assert_eq!(parse_pinned_headroom_bytes(Some("  1024 ")), 1024 << 20);
+    assert_eq!(parse_pinned_headroom_bytes(Some("0")), 0);
+    assert_eq!(parse_pinned_headroom_bytes(Some("not-a-number")), 2 << 30);
+
+    let chunk = 33 << 20;
+    let headroom = 1024 << 20;
+    let mut gate = PinnedGrowthGate {
+        headroom,
+        disabled: false,
+        paused: false,
+        alloc_backoff: 0,
+    };
+
+    // Guard refuses when MemAvailable < chunk + headroom, without disabling retries.
+    assert!(!gate.begin_grow(chunk, 0, || Some(headroom + chunk - 1)));
+    assert!(gate.paused);
+    assert!(!gate.disabled);
+    assert!(!gate.begin_grow(chunk, 1, || Some(headroom)));
+    assert!(gate.paused);
+
+    // Once host memory is free again, the next spill retries and resumes.
+    assert!(gate.begin_grow(chunk, 2, || Some(headroom + chunk)));
+    gate.finish_grow(true, 2, 1, (headroom + chunk) >> 20);
+    assert!(!gate.paused);
+
+    // Allocation failure backs off for PINNED_ALLOC_RETRY_SPILLS calls, then retries.
+    assert!(gate.begin_grow(chunk, 256, || Some(headroom + chunk)));
+    gate.finish_grow(false, 256, 1, (headroom + chunk) >> 20);
+    assert!(gate.paused);
+    assert_eq!(gate.alloc_backoff, PINNED_ALLOC_RETRY_SPILLS);
+    for _ in 0..PINNED_ALLOC_RETRY_SPILLS {
+        assert!(!gate.begin_grow(chunk, 256, || unreachable!("should skip during backoff")));
+    }
+    assert!(gate.begin_grow(chunk, 256, || Some(headroom + chunk)));
+    gate.finish_grow(true, 256, 2, (headroom + chunk) >> 20);
+    assert!(!gate.paused);
+
+    // Explicitly disabled arena never attempts to grow.
+    gate.disabled = true;
+    assert!(!gate.begin_grow(chunk, 512, || unreachable!("disabled should not probe")));
+}
+
+#[cfg(any(feature = "rocm", feature = "cuda"))]
+#[test]
+#[ignore = "requires an explicitly assigned ROCm or CUDA GPU; no model required"]
+fn pinned_arena_retries_after_headroom_recovers() -> Result<()> {
+    const WORDS: usize = 8192;
+    let ctx = crate::driver::new_context(crate::driver::device_ordinal()?)?;
+    let stream = ctx.new_stream()?;
+    let page_bytes = WORDS * size_of::<u16>();
+    let mut cold = Cold::new(Backing::new(page_bytes, (4 * page_bytes) as u64, (4 * page_bytes) as u64, None));
+    let pattern0: Vec<u16> = (0..WORDS).map(|i| (i as u16).wrapping_mul(17) ^ 0x1234).collect();
+    let pattern1: Vec<u16> = (0..WORDS).map(|i| (i as u16).wrapping_mul(31) ^ 0x5678).collect();
+
+    cold.pinned.gate.headroom = u64::MAX / 2;
+    let first = cold.spill_host(&stream, &pattern0, |_| Ok(()))?;
+    assert!(matches!(first, Location::Ram(_)));
+    assert!(cold.pinned.gate.paused);
+    assert!(!cold.pinned.gate.disabled);
+
+    cold.pinned.gate.headroom = 0;
+    let second = cold.spill_host(&stream, &pattern1, |_| Ok(()))?;
+    assert_eq!(second, Location::Pinned(0));
+    assert!(!cold.pinned.gate.paused);
+    assert_eq!(cold.read_page(first)?, pattern0);
+    assert_eq!(cold.read_page(second)?, pattern1);
     Ok(())
 }

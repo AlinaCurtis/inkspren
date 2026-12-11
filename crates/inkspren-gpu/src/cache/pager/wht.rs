@@ -259,9 +259,27 @@ const SUMMARY_WORDS: usize = SUMMARY_PAGE_BYTES / size_of::<u32>();
 const SELECT_GROUPS: usize =
     super::super::super::paged_attention::MAX_QUERIES.div_ceil(QUERY_GROUP);
 
+const SUMMARY_STEP_THRESHOLD_PAGES: usize = 1024;
+const SUMMARY_GROWTH_STEP_PAGES: usize = 512;
+
 fn allocation_pages(need: usize, capacity: usize) -> usize {
     assert!(need <= capacity);
     need.next_power_of_two().min(capacity)
+}
+
+/// Allocates WHT summary buffers in powers of two up to 1,024 pages (131K rows), then in
+/// 512-page (64K-row, 13.0 MiB) steps so prompts past 524K don't jump straight to 1M VRAM.
+/// `INK_SUMMARY_POW2=1` restores power-of-two sizing.
+fn summary_allocation_pages(need: usize, capacity: usize) -> usize {
+    assert!(need <= capacity);
+    if std::env::var("INK_SUMMARY_POW2").as_deref() == Ok("1")
+        || need <= SUMMARY_STEP_THRESHOLD_PAGES
+    {
+        need.next_power_of_two().min(capacity)
+    } else {
+        need.next_multiple_of(SUMMARY_GROWTH_STEP_PAGES)
+            .min(capacity)
+    }
 }
 
 fn summary_prefix(rows: usize) -> std::ops::Range<usize> {
@@ -376,7 +394,7 @@ impl Selection {
         {
             0
         } else {
-            allocation_pages(complete, self.capacity) * SUMMARY_WORDS
+            summary_allocation_pages(complete, self.capacity) * SUMMARY_WORDS
         }
     }
 
@@ -1464,17 +1482,23 @@ fn summary_growth_copies_only_initialized_complete_pages() {
     for (old_rows, new_rows, sealed, allocated) in [
         (262_143, 262_144, 2047, 2048),
         (262_144, 262_145, 2048, 2048),
-        (524_289, 1_099_999, 4096, 16384),
+        (322_409, 322_409, 2518, 2560),
+        (557_157, 557_157, 4352, 4608),
+        (768_000, 768_000, 6000, 6144),
+        (979_364, 979_364, 7651, 7680),
+        (1_048_576, 1_048_576, 8192, 8192),
+        (524_289, 1_099_999, 4096, 8704),
     ] {
         let prefix = summary_prefix(old_rows);
         assert_eq!(prefix, 0..sealed * SUMMARY_WORDS);
-        assert_eq!(allocation_pages(new_rows / PAGE_ROWS, limit), allocated);
+        assert_eq!(summary_allocation_pages(new_rows / PAGE_ROWS, limit), allocated);
         let previous: Vec<_> = (0..prefix.end).map(|i| i as u32).collect();
         let mut next = vec![u32::MAX; allocated * SUMMARY_WORDS];
         next[prefix.clone()].copy_from_slice(&previous[prefix.clone()]);
         assert_eq!(&next[..prefix.end], &previous);
         assert!(next[prefix.end..].iter().all(|&v| v == u32::MAX));
     }
+    assert_eq!(summary_allocation_pages(2049, 2049), 2049);
 }
 
 #[test]

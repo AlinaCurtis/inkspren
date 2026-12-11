@@ -833,18 +833,29 @@ impl Engine {
         let row_bytes = self.model.tok_embd.row_bytes as usize;
         let vocab_pad = self.model.output.rows as usize;
         let guidance = self.guidance();
-        let wide_splits = if cfg!(feature = "rocm")
+        let pure_kv4 = cfg!(any(feature = "rocm", feature = "cuda"))
             && self.pager_policy.kv4.is_some()
             && !self
                 .pager
                 .as_ref()
-                .is_some_and(|p| p.wht.as_ref().is_some_and(|w| w.recent.is_some()))
-        {
-            1
-        } else {
-            8
+                .is_some_and(|p| p.wht.as_ref().is_some_and(|w| w.recent.is_some()));
+        // On ROCm, pure KV4 always uses 1 split. On CUDA, `max_split = 1` changes SwaAttnChunk's
+        // split reduction whenever SWA runs the non-flash path (notably prompts under `EXT` rows
+        // in serve mode where SWA cap < EXT). Keep 8 splits whenever it fits the same width so
+        // identical setups remain bit-identical, and drop to 1 split when it unlocks a wider width
+        // (or rescues a fragmented allocation) for prompts at or above `EXT` rows.
+        let cuda_can_slim = cfg!(feature = "cuda")
+            && pure_kv4
+            && end >= self::model::EXT
+            && !self.cache.encoding().is_kv8();
+        let split_policy = match (pure_kv4, std::env::var("INK_WIDE_SPLITS").ok().as_deref()) {
+            (_, Some("8")) => WideSplitPolicy::Always8,
+            (true, Some("1")) => WideSplitPolicy::Always1,
+            (true, _) if cfg!(feature = "rocm") => WideSplitPolicy::Always1,
+            (true, _) if cuda_can_slim => WideSplitPolicy::SlimWhenNeeded,
+            _ => WideSplitPolicy::Always8,
         };
-        let arena = |width| Arena::new(wide_splits, vocab_pad, width, guidance);
+        let arena = |splits, width| Arena::new(splits, vocab_pad, width, guidance);
         let start = end - new_ids;
         // A pinned width replaces the planner's choice, capped only by the prompt's length.
         let pinned = match pin::prefill_width()? {
@@ -858,13 +869,11 @@ impl Engine {
         };
         // Narrowest arena the plan must leave room for: the pinned one when pinned.
         let first_width = pinned.unwrap_or(prefill::MIN_WIDE);
-        let min_wide_bytes = Device::wide_prefill_bytes(
-            arena(first_width),
-            first_width,
-            row_bytes,
-            iq3,
-            self.device.q4_integer_prefill(),
-        );
+        let q4_integer = self.device.q4_integer_prefill();
+        let need_for = |splits, width| {
+            Device::wide_prefill_bytes(arena(splits, width), width, row_bytes, iq3, q4_integer)
+        };
+        let min_wide_bytes = need_for(split_policy.min_splits(), first_width);
         static NARROW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let base_width = self.prefill_width;
         let narrow = |why: &str| {
@@ -911,48 +920,74 @@ impl Engine {
         } else {
             new_ids
         };
-        let q4_integer = self.device.q4_integer_prefill();
-        let need = |width| Device::wide_prefill_bytes(arena(width), width, row_bytes, iq3, q4_integer);
-        let widths = |spare| -> Vec<usize> {
+        let widths_for = |splits: usize, spare: usize| -> Vec<usize> {
             match pinned {
                 // Pinned: the whole spare may hold the arena, and only that width is tried.
                 Some(width) => vec![width],
-                None => prefill::transient_widths(new_ids, cap_spare(spare), need).collect(),
+                None => prefill::transient_widths(new_ids, cap_spare(spare), |w| need_for(splits, w))
+                    .collect(),
             }
         };
+        let plan_for = |spare: usize| -> (usize, Vec<usize>) {
+            let splits = match split_policy {
+                WideSplitPolicy::Always8 => 8,
+                WideSplitPolicy::Always1 => 1,
+                WideSplitPolicy::SlimWhenNeeded => choose_wide_splits(
+                    pinned,
+                    spare,
+                    widths_for(8, spare).first().copied(),
+                    widths_for(1, spare).first().copied(),
+                    |w| need_for(8, w),
+                ),
+            };
+            (splits, widths_for(splits, spare))
+        };
         let reclaim = self.device.hot_pair_bytes();
-        let pinned_short = |spare: usize| pinned.is_some_and(|width| need(width) > spare);
+        let pinned_short = |spare: usize| {
+            let (splits, _) = plan_for(spare);
+            pinned.is_some_and(|width| need_for(splits, width) > spare)
+        };
         if reclaim != 0
-            && (widths(live.available()).first()
-                != widths(live.with_reclaim(reclaim).available()).first()
+            && (plan_for(live.available()).1.first()
+                != plan_for(live.with_reclaim(reclaim).available()).1.first()
                 || pinned_short(live.available()))
         {
             self.device.release_hot_pairs()?;
             live = headroom(&self.device)?;
         }
+        let (wide_splits, candidate_widths) = plan_for(live.available());
+        let need = |width| need_for(wide_splits, width);
         if std::env::var_os("INKSPREN_TRACE_PREFILL").is_some() {
             let mib = |bytes: usize| bytes as f64 / (1024.0 * 1024.0);
             eprintln!(
                 "[prefill] wide end={end} new={new_ids} kv={} reserve={:.0}MiB available={:.0}MiB spare={:.0}MiB \
-                 need(512)={:.0}MiB need(1024)={:.0}MiB widths={:?}{}",
+                 need(512)={:.0}MiB need(1024)={:.0}MiB widths={:?}{} splits={wide_splits}",
                 match wht_plan { None => "dense", Some((_, false)) => "kv4-resident", Some((_, true)) => "kv4-spilling" },
                 mib(wht_plan.map_or(0, |(reserve, _)| reserve)),
                 mib(live.available()),
                 mib(cap_spare(live.available())),
                 mib(need(512)),
                 mib(need(1024)),
-                widths(live.available()),
+                candidate_widths,
                 if pinned.is_some() { " pinned" } else { "" },
             );
         }
         if let Some(width) = pinned.filter(|&width| need(width) > live.available()) {
             return Err(self.width_not_held(width, start, need(width), live.available()));
         }
-        for width in widths(live.available()) {
-            if self
+        for width in candidate_widths {
+            let mut allocated = self
                 .device
-                .try_wide_prefill(arena(width), width, row_bytes)?
+                .try_wide_prefill(arena(wide_splits, width), width, row_bytes)?;
+            if !allocated
+                && wide_splits == 8
+                && matches!(split_policy, WideSplitPolicy::SlimWhenNeeded)
             {
+                allocated = self
+                    .device
+                    .try_wide_prefill(arena(1, width), width, row_bytes)?;
+            }
+            if allocated {
                 #[cfg(all(feature = "rocm", feature = "iq3"))]
                 if _text_only && self.pager.is_none() {
                     if let Err(error) = self.device.start_prefill_graphs(new_ids, pager_bytes, self.cache.encoding()) {
@@ -1027,11 +1062,29 @@ impl Engine {
         }
         // Spilling KV4 prefill: allow wide activation scratch as long as physical VRAM
         // retains room for KV metadata growth, cold staging/cache, and any remaining KV cap.
-        let Some(kv_reserve) = pool.spilling_prefill_reserve_bytes(slots, end, next)? else {
+        let Some(mut kv_reserve) = pool.spilling_prefill_reserve_bytes(slots, end, next)? else {
             return Ok(None);
         };
         let pager_bytes = pager.allocated_device_bytes();
-        let (extra_reserve, cap_half) = match self.device.remaining_device_budget(pager_bytes) {
+        let remaining = self.device.remaining_device_budget(pager_bytes);
+        let pool = pager.wht.as_mut().unwrap();
+        if remaining.is_none() && pool.cold.can_lower_cache_reserve() {
+            if let Some((tier, cand_reserve)) = choose_prefill_cache_tier(
+                pool.cold.cache_reserve_pages(),
+                pool.mode.page_bytes(),
+                kv_reserve,
+                min_wide_bytes,
+                |reserve| Ok(self.device.physical_headroom(reserve)?.available()),
+            )? {
+                pool.cold.set_cache_reserve(tier);
+                kv_reserve = cand_reserve;
+                eprintln!(
+                    "[prefill] lowered initial cold-cache tier to {tier} pages ({:.1} MiB) to fit wide prefill",
+                    (tier * pool.mode.page_bytes()) as f64 / (1024.0 * 1024.0)
+                );
+            }
+        }
+        let (extra_reserve, cap_half) = match remaining {
             Some(rem) => (rem.max(kv_reserve), false),
             None => (kv_reserve, true),
         };
@@ -2304,6 +2357,64 @@ fn report_policy(engine: &Engine) {
         eprintln!("[inkspren] generation: LoopCD-Hidden (alpha=0.30, passes=3)");
     }
     schedule::log_swa_switches(engine.cache.encoding());
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WideSplitPolicy {
+    Always8,
+    Always1,
+    SlimWhenNeeded,
+}
+
+impl WideSplitPolicy {
+    fn min_splits(self) -> usize {
+        match self {
+            Self::Always8 => 8,
+            Self::Always1 | Self::SlimWhenNeeded => 1,
+        }
+    }
+}
+
+fn choose_wide_splits(
+    pinned: Option<usize>,
+    available: usize,
+    best_width_8: Option<usize>,
+    best_width_1: Option<usize>,
+    need_8: impl FnOnce(usize) -> usize,
+) -> usize {
+    if let Some(width) = pinned {
+        return if need_8(width) <= available { 8 } else { 1 };
+    }
+    if best_width_1 > best_width_8 {
+        1
+    } else {
+        8
+    }
+}
+
+fn choose_prefill_cache_tier(
+    current_pages: usize,
+    page_bytes: usize,
+    base_reserve: usize,
+    min_wide_bytes: usize,
+    mut available_for_reserve: impl FnMut(usize) -> Result<usize>,
+) -> Result<Option<(usize, usize)>> {
+    if available_for_reserve(base_reserve)? >= min_wide_bytes {
+        return Ok(None);
+    }
+    let current_cache_bytes = current_pages * page_bytes;
+    for &tier in &[1536usize, 1024] {
+        if tier >= current_pages {
+            continue;
+        }
+        let cand_reserve = base_reserve
+            .saturating_sub(current_cache_bytes)
+            .saturating_add(tier * page_bytes);
+        if available_for_reserve(cand_reserve)? >= min_wide_bytes {
+            return Ok(Some((tier, cand_reserve)));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

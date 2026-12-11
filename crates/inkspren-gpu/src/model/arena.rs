@@ -204,4 +204,12 @@ mod tests {
         let arena = Arena::new(8, 129, width, Guidance::Off);
         assert_eq!(arena.amax as usize - arena.logits as usize, width * TOPK);
     }
+
+    #[test]
+    fn single_split_kv4_arena_fits_moe_sum_and_saves_stride() {
+        let split8 = Arena::new(8, 201_024, 512, Guidance::Hidden);
+        let split1 = Arena::new(1, 201_024, 512, Guidance::Hidden);
+        assert!(split1.part as usize + E <= split1.stride as usize);
+        assert_eq!(split8.stride - split1.stride, 21_824);
+    }
 }
