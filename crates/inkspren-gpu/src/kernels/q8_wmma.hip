@@ -475,6 +475,24 @@ INK_KERNEL(k_mv_q8_wmma) {
 }
 
 #if defined(__CUDACC__) && !defined(INK_CUDA_DENSE_GFX12_LAYOUT)
+// k_mv_q8_wmma with 16-token tiles (CUDA only, lever 4, DENSE_PREFILL.md, 2026-12-12; grid y =
+// tokens / 16, a multiple of 16 here). For launches with few 64-row tiles (the loop controllers'
+// down projections, 64-192 rows at K = 4608, and the 128-row router) 64-token tiles left most
+// SMs idle: 8-60 CTAs. Each CTA runs the NT = 1 path k_mv_q8_wmma uses for its last tile, so
+// every output gets the same arithmetic in the same order.
+INK_KERNEL(k_mv_q8_wmma16) {
+    (void)KV; (void)CS; (void)toks;
+    uint tstride, tokens;
+    const Seg s = select_q8_wmma_seg(packed_args, blockIdx.x, tstride, tokens);
+    const uint row0 = (blockIdx.x - s.tg_start) * 64 + threadIdx.x / 32 * 16;
+    const uchar *base = (s.weight_src == 1 ? PB : W) + ((ulong(s.w_hi) << 32) | s.w_lo);
+    const uint lane = threadIdx.x % 32;
+    __shared__ Q8WmmaShared sh;
+    const uint token = blockIdx.y * 16u;
+    if (s.in2_off >= 0) project_prequant<1>(s, tstride, row0, token, lane, base, A, sh);
+    else project<1>(s, tstride, row0, token, lane, base, A, sh);
+}
+
 namespace {
 // k_mv_q8_wmma's pre-quantized path with coalesced staging (CUDA only, 2026-12-05).
 // project_prequant reads each weight fragment as two u16 loads from 8 rows and each activation

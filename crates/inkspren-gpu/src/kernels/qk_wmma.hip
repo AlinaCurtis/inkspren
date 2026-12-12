@@ -337,3 +337,203 @@ INK_KERNEL(k_mv_qk_wmma64) {
     else project_staged<ink_quant::block_q6_K>(s, args.tstride, row0, token, lane, batch.tokens, base, A, st);
 }
 #endif
+
+#if defined(__CUDACC__) && !defined(INK_CUDA_DENSE_GFX12_LAYOUT)
+namespace {
+// k_mv_qk_wmma64 with the raw K-quant blocks staged through shared memory (CUDA only, lever 4,
+// DENSE_PREFILL.md, 2026-12-12). k_mv_qk_wmma64 dequantizes each lane's fragments with 2-byte
+// loads straight from global memory (one warp load touches 16 rows), so warps waited on the load
+// queue (ncu: lg_throttle 42 %, tensor pipe 9 %), and every CTA converted its own activations.
+// Here each 256-column superblock of the CTA's 64 rows is copied into shared memory with
+// coalesced 8-byte loads one superblock ahead (each row keeps its byte offset mod 8, so every
+// field keeps the alignment it has in global memory), and the activations arrive as FP16 pairs
+// from k_quant_x_f16 (the same __floats2half2_rn pairs, made once per token instead of once per
+// CTA), staged 64 columns at a time one stage ahead. The fragments are dequant_pair's, read from
+// the shared copy, and every output gets the same m16n8k16 sequence in K order, so the result
+// is bit-identical. Host conditions: Q4_K/Q5_K/Q6_K, an 8-byte-aligned weight offset, whole
+// 64-row tiles, K % 256 == 0, FP16 activations at in2_off with in2_off and the stride % 4 == 0.
+template <uint Bytes> struct QkStageLayout {
+    static constexpr uint bytes = Bytes;
+    static constexpr uint wpr = (Bytes + 6u + 7u) / 8u;                // 8-byte words per row copy
+    static constexpr uint pitch = ((2u * wpr + 3u) / 8u) * 8u + 4u;    // words per row, = 4 mod 8
+};
+template <class B> struct QkBlockStage;
+template <> struct QkBlockStage<ink_quant::block_q4_K> : QkStageLayout<144> {};
+template <> struct QkBlockStage<ink_quant::block_q5_K> : QkStageLayout<176> {};
+template <> struct QkBlockStage<ink_quant::block_q6_K> : QkStageLayout<210> {};
+constexpr uint QKS_WS = 64u * 60u;   // the largest pitch (Q6_K: 60 words)
+constexpr uint QKS_XP = 36u;         // words per staged token (32 used)
+
+template <uint NT, class Block>
+__device__ __forceinline__ void project_blocks(const Seg &s, uint stride, uint cta_row0, uint token0,
+                                               const uchar *base, float *A, uint32_t *ws, uint32_t *xs) {
+    constexpr uint BB = QkBlockStage<Block>::bytes, WPR = QkBlockStage<Block>::wpr, PITCH = QkBlockStage<Block>::pitch;
+    const uint tid = threadIdx.x, lane = tid % 32u, warp = tid / 32u;
+    const uint group = lane / 4u, f = 2u * (lane % 4u);
+    constexpr uint WITEMS = 64u * WPR, WPER = (WITEMS + 127u) / 128u;
+    constexpr uint XITEMS = NT * 16u * 8u, XPER = (XITEMS + 127u) / 128u;
+    uint2 wr[WPER];
+    uint4 xr[XPER];
+    const size_t rb = s.row_bytes;
+    const uchar *wbase = base + size_t(cta_row0) * rb;
+    auto wload = [&](uint kb) {
+        #pragma unroll
+        for (uint m = 0; m < WPER; ++m) {
+            const uint i = tid + 128u * m;
+            if (WITEMS % 128u == 0 || i < WITEMS) {
+                const size_t at = size_t(i / WPR) * rb + kb * BB;
+                wr[m] = *reinterpret_cast<const uint2 *>(wbase + (at & ~size_t(7)) + (i % WPR) * 8u);
+            }
+        }
+    };
+    auto wstore = [&]() {
+        #pragma unroll
+        for (uint m = 0; m < WPER; ++m) {
+            const uint i = tid + 128u * m;
+            if (WITEMS % 128u == 0 || i < WITEMS)
+                *reinterpret_cast<uint2 *>(ws + (i / WPR) * PITCH + (i % WPR) * 2u) = wr[m];
+        }
+    };
+    const uint32_t *xbase = reinterpret_cast<const uint32_t *>(A + size_t(token0) * stride + uint(s.in2_off));
+    auto xload = [&](uint kstage) {
+        #pragma unroll
+        for (uint m = 0; m < XPER; ++m) {
+            const uint i = tid + 128u * m;
+            if (XITEMS % 128u == 0 || i < XITEMS)
+                xr[m] = *reinterpret_cast<const uint4 *>(xbase + size_t(i / 8u) * stride + kstage * 32u + (i % 8u) * 4u);
+        }
+    };
+    auto xstore = [&]() {
+        #pragma unroll
+        for (uint m = 0; m < XPER; ++m) {
+            const uint i = tid + 128u * m;
+            if (XITEMS % 128u == 0 || i < XITEMS)
+                *reinterpret_cast<uint4 *>(xs + (i / 8u) * QKS_XP + (i % 8u) * 4u) = xr[m];
+        }
+    };
+    float c[2 * NT][4] = {};
+    const uint nkb = s.K / 256u;
+    const uint r0 = warp * 16u + group, r1 = r0 + 8u;
+    wload(0);
+    xload(0);
+    wstore();
+    xstore();
+    __syncthreads();
+    for (uint kb = 0; kb < nkb; ++kb) {
+        const uint o0 = uint((size_t(r0) * rb + kb * BB) & 7u), o1 = uint((size_t(r1) * rb + kb * BB) & 7u);
+        const auto &w0 = *reinterpret_cast<const Block *>(reinterpret_cast<const uchar *>(ws + r0 * PITCH) + o0);
+        const auto &w1 = *reinterpret_cast<const Block *>(reinterpret_cast<const uchar *>(ws + r1 * PITCH) + o1);
+        const float d0 = __half2float(w0.d), d1 = __half2float(w1.d);
+        float dm0 = 0, dm1 = 0;
+        if constexpr (std::is_same_v<Block, ink_quant::block_q5_K> || std::is_same_v<Block, ink_quant::block_q4_K>) {
+            dm0 = __half2float(w0.dmin);
+            dm1 = __half2float(w1.dmin);
+        }
+        if (kb + 1u < nkb) wload(kb + 1u);
+        for (uint kc = 0; kc < 4u; ++kc) {
+            const uint st = kb * 4u + kc;
+            const bool more = st + 1u < nkb * 4u;
+            if (more) xload(st + 1u);
+#pragma unroll 1
+            for (uint ii = 0; ii < 4u; ++ii) {
+                const uint i = kc * 4u + ii;
+                const Weights w{dequant_pair(w0, i, f, d0, dm0), dequant_pair(w1, i, f, d1, dm1),
+                                dequant_pair(w0, i, f + 8, d0, dm0), dequant_pair(w1, i, f + 8, d1, dm1)};
+                const uint col = ii * 8u + f / 2u;
+                #pragma unroll
+                for (uint n = 0; n < 2 * NT; ++n) {
+                    const uint32_t *row = xs + (n * 8u + group) * QKS_XP;
+                    ink_cuda_mma::mma_f16_m16n8k16(w.a0, w.a1, w.a2, w.a3, row[col], row[col + 4],
+                                                   c[n][0], c[n][1], c[n][2], c[n][3]);
+                }
+            }
+            __syncthreads();
+            if (more) xstore();
+            if (kc == 3u && kb + 1u < nkb) wstore();
+            __syncthreads();
+        }
+    }
+    float *y = A + size_t(token0) * stride + s.out_off + cta_row0 + warp * 16u;
+    #pragma unroll
+    for (uint n = 0; n < 2 * NT; ++n) {
+        float *out = y + (n * 8u + f) * stride + group;
+        out[0] = c[n][0];
+        out[stride] = c[n][1];
+        out[8] = c[n][2];
+        out[stride + 8] = c[n][3];
+    }
+}
+
+template <class Block>
+__device__ __forceinline__ void project_blocks(const Seg &s, uint stride, uint row0, uint token, uint tokens,
+                                               const uchar *base, float *A, uint32_t *ws, uint32_t *xs) {
+    const uint rem = tokens - token;  // a multiple of 16 (covered_rows)
+    if (rem >= 64) project_blocks<4, Block>(s, stride, row0, token, base, A, ws, xs);
+    else if (rem >= 48) project_blocks<3, Block>(s, stride, row0, token, base, A, ws, xs);
+    else if (rem >= 32) project_blocks<2, Block>(s, stride, row0, token, base, A, ws, xs);
+    else project_blocks<1, Block>(s, stride, row0, token, base, A, ws, xs);
+}
+} // namespace
+
+// FP16 activations for k_mv_qk_staged: segment z's K floats at in_off -> K/2 half pairs at
+// in2_off, for each of `tokens` rows (grid x * 256 threads cover K/4, one float4 each).
+namespace {
+// Segment z of a launch's MvArgs, read at a constant offset (a runtime index into the copied
+// argument struct would put it in local memory).
+template <uint I>
+__device__ __forceinline__ Seg qk_seg_at(const ArgPack &pack) {
+    Seg s;
+    ink_memcpy(&s, pack.bytes + offsetof(MvArgs, seg) + I * sizeof(Seg), sizeof(Seg));
+    return s;
+}
+
+__device__ __forceinline__ Seg qk_seg(const ArgPack &pack, uint z) {
+    switch (z) {
+        case 0: return qk_seg_at<0>(pack);
+        case 1: return qk_seg_at<1>(pack);
+        case 2: return qk_seg_at<2>(pack);
+        case 3: return qk_seg_at<3>(pack);
+        case 4: return qk_seg_at<4>(pack);
+        case 5: return qk_seg_at<5>(pack);
+        case 6: return qk_seg_at<6>(pack);
+        case 7: return qk_seg_at<7>(pack);
+        case 8: return qk_seg_at<8>(pack);
+        case 9: return qk_seg_at<9>(pack);
+        case 10: return qk_seg_at<10>(pack);
+        default: return qk_seg_at<11>(pack);
+    }
+}
+} // namespace
+
+INK_KERNEL(k_quant_x_f16) {
+    (void)W; (void)PB; (void)KV; (void)CS; (void)toks;
+    uint tstride, tokens;
+    ink_memcpy(&tstride, packed_args.bytes + offsetof(MvArgs, tstride), sizeof(uint));
+    ink_memcpy(&tokens, packed_args.bytes + offsetof(MvQ8Args, tokens), sizeof(uint));
+    const Seg s = qk_seg(packed_args, blockIdx.z);
+    const uint tok = blockIdx.y, q = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tok >= tokens || q >= s.K / 4u) return;
+    const size_t row = size_t(tok) * tstride;
+    const float4 v = *reinterpret_cast<const float4 *>(A + row + s.in_off + 4u * q);
+    *reinterpret_cast<uint2 *>(A + row + uint(s.in2_off) + 2u * q) =
+        make_uint2(ink_cuda_dense::pair(v.x, v.y), ink_cuda_dense::pair(v.z, v.w));
+}
+
+// grid x = 64-row tiles over all segments, y = tokens / 64; the host checks the conditions above.
+INK_KERNEL(k_mv_qk_staged) {
+    (void)KV; (void)CS; (void)toks;
+    const auto &batch = arg<MvQ8Args>(packed_args);
+    const auto &args = batch.mv;
+    uint si = 0;
+    while (si + 1 < args.nseg && blockIdx.x >= args.seg[si + 1].tg_start) ++si;
+    const Seg &s = args.seg[si];
+    const uint row0 = (blockIdx.x - s.tg_start) * 64;
+    const uchar *base = (s.weight_src == 1 ? PB : W) + ((ulong(s.w_hi) << 32) | s.w_lo);
+    const uint token = blockIdx.y * 64;
+    __shared__ __align__(16) uint32_t ws[QKS_WS];
+    __shared__ __align__(16) uint32_t xs[64u * QKS_XP];
+    if (s.wtype == 12) project_blocks<ink_quant::block_q4_K>(s, args.tstride, row0, token, batch.tokens, base, A, ws, xs);
+    else if (s.wtype == 13) project_blocks<ink_quant::block_q5_K>(s, args.tstride, row0, token, batch.tokens, base, A, ws, xs);
+    else project_blocks<ink_quant::block_q6_K>(s, args.tstride, row0, token, batch.tokens, base, A, ws, xs);
+}
+#endif

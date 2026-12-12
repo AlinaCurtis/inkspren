@@ -207,6 +207,13 @@ fn q8_staged() -> bool {
     *STAGED.get_or_init(|| std::env::var_os("INK_Q8_STAGED").is_none_or(|v| v != "0"))
 }
 
+/// CUDA Q8_0 prefill launches with few 64-row tiles (loop controllers' down projections, the
+/// router) run `k_mv_q8_wmma16`, 16-token tiles: on unless `INK_Q8_TILE16=0`. Same output.
+fn q8_tile16() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("INK_Q8_TILE16").is_none_or(|v| v != "0"))
+}
+
 /// Whether `k_mv_q8_wmma_staged` can run segment `s`: pre-quantized activations in a 4-word
 /// aligned slot and stride (uint4 copies), K a multiple of 256 so rows are 16-byte multiples and
 /// 4-block weight segments 8-byte aligned (uint2 copies), and whole 64-row tiles.
@@ -2678,6 +2685,22 @@ impl<'a> Step<'a> {
                 KernelId::MvQ8WmmaStaged,
                 &args,
                 (blocks, tokens.div_ceil(64), 1),
+                128,
+                arenas,
+                0,
+            );
+        }
+        // CUDA: a launch with fewer CTAs than two per SM runs 16-token tiles (same output).
+        if cfg!(feature = "cuda")
+            && kernel == KernelId::MvQ8Wmma
+            && q8_tile16()
+            && tokens.is_multiple_of(16)
+            && blocks * tokens.div_ceil(64) < 92
+        {
+            return self.go_in(
+                KernelId::MvQ8Wmma16,
+                &args,
+                (blocks, tokens / 16, 1),
                 128,
                 arenas,
                 0,
