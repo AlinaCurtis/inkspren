@@ -196,6 +196,15 @@ fn fold_key_blocks() -> usize {
     })
 }
 
+/// The tensor-core KV4 prefill fold (`k_wht_fold_pages_kv4_tc`, CUDA only): on by default,
+/// `INK_FOLD_TC=0` keeps the scalar fold. Decode (one row) always uses the scalar fold.
+fn fold_tensor_cores() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(feature = "cuda") && std::env::var("INK_FOLD_TC").as_deref() != Ok("0")
+    })
+}
+
 fn image_row(images: &[ImageRows], pos: usize) -> Option<(&ImageRows, usize)> {
     images.iter().find_map(|rows| rows.row(pos).map(|row| (rows, row)))
 }
@@ -650,6 +659,11 @@ impl<'a> Step<'a> {
                     prepared, sparse, table, partial, range, rows, emit,
                 )
                 .per_head(per_head)]);
+                if rows > 1 && tiles == 1 && fold_kernel == KernelId::WhtFoldPagesKv4 && fold_tensor_cores() {
+                    // One CTA per (16-row selection group, KV head, query head).
+                    let grid = (rows.div_ceil(QUERY_GROUP) as u32, NKV as u32, (NH / NKV) as u32);
+                    return issue(device, KernelId::WhtFoldPagesKv4Tc, &args, grid, None);
+                }
                 let kernel = match fold_key_blocks() {
                     1 if fold_kernel == KernelId::WhtFoldPagesKv4 => KernelId::WhtFoldPagesKv4Kb1,
                     2 if fold_kernel == KernelId::WhtFoldPagesKv4 => KernelId::WhtFoldPagesKv4Kb2,

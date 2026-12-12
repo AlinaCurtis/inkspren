@@ -230,6 +230,39 @@ fn attention_ref(
     output
 }
 
+/// The tensor-core fold rounds its sums in another order and feeds P·V in FP16, so it is held
+/// to a looser bound than the scalar fold's 2e-6.
+/// The scalar fold's own tolerance (attention outputs here peak around 1e-3, so fp16
+/// probabilities give ~1e-7).
+const TENSOR_TOL: f64 = 2e-6;
+
+/// Max abs error of a tensor-fold arena against the f64 reference, and max abs difference to
+/// the scalar fold's arena, over every row's attention output.
+fn tensor_errors(
+    pages: &[Vec<u8>],
+    rows: usize,
+    far: usize,
+    sparse: bool,
+    negative: bool,
+    tensor: &[f32],
+    scalar: &[f32],
+) -> (f64, f64) {
+    let (mut ref_err, mut fold_diff, mut peak) = (0.0f64, 0.0f64, 0.0f64);
+    for r in 0..rows {
+        let expected = attention_ref(pages, POS + r, far, sparse, negative);
+        peak = expected.iter().fold(peak, |m, &e| m.max(e.abs()));
+        let at = (rows - 1 - r) * STRIDE + OUT;
+        for i in 0..NH * HD {
+            let (t, s) = (tensor[at + i], scalar[at + i]);
+            assert!(t.is_finite(), "tensor fold row={r} coord={i}: {t}");
+            ref_err = ref_err.max((f64::from(t) - expected[i]).abs());
+            fold_diff = fold_diff.max((t - s).abs() as f64);
+        }
+    }
+    eprintln!("  (reference outputs peak at {peak:.3e})");
+    (ref_err, fold_diff)
+}
+
 fn args(pos: usize, rows: usize) -> WhtArgs {
     let attn = AttnArgs {
         pos: pos as u32,
@@ -477,45 +510,60 @@ fn cuda_hip_kv4_oracle() -> Result<()> {
                 .as_ref()
                 .is_none_or(|u| u[p / 32] & (1 << (p % 32)) != 0)
         };
-        let cold_windows = (0..FAR)
-            .step_by(cold::FETCH_PAGES)
-            .map(|p| (p..(p + cold::FETCH_PAGES).min(FAR), false));
-        // Real decode partial merges across each cold window and the hot tail.
-        for (batch, (range, emit)) in cold_windows.chain([(FAR..end, true)]).enumerate() {
-            let hot;
-            let staged;
-            let (table, guard) = if emit {
-                hot = page_table.slice(range.start..);
-                hot.device_ptr(&stream)
-            } else {
-                let wanted: Vec<_> = range
-                    .clone()
-                    .map(|p| needs(p).then_some(places[p]))
-                    .collect();
-                staged = cold.fetch_batch(&stream, &wanted, batch % 2)?;
-                staged.device_ptr(&stream)
-            };
-            let table = table as usize;
-            let (_, tiles) = fold_shape(range.len(), rows);
-            let fold = FoldArgs::new(base, selection, table, partial_addr, range, rows, emit);
-            launch(
-                KernelId::WhtFoldPagesKv4,
-                ArgPack::new(&[fold]),
-                &mut arena,
-                (rows as u32, NKV as u32, tiles as u32),
-                128,
-            )?;
-            if tiles > 1 {
-                launch(
-                    KernelId::WhtMergePages,
-                    ArgPack::new(&[fold]),
-                    &mut arena,
-                    (1, NH as u32, 1),
-                    128,
-                )?;
+        // Real decode partial merges across each cold window and the hot tail. `tensor` runs the
+        // prefill tensor-core fold instead (rows > 1 only).
+        let fold_all = |cold: &mut cold::Cold, arena: &mut Buffer<f32>, tensor: bool| -> Result<()> {
+            let cold_windows = (0..FAR)
+                .step_by(cold::FETCH_PAGES)
+                .map(|p| (p..(p + cold::FETCH_PAGES).min(FAR), false));
+            for (batch, (range, emit)) in cold_windows.chain([(FAR..end, true)]).enumerate() {
+                let hot;
+                let staged;
+                let (table, guard) = if emit {
+                    hot = page_table.slice(range.start..);
+                    hot.device_ptr(&stream)
+                } else {
+                    let wanted: Vec<_> = range
+                        .clone()
+                        .map(|p| needs(p).then_some(places[p]))
+                        .collect();
+                    staged = cold.fetch_batch(&stream, &wanted, batch % 2)?;
+                    staged.device_ptr(&stream)
+                };
+                let table = table as usize;
+                let (_, tiles) = fold_shape(range.len(), rows);
+                let fold = FoldArgs::new(base, selection, table, partial_addr, range, rows, emit);
+                if tensor {
+                    launch(
+                        KernelId::WhtFoldPagesKv4Tc,
+                        ArgPack::new(&[fold]),
+                        arena,
+                        (rows.div_ceil(QUERY_GROUP) as u32, NKV as u32, (NH / NKV) as u32),
+                        128,
+                    )?;
+                } else {
+                    launch(
+                        KernelId::WhtFoldPagesKv4,
+                        ArgPack::new(&[fold]),
+                        arena,
+                        (rows as u32, NKV as u32, tiles as u32),
+                        128,
+                    )?;
+                }
+                if tiles > 1 && !tensor {
+                    launch(
+                        KernelId::WhtMergePages,
+                        ArgPack::new(&[fold]),
+                        arena,
+                        (1, NH as u32, 1),
+                        128,
+                    )?;
+                }
+                drop(guard);
             }
-            drop(guard);
-        }
+            Ok(())
+        };
+        fold_all(&mut cold, &mut arena, false)?;
         let fetched = (0..FAR).filter(|&p| needs(p)).count();
         let read = (fetched * PAGE_BYTES) as u64;
         assert_eq!(cold.traffic.h2d - h2d, read);
@@ -542,6 +590,14 @@ fn cuda_hip_kv4_oracle() -> Result<()> {
                 );
                 max_err = max_err.max(err);
             }
+        }
+        if rows > 1 {
+            fold_all(&mut cold, &mut arena, true)?;
+            let tensor = stream.clone_dtoh(&arena)?;
+            stream.synchronize()?;
+            let (ref_err, fold_diff) = tensor_errors(&pages, rows, FAR, is_sparse, negative, &tensor, &data);
+            eprintln!("KV4 tensor fold rows={rows} sparse={is_sparse}: max abs error {ref_err:.3e} vs reference, {fold_diff:.3e} vs scalar fold");
+            assert!(ref_err < TENSOR_TOL, "tensor fold error {ref_err:.3e} vs reference");
         }
     }
     // Verify GPU-resident ColdCache single-pass fold matches reference and hits 100% on reuse.
@@ -618,7 +674,11 @@ fn cuda_hip_kv4_oracle() -> Result<()> {
         // The cold fold leaves a partial that the hot fold merges and emits; folds read only the
         // query side of the arena, so each kernel can rerun the pair on the same arena.
         let fold_pair = |kernel: KernelId, arena: &mut Buffer<f32>| -> Result<Vec<f32>> {
-            let grid = (rows as u32, NKV as u32, 1);
+            let grid = if kernel == KernelId::WhtFoldPagesKv4Tc {
+                (rows.div_ceil(QUERY_GROUP) as u32, NKV as u32, (NH / NKV) as u32)
+            } else {
+                (rows as u32, NKV as u32, 1)
+            };
             let (cold_ptr, cold_guard) = table_buf.device_ptr(&stream);
             let fold_cold = FoldArgs::new(
                 base,
@@ -662,6 +722,10 @@ fn cuda_hip_kv4_oracle() -> Result<()> {
                 }
             }
         }
+        let tensor = fold_pair(KernelId::WhtFoldPagesKv4Tc, &mut arena)?;
+        let (ref_err, fold_diff) = tensor_errors(&pages, rows, FAR, true, true, &tensor, &data);
+        eprintln!("KV4 tensor fold, cached cold pass={pass}: max abs error {ref_err:.3e} vs reference, {fold_diff:.3e} vs scalar fold");
+        assert!(ref_err < TENSOR_TOL, "tensor fold error {ref_err:.3e} vs reference (cached cold)");
         if pass == 0 {
             assert_eq!(
                 cached_cold.traffic.h2d - h2d_before,
@@ -686,6 +750,74 @@ fn cuda_hip_kv4_oracle() -> Result<()> {
                 );
                 max_err = max_err.max(err);
             }
+        }
+    }
+    // Prefill with several selection groups (16 + 16 + 5 rows, the last one ragged), every page
+    // resident again: the tensor fold against the scalar fold, folding all pages in one range
+    // and in two (a partial that the second range merges and emits). Rows past POS + ROWS - 1
+    // read keys that were never appended (zero pages), which both folds see alike.
+    {
+        let rows = 37usize;
+        let groups = rows.div_ceil(QUERY_GROUP);
+        let resident: Vec<Buffer<u16>> = pages
+            .iter()
+            .map(|bytes| {
+                let words: Vec<u16> = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+                stream.clone_htod(&words)
+            })
+            .collect::<std::result::Result<_, _>>()?;
+        let addresses: Vec<u64> = resident.iter().map(|b| b.device_ptr(&stream).0 as u64).collect();
+        let table = stream.clone_htod(&addresses)?;
+        let work: Buffer<u32> = stream.alloc_zeros(groups * NKV * (FAR + words))?;
+        let base = args(POS, rows);
+        let selection = SparseArgs { work: address(work.device_ptr(&stream).0 as usize), ..sparse(base) };
+        let mut arena = stream.clone_htod(&input(POS, rows, true))?;
+        launch(KernelId::WhtQuery, ArgPack::new(&[base]), &mut arena, (rows as u32, NKV as u32, 1), 128)?;
+        launch(
+            KernelId::WhtSelectScore,
+            ArgPack::new(&[selection]),
+            &mut arena,
+            (groups as u32, NKV as u32, FAR.div_ceil(SELECT_TILE_PAGES) as u32),
+            256,
+        )?;
+        launch(KernelId::WhtSelectTopk, ArgPack::new(&[selection]), &mut arena, (groups as u32, NKV as u32, 1), 256)?;
+        let end = (POS + rows).div_ceil(PAGE_ROWS);
+        let mut fold = |kernel: KernelId, split: usize| -> Result<Vec<f32>> {
+            let grid = if kernel == KernelId::WhtFoldPagesKv4Tc {
+                (groups as u32, NKV as u32, (NH / NKV) as u32)
+            } else {
+                (rows as u32, NKV as u32, 1)
+            };
+            for (range, emit) in [(0..split, false), (split..end, true)] {
+                if range.is_empty() {
+                    continue;
+                }
+                let view = table.slice(range.start..);
+                let (ptr, guard) = view.device_ptr(&stream);
+                let args = FoldArgs::new(base, Some(selection), ptr as usize, partial_addr, range, rows, emit);
+                launch(kernel, ArgPack::new(&[args]), &mut arena, grid, 128)?;
+                drop(guard);
+            }
+            let data = stream.clone_dtoh(&arena)?;
+            stream.synchronize()?;
+            Ok(data)
+        };
+        for split in [0, FAR] {
+            let scalar = fold(KernelId::WhtFoldPagesKv4, split)?;
+            let tensor = fold(KernelId::WhtFoldPagesKv4Tc, split)?;
+            let mut diff = 0.0f64;
+            for r in 0..rows {
+                let at = (rows - 1 - r) * STRIDE + OUT;
+                for i in 0..NH * HD {
+                    let (t, s) = (tensor[at + i], scalar[at + i]);
+                    assert!(t.is_finite(), "tensor fold, {rows} rows, row={r} coord={i}: {t}");
+                    diff = diff.max((t - s).abs() as f64);
+                }
+            }
+            let (ref_err, _) = tensor_errors(&pages, ROWS, FAR, true, true,
+                &tensor[(rows - ROWS) * STRIDE..], &scalar[(rows - ROWS) * STRIDE..]);
+            eprintln!("KV4 tensor fold, {rows} rows in {groups} groups, split at {split}: max abs difference {diff:.3e} vs scalar fold; first {ROWS} rows {ref_err:.3e} vs reference");
+            assert!(diff < TENSOR_TOL && ref_err < TENSOR_TOL, "tensor fold, {rows} rows, split {split}: {diff:.3e} / {ref_err:.3e}");
         }
     }
     eprintln!(

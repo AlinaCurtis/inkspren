@@ -2403,6 +2403,11 @@ impl Device {
             ] {
                 self.functions.bind(id, module.load_function(id.name())?);
             }
+            #[cfg(feature = "cuda")]
+            self.functions.bind(
+                KernelId::WhtFoldPagesKv4Tc,
+                module.load_function(KernelId::WhtFoldPagesKv4Tc.name())?,
+            );
         }
         Ok(())
     }

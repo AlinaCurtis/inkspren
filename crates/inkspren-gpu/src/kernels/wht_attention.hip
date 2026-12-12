@@ -1028,6 +1028,422 @@ __device__ __forceinline__ void fold_pages(
 }
 
 
+#if defined(__CUDACC__)
+// Tensor-core KV4 page fold for prefill (lever 9). One CTA folds one 16-row selection group for
+// one query head. The 16 rows read the same pages, so each key and value tile is unpacked once
+// for 16 queries and multiplied with FP16 mma.sync (m16n8k8 on sm_75, FP32 accumulate).
+// k_wht_query already rounds q to FP16 and KV4 codes are integers in [-8, 7], so every product
+// is exact; the sums round in another order than the scalar fold, and the probabilities (times
+// each key's value scale) enter P·V as FP16, so the output is close to the scalar fold but not
+// bit-identical.
+// Work items are 64-key tiles: halves of exact pages, then up to 64 centroid pseudo-keys (one
+// per unselected far page). The four warps take items round robin, each with its own online
+// softmax, and merge in a fixed order at the end.
+namespace fold_tc {
+constexpr uint Warps = 4, Keys = 64, Rows = sp::subgroup;
+// The relative-bias table covers 32 keys at a time: row r, key k reads column r - k + 31.
+constexpr uint BiasCols = 48, BiasStride = BiasCols + 1;
+constexpr float Log2e = 1.44269504088896340736f;
+static_assert(Rows == 16 && page_rows == 2 * Keys && HD == 128 && NREL == 16);
+
+struct Merge {
+    float o[Rows][HD];
+    float m[Rows], z[Rows];
+};
+struct Smem {
+    // Q fragments for k-step k and lane: rows g and g + 8, the dims fold_tile's keys use.
+    uint4 q[8][32];
+    float rel[Rows][NREL];
+    float sink[Rows];
+    uint cent[Warps][Keys];
+    union {
+        float bias[Warps][Rows][BiasStride];
+        Merge merge;
+    };
+    float scratch[HD];
+};
+
+// One warp's online softmax over its items: rows g and g + 8 (index r), and for each n8 tile d
+// of P·V the columns 2t and 2t + 1, which hold dims 32t + d and 32t + 16 + d.
+struct State {
+    float o[16][4];
+    float m[2], z[2];
+};
+
+__device__ __forceinline__ uint32_t f16x2_bits(half2 x) {
+    uint32_t bits;
+    memcpy(&bits, &x, sizeof(bits));
+    return bits;
+}
+__device__ __forceinline__ uint32_t pack_f16(float lo, float hi) {
+    return f16x2_bits(__floats2half2_rn(lo, hi));
+}
+// The FP16 pair (hi, lo) with hi + lo ~ x to about 22 bits.
+__device__ __forceinline__ void split_f16(float2 x, uint32_t &hi, uint32_t &lo) {
+    const half2 h = __floats2half2_rn(x.x, x.y);
+    const float2 back = __half22float2(h);
+    hi = f16x2_bits(h);
+    lo = pack_f16(x.x - back.x, x.y - back.y);
+}
+
+// The nibbles at bits `shift` and `shift + 16` as the FP16 pair {c0 - 8, c1 - 8}: 1024 + c is
+// exact in FP16, and so is subtracting 1032.
+__device__ __forceinline__ uint32_t code_pair(uint32_t word, uint shift) {
+    const uint32_t x = ((word >> shift) & 0x000F000Fu) | 0x64006400u;
+    uint32_t r;
+    asm("sub.f16x2 %0, %1, %2;" : "=r"(r) : "r"(x), "r"(0x64086408u));
+    return r;
+}
+
+// Fold one 64-key tile into the warp's state. `key_words(k)` gives words 4t..4t+3 of key row k
+// (dims 32t..32t+31), `value_words(k)` words 2g and 2g+1 of value row k (dims 16g..16g+15), and
+// `finish(s, vs)` turns raw dots into logits (natural units, -inf where masked) and gives each
+// key's value scale (0 where the key may not be written).
+//
+// QK: the B operand of k-step k for key n = g holds word k/2 of the lane's quarter, nibbles
+// (2(k%2), +4) and (2(k%2)+1, +5); the Q fragments use the same dim order. P·V: column n = g of
+// n8 tile d is dim 16g + d, so each lane reads 8 bytes of each value row it needs.
+template<class KeyWords, class ValueWords, class Finish>
+__device__ __forceinline__ void fold_tile(const uint4 (*qs)[32], State &st, uint lane, uint g, uint t,
+                                          KeyWords key_words, ValueWords value_words, Finish finish) {
+    float s[8][4];
+    #pragma unroll
+    for (uint jh = 0; jh < 2; ++jh) {
+        uint4 kw[4];
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) {
+            kw[j] = key_words(8 * (4 * jh + j) + g);
+            s[4 * jh + j][0] = s[4 * jh + j][1] = s[4 * jh + j][2] = s[4 * jh + j][3] = 0.f;
+        }
+        #pragma unroll
+        for (uint k = 0; k < 8; ++k) {
+            const uint4 q = qs[k][lane];
+            const uint shift = (k & 1u) * 8u;
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                const uint32_t w = (k >> 1) == 0 ? kw[j].x : (k >> 1) == 1 ? kw[j].y : (k >> 1) == 2 ? kw[j].z : kw[j].w;
+                float (&c)[4] = s[4 * jh + j];
+                ink_cuda_mma::mma_f16_m16n8k16(q.x, q.y, q.z, q.w,
+                    code_pair(w, shift), code_pair(w, shift + 4u), c[0], c[1], c[2], c[3]);
+            }
+        }
+    }
+    float vs[8][2];
+    finish(s, vs);
+    uint32_t p[8][2];
+    #pragma unroll
+    for (uint r = 0; r < 2; ++r) {
+        float high = st.m[r];
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) high = fmaxf(high, fmaxf(s[j][2 * r], s[j][2 * r + 1]));
+        high = fmaxf(high, __shfl_xor_sync(0xffffffffu, high, 1));
+        high = fmaxf(high, __shfl_xor_sync(0xffffffffu, high, 2));
+        // Nothing seen yet: every p is 0 and the state stays empty.
+        const float base = high == -INFINITY ? 0.f : high;
+        const float rescale = exp2f((st.m[r] - base) * Log2e);
+        float sum = 0.f;
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) {
+            const float p0 = exp2f((s[j][2 * r] - base) * Log2e);
+            const float p1 = exp2f((s[j][2 * r + 1] - base) * Log2e);
+            sum += p0;
+            sum += p1;
+            p[j][r] = pack_f16(p0 * vs[j][0], p1 * vs[j][1]);
+        }
+        st.z[r] = st.z[r] * rescale + sum;
+        #pragma unroll
+        for (uint d = 0; d < 16; ++d) {
+            st.o[d][2 * r] *= rescale;
+            st.o[d][2 * r + 1] *= rescale;
+        }
+        st.m[r] = high;
+    }
+    #pragma unroll
+    for (uint u = 0; u < 4; ++u) {
+        const uint k0 = 16 * u + 2 * t;
+        const uint2 v0 = value_words(k0), v1 = value_words(k0 + 1);
+        const uint2 v2 = value_words(k0 + 8), v3 = value_words(k0 + 9);
+        #pragma unroll
+        for (uint part = 0; part < 2; ++part) {
+            const uint32_t a0 = part ? v0.y : v0.x, a1 = part ? v1.y : v1.x;
+            const uint32_t a2 = part ? v2.y : v2.x, a3 = part ? v3.y : v3.x;
+            #pragma unroll
+            for (uint b = 0; b < 4; ++b) {
+                // Byte b of the first key row in byte 0, of the second in byte 2.
+                const uint sel = b | (b << 4) | ((b + 4) << 8) | ((b + 4) << 12);
+                const uint32_t low = __byte_perm(a0, a1, sel), high = __byte_perm(a2, a3, sel);
+                #pragma unroll
+                for (uint n = 0; n < 2; ++n) {
+                    const uint d = part * 8 + b * 2 + n;
+                    ink_cuda_mma::mma_f16_m16n8k16(p[2 * u][0], p[2 * u][1], p[2 * u + 1][0], p[2 * u + 1][1],
+                        code_pair(low, 4 * n), code_pair(high, 4 * n),
+                        st.o[d][0], st.o[d][1], st.o[d][2], st.o[d][3]);
+                }
+            }
+        }
+    }
+}
+
+// The relative bias (plus the last-key bias) of one warp's 32-key half tile as a table
+// bias[r][r - k + 31]: column c is distance `first + c` for every row, so the table is
+// rel(16 x 16) times relbias rows, one tensor-core product with split FP16 operands.
+__device__ __forceinline__ void bias_table(float (*table)[BiasStride], const Smem &sm,
+                                           const float *relb, int first, float lastbias,
+                                           uint g, uint t) {
+    uint32_t ah[4], al[4];
+    split_f16(make_float2(sm.rel[g][2 * t], sm.rel[g][2 * t + 1]), ah[0], al[0]);
+    split_f16(make_float2(sm.rel[g + 8][2 * t], sm.rel[g + 8][2 * t + 1]), ah[1], al[1]);
+    split_f16(make_float2(sm.rel[g][2 * t + 8], sm.rel[g][2 * t + 9]), ah[2], al[2]);
+    split_f16(make_float2(sm.rel[g + 8][2 * t + 8], sm.rel[g + 8][2 * t + 9]), ah[3], al[3]);
+    #pragma unroll
+    for (uint n = 0; n < BiasCols / 8; ++n) {
+        const int dist = first + int(8 * n + g);
+        float2 lo = make_float2(0.f, 0.f), hi = lo;
+        if (dist >= 0 && dist < int(EXT)) {
+            const float *row = relb + size_t(dist) * NREL;
+            lo = *reinterpret_cast<const float2 *>(row + 2 * t);
+            hi = *reinterpret_cast<const float2 *>(row + 2 * t + 8);
+        }
+        uint32_t bh0, bl0, bh1, bl1;
+        split_f16(lo, bh0, bl0);
+        split_f16(hi, bh1, bl1);
+        float c[4] = {0.f, 0.f, 0.f, 0.f};
+        ink_cuda_mma::mma_f16_m16n8k16(ah[0], ah[1], ah[2], ah[3], bh0, bh1, c[0], c[1], c[2], c[3]);
+        ink_cuda_mma::mma_f16_m16n8k16(ah[0], ah[1], ah[2], ah[3], bl0, bl1, c[0], c[1], c[2], c[3]);
+        ink_cuda_mma::mma_f16_m16n8k16(al[0], al[1], al[2], al[3], bh0, bh1, c[0], c[1], c[2], c[3]);
+        #pragma unroll
+        for (uint i = 0; i < 2; ++i) {
+            const uint col = 8 * n + 2 * t + i;
+            const float last = first + int(col) == 0 ? lastbias : 0.f;
+            table[g][col] = c[i] + last;
+            table[g + 8][col] = c[2 + i] + last;
+        }
+    }
+}
+
+__device__ __forceinline__ void fold_pages_tc(const FoldArgs &f, const uchar *PB, float *A, Smem &sm) {
+    const auto &s = f.sparse;
+    const auto &a = s.base;
+    const auto &c = a.chunk;
+    const auto &d = c.attn;
+    const uint group = blockIdx.x, kv_head = blockIdx.y, head = kv_head * 3 + blockIdx.z;
+    const uint tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+    const uint g = lane >> 2, t = lane & 3u;
+    const uint row0 = group * Rows;
+    const uint valid = min(Rows, c.tokens - row0);
+    const uint pos_lo = d.pos + row0, pos_hi = pos_lo + valid - 1u;
+    const bool ragged = valid < Rows;
+
+    for (uint i = tid; i < Rows * NREL; i += blockDim.x) {
+        const uint r = i / NREL;
+        sm.rel[r][i % NREL] = r < valid ? c.arena(A, row0 + r)[d.r_off + head * NREL + i % NREL] : 0.f;
+    }
+    if (tid < Rows) sm.sink[tid] = tid < valid ? c.arena(A, row0 + tid)[d.sink_off + head] : 0.f;
+
+    // Q fragments: warp w writes k-steps 2w and 2w + 1. Lane (g, t) holds rows g and g + 8,
+    // dims 32t + i with i = 8(k / 2) + 2(k % 2) + {0, 4} (a0, a1) and + {1, 5} (a2, a3).
+    #pragma unroll
+    for (uint kk = 0; kk < 2; ++kk) {
+        const uint k = 2 * warp + kk, i = 32 * t + 8 * (k >> 1) + 2 * (k & 1u);
+        float q[2][6];
+        #pragma unroll
+        for (uint r = 0; r < 2; ++r) {
+            const uint row = g + 8 * r;
+            const float *src = c.arena(A, row0 + min(row, valid - 1u)) + d.q_off + head * HD + i;
+            #pragma unroll
+            for (uint e = 0; e < 6; ++e) q[r][e] = row < valid ? src[e] : 0.f;
+        }
+        sm.q[k][lane] = make_uint4(pack_f16(q[0][0], q[0][4]), pack_f16(q[1][0], q[1][4]),
+                                   pack_f16(q[0][1], q[0][5]), pack_f16(q[1][1], q[1][5]));
+    }
+    __syncthreads();
+
+    const bool row_ok[2] = {g < valid, g + 8 < valid};
+    const uint row_pos[2] = {pos_lo + g, pos_lo + g + 8};
+    const float sink[2] = {sm.sink[g], sm.sink[g + 8]};
+    const auto *relb = reinterpret_cast<const float *>(PB + d.relbias_w);
+    const auto *tables = reinterpret_cast<const uint64_t *>(f.table.value());
+    const uint first = f.begin;
+    const uint last = min(f.end, pos_hi / page_rows + 1u);
+    const uint *mask = s.style != 0 && s.top != 0 && s.top < s.far ? mask_for(s, group, kv_head) : nullptr;
+    const auto exact = [&](uint page) {
+        const bool far = s.style != 0 && page < s.far;
+        return !far || s.top >= s.far || (mask && ((mask[page / 32] >> (page % 32)) & 1u));
+    };
+
+    State st;
+    #pragma unroll
+    for (uint i = 0; i < 16; ++i) st.o[i][0] = st.o[i][1] = st.o[i][2] = st.o[i][3] = 0.f;
+    st.m[0] = st.m[1] = -INFINITY;
+    st.z[0] = st.z[1] = 0.f;
+    uint item = 0;
+
+    // Exact pages, two items each.
+    for (uint base = first; base < last; base += 32) {
+        const uint page = base + lane;
+        uint bits = __ballot_sync(0xffffffffu, page < last && exact(page));
+        while (bits) {
+            const uint pg = base + __ffs(bits) - 1u;
+            bits &= bits - 1u;
+            for (uint half = 0; half < 2; ++half, ++item) {
+                const uint start = pg * page_rows + half * Keys;
+                if (item % Warps != warp || start > pos_hi) continue;
+                const uint entry = f.head_table ? (pg - f.begin) * NKV + kv_head : pg - f.begin;
+                const auto *words = reinterpret_cast<const uint32_t *>(tables[entry]);
+                const uint at = kv_head * page_rows + half * Keys;
+                const uint32_t *keys = words + size_t(at) * 16;
+                const uint32_t *values = words + size_t(NKV * page_rows + at) * 16;
+                const auto *scale = reinterpret_cast<const ink_f16 *>(words + 32 * NKV * page_rows);
+                const ink_f16 *kscale = scale + at, *vscale = scale + NKV * page_rows + at;
+                const bool masked = ragged || start + Keys - 1u > pos_lo;
+                const bool relative = pos_lo < start + Keys - 1u + EXT;
+                fold_tile(sm.q, st, lane, g, t,
+                    [&](uint k) { return *reinterpret_cast<const uint4 *>(keys + k * 16 + 4 * t); },
+                    [&](uint k) { return *reinterpret_cast<const uint2 *>(values + k * 16 + 2 * g); },
+                    [&](float (&x)[8][4], float (&vs)[8][2]) {
+                        #pragma unroll
+                        for (uint hf = 0; hf < 2; ++hf) {
+                            float (*table)[BiasStride] = sm.bias[warp];
+                            if (relative) {
+                                __syncwarp();
+                                bias_table(table, sm, relb, int(pos_lo) - int(start + 32 * hf) - 31,
+                                           d.lastbias, g, t);
+                                __syncwarp();
+                            }
+                            #pragma unroll
+                            for (uint jj = 0; jj < 4; ++jj) {
+                                const uint j = 4 * hf + jj, k = 8 * j + 2 * t;
+                                const float2 ks = __half22float2(*reinterpret_cast<const half2 *>(kscale + k));
+                                const float2 sv = __half22float2(*reinterpret_cast<const half2 *>(vscale + k));
+                                #pragma unroll
+                                for (uint e = 0; e < 2; ++e) {
+                                    const uint key = start + k + e;
+                                    vs[j][e] = key <= pos_hi ? (e ? sv.y : sv.x) : 0.f;
+                                    #pragma unroll
+                                    for (uint r = 0; r < 2; ++r) {
+                                        float logit = x[j][2 * r + e] * (e ? ks.y : ks.x);
+                                        if (relative) logit += table[g + 8 * r][g + 8 * r + 31 - 8 * jj - 2 * t - e];
+                                        logit -= sink[r];
+                                        const bool ok = row_ok[r] && key <= row_pos[r];
+                                        x[j][2 * r + e] = masked && !ok ? -INFINITY : logit;
+                                    }
+                                }
+                            }
+                        }
+                    });
+            }
+        }
+    }
+
+    // Centroids of the unselected far pages, 64 pseudo-keys per item.
+    if (s.style == 1 && s.top < s.far) {
+        const auto *summary = reinterpret_cast<const sp::Wht2 *>(s.summary.value());
+        uint *list = sm.cent[warp];
+        const uint end = min(last, s.far);
+        const auto fold_centroids = [&](uint count) {
+            fold_tile(sm.q, st, lane, g, t,
+                [&](uint k) {
+                    const auto &e = summary[list[k < count ? k : 0] * NKV + kv_head];
+                    return *reinterpret_cast<const uint4 *>(e.k_mean4 + 4 * t);
+                },
+                [&](uint k) {
+                    const auto &e = summary[list[k < count ? k : 0] * NKV + kv_head];
+                    return *reinterpret_cast<const uint2 *>(e.v_mean4 + 2 * g);
+                },
+                [&](float (&x)[8][4], float (&vs)[8][2]) {
+                    #pragma unroll
+                    for (uint j = 0; j < 8; ++j) {
+                        #pragma unroll
+                        for (uint e = 0; e < 2; ++e) {
+                            const uint k = 8 * j + 2 * t + e;
+                            const bool ok = k < count;
+                            const auto &sum = summary[list[ok ? k : 0] * NKV + kv_head];
+                            const float2 sc = __half22float2(*reinterpret_cast<const half2 *>(&sum.sc_kmean));
+                            const float mass = sum.count == page_rows ? 4.85203026f : logf(float(sum.count));
+                            vs[j][e] = ok ? sc.y : 0.f;
+                            #pragma unroll
+                            for (uint r = 0; r < 2; ++r) {
+                                const float logit = x[j][2 * r + e] * sc.x + mass - sink[r];
+                                x[j][2 * r + e] = ok && row_ok[r] ? logit : -INFINITY;
+                            }
+                        }
+                    }
+                });
+        };
+        uint fill = 0;
+        for (uint base = first; base < end; base += 32) {
+            const uint page = base + lane;
+            const bool cent = page < end && !exact(page);
+            const uint bits = __ballot_sync(0xffffffffu, cent);
+            const uint at = fill + __popc(bits & ((1u << lane) - 1u));
+            if (cent && at < Keys && item % Warps == warp) list[at] = page;
+            fill += __popc(bits);
+            if (fill >= Keys) {
+                __syncwarp();
+                if (item % Warps == warp) fold_centroids(Keys);
+                ++item;
+                fill -= Keys;
+                __syncwarp();
+                if (cent && at >= Keys && item % Warps == warp) list[at - Keys] = page;
+            }
+        }
+        if (fill > 0) {
+            __syncwarp();
+            if (item % Warps == warp) fold_centroids(fill);
+        }
+    }
+
+    #pragma unroll
+    for (uint r = 0; r < 2; ++r) {
+        st.z[r] += __shfl_xor_sync(0xffffffffu, st.z[r], 1);
+        st.z[r] += __shfl_xor_sync(0xffffffffu, st.z[r], 2);
+    }
+    // The merge buffer shares memory with the bias tables.
+    __syncthreads();
+    const auto put = [&]() {
+        #pragma unroll
+        for (uint r = 0; r < 2; ++r) {
+            const uint row = g + 8 * r;
+            if (t == 0) { sm.merge.m[row] = st.m[r]; sm.merge.z[row] = st.z[r]; }
+            #pragma unroll
+            for (uint i = 0; i < 16; ++i) {
+                sm.merge.o[row][32 * t + i] = st.o[i][2 * r];
+                sm.merge.o[row][32 * t + 16 + i] = st.o[i][2 * r + 1];
+            }
+        }
+    };
+    for (uint w = Warps - 1; w > 0; --w) {
+        if (warp == w) put();
+        __syncthreads();
+        if (warp == w - 1) {
+            #pragma unroll
+            for (uint r = 0; r < 2; ++r) {
+                const uint row = g + 8 * r;
+                const float mb = sm.merge.m[row], zb = sm.merge.z[row];
+                const float high = fmaxf(st.m[r], mb);
+                const float wa = st.z[r] > 0.f ? expf(st.m[r] - high) : 0.f;
+                const float wb = zb > 0.f ? expf(mb - high) : 0.f;
+                st.m[r] = high;
+                st.z[r] = st.z[r] * wa + zb * wb;
+                #pragma unroll
+                for (uint i = 0; i < 16; ++i) {
+                    st.o[i][2 * r] = st.o[i][2 * r] * wa + sm.merge.o[row][32 * t + i] * wb;
+                    st.o[i][2 * r + 1] = st.o[i][2 * r + 1] * wa + sm.merge.o[row][32 * t + 16 + i] * wb;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (warp == 0) put();
+    __syncthreads();
+    for (uint r = 0; r < valid; ++r) {
+        resolve_range(c.arena(A, row0 + r), f, head, tid, sm.merge.m[r], sm.merge.z[r],
+                      sm.merge.o[r][tid], sm.scratch);
+    }
+}
+} // namespace fold_tc
+#endif
+
 } // namespace
 
 INK_KERNEL(k_wht_fold_pages) {
@@ -1059,6 +1475,17 @@ INK_KERNEL(k_wht_fold_pages_kv4_kb2) {
     __shared__ float scratch[HD];
     fold_pages<true, sp::subgroup, 2>(arg<FoldArgs>(packed_args), PB, A, tile, scratch);
 }
+
+#if defined(__CUDACC__)
+// Grid (16-row groups, KV heads, 3 query heads), 128 threads; prefill only (`tiles` == 1).
+extern "C" __global__ __launch_bounds__(128, 3) void k_wht_fold_pages_kv4_tc(
+    [[maybe_unused]] const uchar *W, [[maybe_unused]] const uchar *PB,
+    [[maybe_unused]] float *A, [[maybe_unused]] half *KV, [[maybe_unused]] float *CS,
+    [[maybe_unused]] int *toks, INK_PACK_PARAM) {
+    __shared__ fold_tc::Smem sm;
+    fold_tc::fold_pages_tc(arg<FoldArgs>(packed_args), PB, A, sm);
+}
+#endif
 
 INK_KERNEL(k_wht_merge_pages) {
     const auto f = arg<FoldArgs>(packed_args);

@@ -140,6 +140,7 @@ kernels! {
     WhtFoldPagesKv4Independent => "k_wht_fold_pages_kv4_independent",
     WhtFoldPagesKv4Kb1 => "k_wht_fold_pages_kv4_kb1",
     WhtFoldPagesKv4Kb2 => "k_wht_fold_pages_kv4_kb2",
+    WhtFoldPagesKv4Tc => "k_wht_fold_pages_kv4_tc",
     WhtFetchUnion => "k_wht_fetch_union",
     WhtFetchUnionIndependent => "k_wht_fetch_union_independent",
     WhtGatherHeads => "k_wht_gather_heads",
