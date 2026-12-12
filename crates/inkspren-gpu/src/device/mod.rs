@@ -85,6 +85,20 @@ const MODULES: &[(&[u8], &[KernelId])] = &[
             #[cfg(feature = "cuda")]
             KernelId::MvBf161r,
             #[cfg(feature = "cuda")]
+            KernelId::MvIq3XxsLf,
+            #[cfg(feature = "cuda")]
+            KernelId::MvQ6kDp4aPreqLf2,
+            #[cfg(feature = "cuda")]
+            KernelId::MvQ6kDp4aPreqLf3,
+            #[cfg(feature = "cuda")]
+            KernelId::MvQ5kDp4aPreqLf2,
+            #[cfg(feature = "cuda")]
+            KernelId::MvQ5kDp4aPreqLf3,
+            #[cfg(feature = "cuda")]
+            KernelId::MvQ4kDp4aPreqLf2,
+            #[cfg(feature = "cuda")]
+            KernelId::MvQ4kDp4aPreqLf3,
+            #[cfg(feature = "cuda")]
             KernelId::MvIq4XsDp4a,
             #[cfg(feature = "cuda")]
             KernelId::MvIq4XsDp4aPreq,

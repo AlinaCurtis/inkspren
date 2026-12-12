@@ -1417,6 +1417,84 @@ __device__ __forceinline__ void project_down_post(const uint8_t *stack,
     }
 #endif
 }
+
+#if defined(__CUDACC__)
+// Down + post v2 (lever 8 item 4, DECODE_ITEMS.md, 2026-12-12): R output rows per CTA instead
+// of 2. A (slot, group) lane reads its route, expert address and activation group once, then
+// the weights of all R rows before their math. Each group's value (down_group), the per (row,
+// slot) reduction (lane + lane 32, then simd_sum) and routed_fold are the ones
+// project_down_post uses, so every sum and output is bit-identical to it. The tail's conv
+// history and taps (and the residual, unless it aliases the sum) are read at the start.
+template <Down F, uint32_t R>
+__device__ __forceinline__ void project_down_post_rows(const uint8_t *stack,
+    const ExpertAddress *addresses, const float *scales, float *arena, uint32_t routes_off,
+    uint32_t sum_off, const Q8_1 *q, uint32_t *failed, const uint8_t *pb, float *cs,
+    PostOffsets post) {
+    constexpr uint32_t groups = hidden / 32u;
+    static_assert(slots * groups == 288u && width % R == 0u);
+    const float *routes = arena + routes_off;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t slot = tid / groups;
+    const uint32_t grp = tid % groups;
+    const uint32_t row0 = blockIdx.x * R;
+    float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f, residual = 0.0f;
+    float taps[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const bool early_residual = post.residual != sum_off;
+    if (tid < R) {
+        const float *h = cs + post.history + 3u * (row0 + tid);
+        const float *w = reinterpret_cast<const float *>(pb + post.convw) + 4u * (row0 + tid);
+        h0 = h[0]; h1 = h[1]; h2 = h[2];
+        taps[0] = w[0]; taps[1] = w[1]; taps[2] = w[2]; taps[3] = w[3];
+        if (early_residual) residual = arena[post.residual + row0 + tid];
+    }
+    const float id = routes[slot];
+    float s[R];
+    #pragma unroll
+    for (uint32_t r = 0; r < R; ++r) s[r] = invalid();
+    if (valid_route(id)) {
+        const auto expert = uint32_t(id);
+        const auto base = addresses
+            ? as_global_ptr<uint8_t>(addresses[expert].down)
+            : as_global_ptr<uint8_t>(stack + expert * width * down_row_bytes<F>);
+        if (base) {
+            const auto w0 = base + row0 * down_row_bytes<F>;
+            const auto &planes = *reinterpret_cast<const DownQ8Planes *>(q + slot * groups);
+            const Q8_1 qv = load_down_group(planes, grp);
+            #pragma unroll
+            for (uint32_t r = 0; r < R; ++r) s[r] = down_group<F>(w0 + r * down_row_bytes<F>, qv, grp);
+        }
+    }
+    __shared__ float partials[R][slots][groups];
+    __shared__ float values[R][slots];
+    #pragma unroll
+    for (uint32_t r = 0; r < R; ++r) partials[r][slot][grp] = s[r];
+    __syncthreads();
+    const uint32_t warp = tid >> 5, lane = tid & 31u;
+    #pragma unroll 1
+    for (uint32_t i = warp; i < R * slots; i += 288u / 32u) {
+        const uint32_t r = i / slots, sl = i % slots;
+        float a = partials[r][sl][lane];
+        if (lane < groups - 32u) a += partials[r][sl][lane + 32u];
+        a = simd_sum(a);
+        if (lane == 0u) values[r][sl] = a;
+    }
+    __syncthreads();
+    if (tid < R) {
+        const uint32_t row = row0 + tid;
+        float sum;
+        if (!routed_fold<1>(scales, values[tid], routes, sum)) {
+            atomicOr(failed, 1u);
+            sum = invalid();
+        }
+        arena[sum_off + row] = sum;
+        if (!early_residual) residual = arena[post.residual + row];
+        float *h = cs + post.history + 3u * row;
+        const float conv = moe_post_conv(taps, h0, h1, h2, sum);
+        h[0] = h1; h[1] = h2; h[2] = sum;
+        arena[post.out + row] = moe_post_output(residual, sum, conv);
+    }
+}
+#endif
 } // namespace
 
 extern "C" __global__ __launch_bounds__(128) void k_mmvq_quantize_situ(const float *act, Q8_1 *q) {
@@ -1457,6 +1535,24 @@ DOWN_POST(iq4_nl)
 DOWN_POST(nvfp4)
 DOWN_POST(q2_0)
 #undef DOWN_POST
+
+#if defined(__CUDACC__)
+#define DOWN_POST_R(F, R) \
+extern "C" __global__ __launch_bounds__(288) void k_mmvq_down_post_##F##_r##R( \
+    const uint8_t *stack, const ExpertAddress *table, const float *scales, float *arena, \
+    uint32_t routes, uint32_t sum, const Q8_1 *q, uint32_t *failed, const uint8_t *pb, \
+    float *cs, PostOffsets post) { \
+    project_down_post_rows<Down::F, R>(stack, table, scales, arena, routes, sum, q, failed, pb, \
+                                       cs, post); \
+}
+#define DOWN_POST_RS(F) DOWN_POST_R(F, 4) DOWN_POST_R(F, 6) DOWN_POST_R(F, 8) DOWN_POST_R(F, 12) \
+    DOWN_POST_R(F, 16)
+DOWN_POST_RS(iq4_nl)
+DOWN_POST_RS(nvfp4)
+DOWN_POST_RS(q2_0)
+#undef DOWN_POST_RS
+#undef DOWN_POST_R
+#endif
 
 namespace {
 template <Down F, uint32_t TileW>

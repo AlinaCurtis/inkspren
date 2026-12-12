@@ -274,6 +274,36 @@ __device__ void mv_epilogue(const Seg &S, uint row, float y, float *A, float *CS
     A[S.out_off + row] = o;
 }
 
+// mv_epilogue in two halves (lever 8 item 7, DECODE_ITEMS.md): the conv history, taps and
+// residual are read before the main loop, so a warp's last DRAM round trip is not added after its
+// dot product. The arithmetic is mv_epilogue's, so the results are bit-identical. Each row's
+// operands are read and written by the one lane that stores the row, as before.
+struct MvEpi { float h0, h1, h2, w0, w1, w2, w3, res; };
+
+__device__ __forceinline__ MvEpi mv_epilogue_load(const Seg &S, uint row, const float *A,
+                                                  const float *CS, const uchar *PB) {
+    MvEpi e = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (S.epi != 0) {
+        const float *h = CS + S.cs_off + row * 3;
+        const float *w = (const float *) (PB + S.convw_off) + row * 4;
+        e.h0 = h[0]; e.h1 = h[1]; e.h2 = h[2];
+        e.w0 = w[0]; e.w1 = w[1]; e.w2 = w[2]; e.w3 = w[3];
+        if (S.res_off >= 0) e.res = A[S.res_off + row];
+    }
+    return e;
+}
+
+__device__ __forceinline__ void mv_epilogue_store(const Seg &S, uint row, float y, const MvEpi &e,
+                                                  float *A, float *CS) {
+    if (S.epi == 0) { A[S.out_off + row] = y; return; }
+    float *h = CS + S.cs_off + row * 3;
+    const float conv = e.w0 * e.h0 + e.w1 * e.h1 + e.w2 * e.h2 + e.w3 * y;
+    h[0] = e.h1; h[1] = e.h2; h[2] = y;
+    float o = (y + conv) * 0.4472135954999579f;  // 1/sqrt(5)
+    if (S.res_off >= 0) o += e.res;
+    A[S.out_off + row] = o;
+}
+
 struct SelectedMv {
     Seg seg;
     uint tstride;
@@ -315,14 +345,25 @@ __device__ __forceinline__ SelectedMv select_mv_seg(const ArgPack &pack, uint tg
         ink_memcpy(&tokens, pack.bytes + offsetof(MvQ8Args, tokens), sizeof(uint));
     }
     uint si = 0;
-    #pragma unroll
-    for (uint i = 1; i < 12u; ++i) {
-        if (i < nseg) {
-            uint tg_start;
-            ink_memcpy(&tg_start,
-                       pack.bytes + offsetof(MvArgs, seg) + i * sizeof(Seg) + offsetof(Seg, tg_start),
-                       sizeof(uint));
-            if (tg >= tg_start) si = i;
+    uint starts[6];
+    ink_memcpy(starts, pack.bytes + offsetof(MvArgs, seg_starts), sizeof(starts));
+    if ((starts[0] & 0xFFFFu) == 0u) {
+        // The u16 table next to nseg: one constant line (lever 8 item 7, DECODE_ITEMS.md).
+        #pragma unroll
+        for (uint i = 1; i < 12u; ++i) {
+            const uint tg_start = (starts[i / 2] >> (16 * (i % 2))) & 0xFFFFu;
+            if (i < nseg && tg >= tg_start) si = i;
+        }
+    } else {
+        #pragma unroll
+        for (uint i = 1; i < 12u; ++i) {
+            if (i < nseg) {
+                uint tg_start;
+                ink_memcpy(&tg_start,
+                           pack.bytes + offsetof(MvArgs, seg) + i * sizeof(Seg) + offsetof(Seg, tg_start),
+                           sizeof(uint));
+                if (tg >= tg_start) si = i;
+            }
         }
     }
     return {load_mv_seg_by_idx(pack, si), tstride, tokens};
@@ -375,6 +416,87 @@ INK_KERNEL(k_mv) {
     mv(sel.seg, W, PB, A, CS, quant_tiles);
 }
 
+#if defined(__CUDACC__)
+// IQ3_XXS decode matvec (lever 8 item 6, DECODE_ITEMS.md, 2026-12-12). k_mv's IQ3_XXS path reads
+// x as eight strided scalar loads per lane, block and row, and walks a row's blocks one at a time.
+// Here a warp loads the weights of every block of both its rows first, reads x as two float4 per
+// block for both rows, and reads the epilogue's operands up front. Rows, lanes, the octet decode
+// (unpack + iq3_xxs_octet) and each row's fmaf order over blocks and weights are those of
+// mv/dot_lowbit/lowbit_rhs, so the outputs are bit-identical to k_mv. K <= 256 * IQ3_LF_NB.
+constexpr uint IQ3_LF_NB = 12u;
+
+extern "C" __global__ __launch_bounds__(128) void k_mv_iq3_xxs_lf(
+    [[maybe_unused]] const uchar *W, [[maybe_unused]] const uchar *PB,
+    [[maybe_unused]] float *A, [[maybe_unused]] half *KV, [[maybe_unused]] float *CS,
+    [[maybe_unused]] int *toks, INK_PACK_PARAM
+) {
+    __shared__ uint32_t iq3_lut[256];
+    iq3_lut[threadIdx.x] = ink_routed_gu::grid_iq3_xxs[threadIdx.x];
+    iq3_lut[threadIdx.x + 128u] = ink_routed_gu::grid_iq3_xxs[threadIdx.x + 128u];
+    __syncthreads();
+    const auto sel = select_mv_seg<false>(packed_args, blockIdx.x);
+    const Seg &S = sel.seg;
+    const uint tg = blockIdx.x, sg = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint row0 = (tg - S.tg_start) * MV_ROWS + sg * MV_NR;
+    if (row0 >= S.nrows) return;
+    const ulong wbase = ulong(S.w_hi) << 32 | S.w_lo;
+    const uchar *base = S.weight_src == 1 ? PB : W;
+    const uint nb = S.K / QK_K;
+    const uint group = lane / 4u, within = lane % 4u;
+    uint32_t d16[MV_NR][IQ3_LF_NB], index[MV_NR][IQ3_LF_NB], meta[MV_NR][IQ3_LF_NB];
+    #pragma unroll
+    for (int rr = 0; rr < MV_NR; rr++) {
+        const uchar *row = base + wbase + (ulong) min(row0 + rr, S.nrows - 1) * S.row_bytes;
+        #pragma unroll
+        for (uint b = 0; b < IQ3_LF_NB; ++b) {
+            if (b < nb) {
+                const uchar *raw = row + b * sizeof(block_iq3_xxs);
+                d16[rr][b] = ink_routed_gu::le16(raw);
+                index[rr][b] = ink_routed_gu::le16(raw + 2 + 2 * lane);
+                meta[rr][b] = ink_routed_gu::le32(raw + 66 + group * 4);
+            }
+        }
+    }
+    MvEpi epi[MV_NR] = {};
+    #pragma unroll
+    for (int rr = 0; rr < MV_NR; rr++) {
+        if (lane == 0 && row0 + rr < S.nrows) epi[rr] = mv_epilogue_load(S, row0 + rr, A, CS, PB);
+    }
+    // x as two float4 per lane and block, shared by both rows: k_mv reads it as eight strided
+    // scalars per row, which made it L1-bound (ncu: 85 % excessive sectors). Each row still
+    // accumulates over blocks in order and over a block's eight weights in order.
+    const float *x = A + S.in_off;
+    float acc[MV_NR] = {};
+    #pragma unroll
+    for (uint b = 0; b < IQ3_LF_NB; ++b) {
+        if (b < nb) {
+            const float4 x0 = *reinterpret_cast<const float4 *>(x + b * QK_K + lane * 8);
+            const float4 x1 = *reinterpret_cast<const float4 *>(x + b * QK_K + lane * 8 + 4);
+            const float v[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+            #pragma unroll
+            for (int rr = 0; rr < MV_NR; rr++) {
+                const float d = __half2float(__ushort_as_half(uint16_t(d16[rr][b])));
+                const uint32_t m = meta[rr][b], g = index[rr][b];
+                const ink_quant::Iq3Octet q = {
+                    iq3_lut[g & 255], iq3_lut[g >> 8],
+                    ink_routed_gu::signed_octet_mask((m >> (7 * within)) & 127),
+                    ink_routed_gu::scale<ink_routed_gu::Format::iq3_xxs>(d, 1 + 2 * (m >> 28))};
+                #pragma unroll
+                for (uint i = 0; i < 8; ++i) {
+                    const float w = q.scale * ink_quant::iq3_xxs_level(q, i);
+                    acc[rr] = fmaf(w, v[i], acc[rr]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int rr = 0; rr < MV_NR; rr++) {
+        const float y = simd_sum(acc[rr]);
+        if (lane == 0 && row0 + rr < S.nrows) mv_epilogue_store(S, row0 + rr, y, epi[rr], A, CS);
+    }
+}
+#endif
+
 // Controlled B1 FFN only. Each router CTA independently normalizes the
 // controller vector; CTA 0 also publishes it for the later expert consumer.
 INK_KERNEL(k_ffn_norm_router) {
@@ -413,35 +535,6 @@ INK_KERNEL(k_mv_ffn_ctrl) {
 namespace {
 
 constexpr uint MV_DP4A_TILE_NB = 144u; // 144 * 32 = 4608 elements (fits K=2304 & K=3072 in 1 tile)
-
-// Quantize 4 floats per thread across an 8-thread subwarp (32 elements per group).
-template <bool NeedSum = false>
-__device__ __forceinline__ void quantize_x_subwarp(
-    const float4 v, uint32_t &out_packed, float &out_d, float &out_sum
-) {
-    uint32_t bad = !(isfinite(v.x) && isfinite(v.y) && isfinite(v.z) && isfinite(v.w));
-    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-    float sum = NeedSum ? ((v.x + v.y) + (v.z + v.w)) : 0.0f;
-    #pragma unroll
-    for (int offset = 4; offset != 0; offset >>= 1) {
-        amax = fmaxf(amax, ink_subwarp_xor<8>(amax, offset));
-        bad |= ink_subwarp_xor<8>(bad, offset);
-        if constexpr (NeedSum) sum += ink_subwarp_xor<8>(sum, offset);
-    }
-    out_d = bad ? __int_as_float(0x7fc00000) : (amax * (1.0f / 127.0f));
-    out_sum = sum;
-    out_packed = 0u;
-    if (!bad && amax > 0.0f) {
-        const float inv = 127.0f / amax;
-        const bool normal_inv = isfinite(inv);
-        auto q_byte = [&](float val) -> uint32_t {
-            const float scaled = normal_inv ? (val * inv) : ((val / amax) * 127.0f);
-            const int q = min(127, max(-127, __float2int_rn(scaled)));
-            return uint32_t(uint8_t(int8_t(q)));
-        };
-        out_packed = q_byte(v.x) | (q_byte(v.y) << 8) | (q_byte(v.z) << 16) | (q_byte(v.w) << 24);
-    }
-}
 
 // Quantize `tile_nb` 32-element x groups into padded shared memory [group][part]
 // so warp __dp4a reads have zero shared-memory bank conflicts.
@@ -603,6 +696,8 @@ extern "C" __global__ __launch_bounds__(128) void k_mv_q8_dp4a_preq(
     const uint tg = blockIdx.x, sg = threadIdx.x >> 5, lane = threadIdx.x & 31u;
     const uint row = (tg - S.tg_start) * MV_NSG + sg;
     if (row >= S.nrows) return;
+    MvEpi epi = {};
+    if (lane == 0u) epi = mv_epilogue_load(S, row, A, CS, PB);
     const uchar *base = (S.weight_src == 1 ? PB : W) + ((ulong(S.w_hi) << 32) | S.w_lo);
     const uchar *wp = base + ulong(row) * S.row_bytes;
     const uint nb = S.K / QK8_0;
@@ -622,7 +717,7 @@ extern "C" __global__ __launch_bounds__(128) void k_mv_q8_dp4a_preq(
         }
     }
     const float y = simd_sum(sumf);
-    if (lane == 0u) mv_epilogue(S, row, y, A, CS, PB);
+    if (lane == 0u) mv_epilogue_store(S, row, y, epi, A, CS);
 }
 
 extern "C" __global__ __launch_bounds__(128) void k_mv_q8_dp4a_preq_1r(
@@ -634,6 +729,8 @@ extern "C" __global__ __launch_bounds__(128) void k_mv_q8_dp4a_preq_1r(
     const Seg &S = sel.seg;
     const uint row = blockIdx.x - S.tg_start;
     if (row >= S.nrows) return;
+    MvEpi epi = {};
+    if (threadIdx.x == 0u) epi = mv_epilogue_load(S, row, A, CS, PB);
     const uint sg = threadIdx.x >> 5, lane = threadIdx.x & 31u, grp = lane & 3u;
     const uchar *base = (S.weight_src == 1 ? PB : W) + ((ulong(S.w_hi) << 32) | S.w_lo);
     const uchar *wp = base + ulong(row) * S.row_bytes;
@@ -656,7 +753,7 @@ extern "C" __global__ __launch_bounds__(128) void k_mv_q8_dp4a_preq_1r(
     const float y = simd_sum(sumf);
     if (lane == 0u) sh[sg] = y;
     __syncthreads();
-    if (threadIdx.x == 0u) mv_epilogue(S, row, (sh[0] + sh[1]) + (sh[2] + sh[3]), A, CS, PB);
+    if (threadIdx.x == 0u) mv_epilogue_store(S, row, (sh[0] + sh[1]) + (sh[2] + sh[3]), epi, A, CS);
 }
 
 extern "C" __global__ __launch_bounds__(128) void k_mv_bf16_1r(
@@ -668,6 +765,8 @@ extern "C" __global__ __launch_bounds__(128) void k_mv_bf16_1r(
     const Seg &S = sel.seg;
     const uint row = blockIdx.x - S.tg_start;
     if (row >= S.nrows) return;
+    MvEpi epi = {};
+    if (threadIdx.x == 0u) epi = mv_epilogue_load(S, row, A, CS, PB);
     const uchar *wp = (S.weight_src == 1 ? PB : W) + ((ulong(S.w_hi) << 32) | S.w_lo)
                     + ulong(row) * S.row_bytes;
     const float *x = A + S.in_off;
@@ -688,7 +787,7 @@ extern "C" __global__ __launch_bounds__(128) void k_mv_bf16_1r(
     const float y = simd_sum(sumf);
     if (threadIdx.x % 32u == 0u) sh[threadIdx.x >> 5] = y;
     __syncthreads();
-    if (threadIdx.x == 0u) mv_epilogue(S, row, (sh[0] + sh[1]) + (sh[2] + sh[3]), A, CS, PB);
+    if (threadIdx.x == 0u) mv_epilogue_store(S, row, (sh[0] + sh[1]) + (sh[2] + sh[3]), epi, A, CS);
 }
 
 extern "C" __global__ __launch_bounds__(128) void k_ffn_norm_router_dp4a(
@@ -789,17 +888,7 @@ extern "C" __global__ __launch_bounds__(128) void k_quant_x_q8_b1(
     if (g >= nb) return;
     const uint part = threadIdx.x & 7u;
     const float4 v = *reinterpret_cast<const float4 *>(A + S.in_off + g * QK8_0 + part * 4u);
-    uint32_t packed;
-    float d, sum;
-    quantize_x_subwarp<true>(v, packed, d, sum);
-    uint32_t *pq = reinterpret_cast<uint32_t *>(A + S.in2_off);
-    float *pd = reinterpret_cast<float *>(pq + nb * 8u);
-    float *ps = pd + nb;
-    pq[g * 8u + part] = packed;
-    if (part == 0u) {
-        pd[g] = d;
-        ps[g] = sum;
-    }
+    store_preq_group(A, uint(S.in2_off), nb, g, part, v);
 }
 
 extern "C" __global__ __launch_bounds__(128) void k_mv_iq4_xs_dp4a_preq(
@@ -1107,7 +1196,197 @@ __device__ __forceinline__ void mv_qk_k_dp4a_preq(
         if (lane == 0u && row0 + uint(rr) < S.nrows) mv_epilogue(S, row0 + uint(rr), y, A, CS, PB);
     }
 }
+// Loads-first K-quant decode matvecs (lever 8 item 6, DECODE_ITEMS.md, 2026-12-12). The
+// kernels above load a block's weights and then use them, one block at a time, so each block
+// costs a memory round trip per warp. These issue the loads of U blocks (both rows, and their
+// pre-quantized x) before the math of those blocks, which runs in the original order: each row
+// still accumulates over blocks in ascending order with the same expressions, so the outputs are
+// bit-identical. They also read the epilogue's operands up front (mv_epilogue_load).
+template <bool IsQ5, uint U>
+__device__ __forceinline__ void mv_qk_k_dp4a_preq_lf(
+    const uchar *W, const uchar *PB, float *A, float *CS, const ArgPack &packed_args
+) {
+    using Block = std::conditional_t<IsQ5, block_q5_K, block_q4_K>;
+    const auto sel = select_mv_seg<false>(packed_args, blockIdx.x);
+    const Seg &S = sel.seg;
+    const uint tg = blockIdx.x, sg = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const uint row0 = (tg - S.tg_start) * MV_ROWS + sg * MV_NR;
+    if (row0 >= S.nrows) return;
+    MvEpi epi[MV_NR] = {};
+    #pragma unroll
+    for (int rr = 0; rr < MV_NR; ++rr) {
+        if (lane == 0u && row0 + uint(rr) < S.nrows) epi[rr] = mv_epilogue_load(S, row0 + uint(rr), A, CS, PB);
+    }
+    const uchar *base = (S.weight_src == 1 ? PB : W) + ((ulong(S.w_hi) << 32) | S.w_lo);
+    const uchar *wp[MV_NR];
+    #pragma unroll
+    for (int rr = 0; rr < MV_NR; ++rr) {
+        wp[rr] = base + ulong(min(row0 + uint(rr), S.nrows - 1u)) * S.row_bytes;
+    }
+    const uint nb_blocks = S.K / QK_K;
+    const uint nb = nb_blocks * 8u;
+    const uint32_t *pq = reinterpret_cast<const uint32_t *>(A + S.in2_off);
+    const float *pd = reinterpret_cast<const float *>(pq + nb * 8u);
+    const float *ps = pd + nb;
+    const uint lane_g = lane >> 3;
+    const uint group = 2u * lane_g;
+    const uint part = lane & 7u;
+    float sumf[MV_NR] = {};
+    #pragma unroll 1
+    for (uint b0 = 0u; b0 < nb_blocks; b0 += U) {
+        uint4 hdr[U][MV_NR];
+        uint32_t q32[U][MV_NR], h32[U][MV_NR];
+        uint32_t qx_lo[U], qx_hi[U];
+        float xd_lo[U], xd_hi[U], xs_lo[U], xs_hi[U];
+        #pragma unroll
+        for (uint u = 0u; u < U; ++u) {
+            const uint b = b0 + u;
+            if (b < nb_blocks) {
+                const uint g0 = b * 8u + group;
+                const uint g1 = g0 + 1u;
+                qx_lo[u] = pq[g0 * 8u + part];
+                qx_hi[u] = pq[g1 * 8u + part];
+                xd_lo[u] = pd[g0];
+                xd_hi[u] = pd[g1];
+                xs_lo[u] = ps[g0];
+                xs_hi[u] = ps[g1];
+                #pragma unroll
+                for (int rr = 0; rr < MV_NR; ++rr) {
+                    const auto &blk = reinterpret_cast<const Block *>(wp[rr])[b];
+                    hdr[u][rr] = *reinterpret_cast<const uint4 *>(&blk);
+                    q32[u][rr] = *reinterpret_cast<const uint32_t *>(blk.qs + 16u * group + 4u * part);
+                    if constexpr (IsQ5) h32[u][rr] = *reinterpret_cast<const uint32_t *>(blk.qh + 4u * part);
+                }
+            }
+        }
+        #pragma unroll
+        for (uint u = 0u; u < U; ++u) {
+            if (b0 + u < nb_blocks) {
+                #pragma unroll
+                for (int rr = 0; rr < MV_NR; ++rr) {
+                    ink_quant::ScaleMin lo, hi;
+                    ink_quant::qk_header_scales_u4(hdr[u][rr], lane_g, lo, hi);
+                    const uint32_t p32 = q32[u][rr];
+                    uint32_t w_lo = p32 & 0x0F0F0F0Fu;
+                    uint32_t w_hi = (p32 >> 4) & 0x0F0F0F0Fu;
+                    if constexpr (IsQ5) {
+                        const uint32_t qh32 = h32[u][rr];
+                        w_lo |= ((qh32 >> group) & 0x01010101u) << 4;
+                        w_hi |= ((qh32 >> (group + 1u)) & 0x01010101u) << 4;
+                    }
+                    sumf[rr] = fmaf(lo.scale * xd_lo[u], float(ink_dot4_s8(w_lo, qx_lo[u], 0)),
+                                    fmaf(hi.scale * xd_hi[u], float(ink_dot4_s8(w_hi, qx_hi[u], 0)), sumf[rr]));
+                    if (part == 0u) sumf[rr] = fmaf(-lo.min, xs_lo[u], fmaf(-hi.min, xs_hi[u], sumf[rr]));
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int rr = 0; rr < MV_NR; ++rr) {
+        const float y = simd_sum(sumf[rr]);
+        if (lane == 0u && row0 + uint(rr) < S.nrows) mv_epilogue_store(S, row0 + uint(rr), y, epi[rr], A, CS);
+    }
+}
+
+template <uint U>
+__device__ __forceinline__ void mv_q6k_dp4a_preq_lf(
+    const uchar *W, const uchar *PB, float *A, float *CS, const ArgPack &packed_args
+) {
+    const auto sel = select_mv_seg<false>(packed_args, blockIdx.x);
+    const Seg &S = sel.seg;
+    const uint tg = blockIdx.x, sg = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const uint row0 = (tg - S.tg_start) * MV_ROWS + sg * MV_NR;
+    if (row0 >= S.nrows) return;
+    MvEpi epi[MV_NR] = {};
+    #pragma unroll
+    for (int rr = 0; rr < MV_NR; ++rr) {
+        if (lane == 0u && row0 + uint(rr) < S.nrows) epi[rr] = mv_epilogue_load(S, row0 + uint(rr), A, CS, PB);
+    }
+    const uchar *base = (S.weight_src == 1 ? PB : W) + ((ulong(S.w_hi) << 32) | S.w_lo);
+    const uchar *wp[MV_NR];
+    #pragma unroll
+    for (int rr = 0; rr < MV_NR; ++rr) {
+        wp[rr] = base + ulong(min(row0 + uint(rr), S.nrows - 1u)) * S.row_bytes;
+    }
+    const uint nb_blocks = S.K / QK_K;
+    const uint32_t *pq = reinterpret_cast<const uint32_t *>(A + S.in2_off);
+    const float *pd = reinterpret_cast<const float *>(pq + nb_blocks * 64u);
+    const uint ix = lane >> 4;
+    const uint ip = (lane >> 3) & 1u;
+    const uint j = lane & 7u;
+    const uint l0 = 4u * j;
+    const uint is = 8u * ip + (j >> 2);
+    float sumf[MV_NR] = {};
+    auto sub32 = [](uint32_t v) -> uint32_t {
+        return ((v | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+    };
+    #pragma unroll 1
+    for (uint b0 = ix; b0 < nb_blocks; b0 += 2u * U) {
+        uint32_t qx[U][4], ql0[U][MV_NR], ql1[U][MV_NR], qh4[U][MV_NR];
+        float xd[U][4];
+        int8_t sc[U][MV_NR][4];
+        half d[U][MV_NR];
+        #pragma unroll
+        for (uint u = 0u; u < U; ++u) {
+            const uint b = b0 + 2u * u;
+            if (b < nb_blocks) {
+                const uint g_base = b * 8u + 4u * ip;
+                #pragma unroll
+                for (uint k = 0u; k < 4u; ++k) {
+                    qx[u][k] = pq[(g_base + k) * 8u + j];
+                    xd[u][k] = pd[g_base + k];
+                }
+                #pragma unroll
+                for (int rr = 0; rr < MV_NR; ++rr) {
+                    const auto &blk = reinterpret_cast<const block_q6_K *>(wp[rr])[b];
+                    ql0[u][rr] = read_u32_align2(blk.ql + 64u * ip + l0);
+                    ql1[u][rr] = read_u32_align2(blk.ql + 64u * ip + 32u + l0);
+                    qh4[u][rr] = read_u32_align2(blk.qh + 32u * ip + l0);
+                    #pragma unroll
+                    for (uint k = 0u; k < 4u; ++k) sc[u][rr][k] = blk.scales[is + 2u * k];
+                    d[u][rr] = blk.d;
+                }
+            }
+        }
+        #pragma unroll
+        for (uint u = 0u; u < U; ++u) {
+            if (b0 + 2u * u < nb_blocks) {
+                #pragma unroll
+                for (int rr = 0; rr < MV_NR; ++rr) {
+                    const uint32_t w0 = sub32((ql0[u][rr] & 0x0F0F0F0Fu) | ((qh4[u][rr] & 0x03030303u) << 4));
+                    const uint32_t w1 = sub32((ql1[u][rr] & 0x0F0F0F0Fu) | ((qh4[u][rr] & 0x0C0C0C0Cu) << 2));
+                    const uint32_t w2 = sub32(((ql0[u][rr] >> 4) & 0x0F0F0F0Fu) | (qh4[u][rr] & 0x30303030u));
+                    const uint32_t w3 = sub32(((ql1[u][rr] >> 4) & 0x0F0F0F0Fu) | ((qh4[u][rr] >> 2) & 0x30303030u));
+                    const float acc = fmaf(float(sc[u][rr][0]) * xd[u][0], float(ink_dot4_s8(w0, qx[u][0], 0)),
+                                           fmaf(float(sc[u][rr][1]) * xd[u][1], float(ink_dot4_s8(w1, qx[u][1], 0)),
+                                                fmaf(float(sc[u][rr][2]) * xd[u][2], float(ink_dot4_s8(w2, qx[u][2], 0)),
+                                                     float(sc[u][rr][3]) * xd[u][3] * float(ink_dot4_s8(w3, qx[u][3], 0)))));
+                    sumf[rr] = fmaf(__half2float(d[u][rr]), acc, sumf[rr]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int rr = 0; rr < MV_NR; ++rr) {
+        const float y = simd_sum(sumf[rr]);
+        if (lane == 0u && row0 + uint(rr) < S.nrows) mv_epilogue_store(S, row0 + uint(rr), y, epi[rr], A, CS);
+    }
+}
 } // namespace
+
+#define QK_LF(NAME, CALL) \
+extern "C" __global__ __launch_bounds__(128) void NAME( \
+    [[maybe_unused]] const uchar *W, [[maybe_unused]] const uchar *PB, \
+    [[maybe_unused]] float *A, [[maybe_unused]] half *KV, [[maybe_unused]] float *CS, \
+    [[maybe_unused]] int *toks, INK_PACK_PARAM) { CALL(W, PB, A, CS, packed_args); }
+QK_LF(k_mv_q5k_dp4a_preq_lf2, (mv_qk_k_dp4a_preq_lf<true, 2>))
+QK_LF(k_mv_q5k_dp4a_preq_lf3, (mv_qk_k_dp4a_preq_lf<true, 3>))
+QK_LF(k_mv_q4k_dp4a_preq_lf2, (mv_qk_k_dp4a_preq_lf<false, 2>))
+QK_LF(k_mv_q4k_dp4a_preq_lf3, (mv_qk_k_dp4a_preq_lf<false, 3>))
+QK_LF(k_mv_q6k_dp4a_preq_lf2, mv_q6k_dp4a_preq_lf<2>)
+QK_LF(k_mv_q6k_dp4a_preq_lf3, mv_q6k_dp4a_preq_lf<3>)
+#undef QK_LF
+
 
 extern "C" __global__ __launch_bounds__(128) void k_mv_q5k_dp4a_preq(
     [[maybe_unused]] const uchar *W, [[maybe_unused]] const uchar *PB,

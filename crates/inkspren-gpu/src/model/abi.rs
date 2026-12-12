@@ -23,7 +23,11 @@ pub(crate) struct MixJob {
     pub(crate) eps: f32,
     pub(crate) tstride: u32,
     pub(crate) ncopy: [[i32; 3]; 4],
-    pub(crate) ntok: u32,
+    /// The CUDA B1 mix kernels also write output q pre-quantized for the dp4a matvecs
+    /// (k_quant_x_q8_b1's layout) if bit q is set; output q's slot is at arena offset
+    /// `(q8_out & !63) + q * E / 32 * 10` (lever 8 item 5, DECODE_ITEMS.md). Was `ntok`, which
+    /// nothing read; it sits in a parameter line the kernels read anyway.
+    pub(crate) q8_out: u32,
     pub(crate) hcopy: [[i32; 3]; 4],
     pub(crate) hout: [i32; 4],
     pub(crate) hstride: u32,
@@ -93,14 +97,34 @@ const _: () = assert!(std::mem::offset_of!(Seg, weight_src) == 68);
 #[derive(Clone, Copy, Default)]
 pub(crate) struct MvArgs {
     pub(crate) nseg: u32,
-    pub(crate) eps: f32,
-    pub(crate) post: u32,
-    pub(crate) ctr: u32,
-    pub(crate) bias_off: u32,
-    pub(crate) sel_off: u32,
-    pub(crate) wscale: f32,
+    /// Every segment's `tg_start` as 12 little-endian u16, two per word; entry 0 is 0 when the
+    /// table is valid (`MvArgs::set_seg_starts`). Matvec kernels pick their segment from it
+    /// (lever 8 item 7, DECODE_ITEMS.md). The six words once held the dropped fused top-k's
+    /// eps/post/ctr/bias_off/sel_off/wscale, which no kernel read.
+    pub(crate) seg_starts: [u32; 6],
     pub(crate) tstride: u32,
     pub(crate) seg: [Seg; 12],
+}
+
+impl MvArgs {
+    /// Fills `seg_starts` from the segments' `tg_start`. If one does not fit in u16, entry 0 is
+    /// 0xFFFF and the kernels fall back to reading each segment's `tg_start`.
+    pub(crate) fn set_seg_starts(&mut self) {
+        let n = (self.nseg as usize).min(12);
+        let fits = self.seg[..n].iter().all(|s| s.tg_start <= 0xFFFF);
+        let mut starts = [0u16; 12];
+        if fits {
+            for (dst, s) in starts.iter_mut().zip(&self.seg[..n]) {
+                *dst = s.tg_start as u16;
+            }
+            starts[0] = 0;
+        } else {
+            starts[0] = 0xFFFF;
+        }
+        for (i, word) in self.seg_starts.iter_mut().enumerate() {
+            *word = u32::from(starts[2 * i]) | (u32::from(starts[2 * i + 1]) << 16);
+        }
+    }
 }
 
 #[repr(C)]

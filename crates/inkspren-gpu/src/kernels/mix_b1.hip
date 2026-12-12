@@ -1,7 +1,7 @@
 #include "decode_common.h"
 
 struct MixJob { uint nS, nQ; uint s_off[6]; int q_off; uint out_off[4]; int norm_off[4]; float eps; uint tstride;
-                int ncopy[4][3]; uint pad_t; int hcopy[4][3]; int hout[4]; uint hstride, nof32; };
+                int ncopy[4][3]; uint q8_out; int hcopy[4][3]; int hout[4]; uint hstride, nof32; };
 
 static_assert(sizeof(MixJob) == 200);
 
@@ -125,6 +125,7 @@ extern "C" __global__ __launch_bounds__(576) void k_mix_b1_attn(
         for (int q = 0; q < 4; q++) sh2[sg][q] = ssq[q];
     }
     __syncthreads();
+    float4 vals[4] = {};
     #pragma unroll
     for (uint q = 0; q < 4; q++) {
         if (q >= nOut) break;
@@ -140,15 +141,21 @@ extern "C" __global__ __launch_bounds__(576) void k_mix_b1_attn(
             }
         }
         float4 *outp = reinterpret_cast<float4 *>(A + J.out_off[q] + toff);
+        float4 val;
         if (J.norm_off[q] >= 0) {
             const float r = rsqrtf(t / E + J.eps);
             const float4 *wp = reinterpret_cast<const float4 *>(PB + J.norm_off[q]);
             const float4 wv = wp[tid];
-            outp[tid] = make_float4(o[q].x * r * wv.x, o[q].y * r * wv.y, o[q].z * r * wv.z, o[q].w * r * wv.w);
+            val = make_float4(o[q].x * r * wv.x, o[q].y * r * wv.y, o[q].z * r * wv.z, o[q].w * r * wv.w);
         } else {
-            outp[tid] = o[q];
+            val = o[q];
         }
+        outp[tid] = val;
+        vals[q] = val;
     }
+    // The next dp4a matvec's input, pre-quantized here instead of by k_quant_x_q8_b1 (lever 8 item 5).
+    if ((J.q8_out & 15u) != 0u && gridDim.y == 1u)
+        store_preq_outputs(A, J.q8_out, nOut, tid, vals[0], vals[1], vals[2], vals[3]);
 }
 #else
 INK_KERNEL(k_mix_b1_attn) {

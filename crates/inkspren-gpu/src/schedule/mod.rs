@@ -157,6 +157,42 @@ fn cuda_dp4a_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("INK_CUDA_DP4A").is_none_or(|v| v != "0"))
 }
 
+/// CUDA IQ3_XXS decode matvec with all of a warp's weight loads first (`k_mv_iq3_xxs_lf`,
+/// lever 8 item 6, DECODE_ITEMS.md): on unless `INK_IQ3_LF=0`. Both give the same output.
+#[cfg(feature = "cuda")]
+fn iq3_lf_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("INK_IQ3_LF").is_none_or(|v| v != "0"))
+}
+
+/// CUDA B1 mixes write the next dp4a matvec's input pre-quantized as well, so that matvec
+/// needs no `k_quant_x_q8_b1` launch (lever 8 item 5, DECODE_ITEMS.md): on unless
+/// `INK_MIX_Q8=0`. Both give the same output.
+#[cfg(feature = "cuda")]
+fn mix_q8_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("INK_MIX_Q8").is_none_or(|v| v != "0"))
+}
+
+/// Words of one pre-quantized dp4a input of `k` values: 8 packed words, a scale and a sum per 32.
+#[cfg(feature = "cuda")]
+const fn preq_words(k: u32) -> u32 {
+    (k / 32) * 10
+}
+
+/// CUDA K-quant decode matvecs with U blocks' loads first (`k_mv_q{4,5,6}k_dp4a_preq_lf{2,3}`,
+/// lever 8 item 6, DECODE_ITEMS.md): `INK_QK_LF=0|2|3`, default 2 (fastest in-stream,
+/// 2026-12-12). All give the same output.
+#[cfg(feature = "cuda")]
+fn qk_lf() -> u32 {
+    static U: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *U.get_or_init(|| match std::env::var("INK_QK_LF").as_deref() {
+        Ok("0") => 0,
+        Ok("3") => 3,
+        _ => 2,
+    })
+}
+
 /// CUDA K-quant dense prefill with staged activations and 64-token tiles: on unless
 /// `INK_QK_STAGED=0`. Both kernels give the same output.
 fn qk_staged() -> bool {
@@ -237,6 +273,10 @@ pub(super) struct Step<'a> {
     verify_patch_eager: bool,
     prefill: PrefillPolicy,
     ms_strict_width: Option<usize>,
+    /// Inputs the last launch, a CUDA B1 mix, also wrote pre-quantized: (float offset, Q8 slot).
+    /// Only the next launch may use them: `mv_in` takes them, every other launch clears them.
+    #[cfg(feature = "cuda")]
+    prequant: ArrayVec<(u32, u32), 3>,
     #[cfg(any(feature = "rocm", feature = "cuda"))]
     ms_rows: Option<&'a [inkspren_core::multistream::tick::Row]>,
     #[cfg(any(feature = "rocm", feature = "cuda"))]
@@ -292,6 +332,8 @@ impl<'a> Step<'a> {
             verify_patch_eager: false,
             prefill,
             ms_strict_width: None,
+            #[cfg(feature = "cuda")]
+            prequant: ArrayVec::new(),
             #[cfg(any(feature = "rocm", feature = "cuda"))]
             ms_rows: None,
             #[cfg(any(feature = "rocm", feature = "cuda"))]
@@ -1714,6 +1756,8 @@ impl<'a> Step<'a> {
         act_range: Range<usize>,
         shared_mem_bytes: u32,
     ) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        self.prequant.clear();
         let config = LaunchConfig {
             grid_dim: (x as u32, y as u32, z as u32),
             block_dim: (threads, 1, 1),
@@ -1778,7 +1822,6 @@ impl<'a> Step<'a> {
     fn mv_args(&self, segs: &[Seg], tstride: u32, row_tile: u32) -> (MvArgs, usize) {
         let mut args = MvArgs {
             nseg: segs.len() as u32,
-            eps: self.model.eps,
             tstride,
             ..Default::default()
         };
@@ -1790,6 +1833,7 @@ impl<'a> Step<'a> {
             };
             blocks += seg.nrows.div_ceil(row_tile);
         }
+        args.set_seg_starts();
         (args, blocks as usize)
     }
 
@@ -1806,6 +1850,8 @@ impl<'a> Step<'a> {
         tstride: u32,
     ) -> Result<()> {
         #[cfg(feature = "cuda")]
+        let pre = std::mem::take(&mut self.prequant);
+        #[cfg(feature = "cuda")]
         if tokens == 1 && self.prefill.is_fast() && cuda_dp4a_enabled() {
             let mut q8: ArrayVec<Seg, 12> = ArrayVec::new();
             let mut iq4: ArrayVec<Seg, 12> = ArrayVec::new();
@@ -1813,6 +1859,7 @@ impl<'a> Step<'a> {
             let mut q5k: ArrayVec<Seg, 12> = ArrayVec::new();
             let mut q4k: ArrayVec<Seg, 12> = ArrayVec::new();
             let mut bf16: ArrayVec<Seg, 12> = ArrayVec::new();
+            let mut iq3: ArrayVec<Seg, 12> = ArrayVec::new();
             let mut other: ArrayVec<Seg, 12> = ArrayVec::new();
             let mut dp4a_count = 0usize;
             let act_limit = (TOPK * FF) as u32;
@@ -1820,7 +1867,9 @@ impl<'a> Step<'a> {
             let disjoint_act = |off: u32, len: u32| off + len <= self.ar.act || off >= act_end;
             let mut can_preq = true;
             let mut unique_q: ArrayVec<Seg, 12> = ArrayVec::new();
-            let mut q_cursor = 0u32;
+            // Slots the mix filled come first in `act`; this launch's own start after them.
+            let mut q_cursor = pre.len() as u32 * preq_words(E as u32);
+            let mut pre_used = false;
             let mut push_dp4a = |dst: &mut ArrayVec<Seg, 12>, mut s: Seg| {
                 dp4a_count += 1;
                 if can_preq
@@ -1834,6 +1883,11 @@ impl<'a> Step<'a> {
                         .map(|u| u.in2_off)
                     {
                         s.in2_off = slot;
+                    } else if let Some(&(_, slot)) =
+                        pre.iter().find(|&&(src, _)| src == s.in_off && s.k == E as u32)
+                    {
+                        s.in2_off = slot as i32;
+                        pre_used = true;
                     } else {
                         let words = (s.k / 32) * 10;
                         if q_cursor + words <= act_limit {
@@ -1893,12 +1947,22 @@ impl<'a> Step<'a> {
                     && s.row_bytes.is_multiple_of(16)
                 {
                     bf16.push(s);
+                } else if s.wtype == T_IQ3_XXS
+                    && iq3_lf_enabled()
+                    && s.in_off.is_multiple_of(4)
+                    && s.k.is_multiple_of(256)
+                    && s.k / 256 <= 12
+                    && s.w_lo.is_multiple_of(2)
+                    && s.row_bytes.is_multiple_of(2)
+                {
+                    // k_mv's IQ3_XXS math with the loads first (lever 8 item 6).
+                    iq3.push(s);
                 } else {
                     other.push(s);
                 }
             }
-            let use_preq = can_preq && dp4a_count > 0 && !unique_q.is_empty();
-            if use_preq {
+            let use_preq = can_preq && dp4a_count > 0 && (pre_used || !unique_q.is_empty());
+            if use_preq && !unique_q.is_empty() {
                 let (qargs, _) = self.mv_args(&unique_q, tstride, 8);
                 let max_groups = unique_q.iter().map(|s| (s.k / 32) as usize).max().unwrap_or(0);
                 self.go_in(
@@ -1917,14 +1981,12 @@ impl<'a> Step<'a> {
                 } else {
                     (KernelId::MvQ8Dp4aPreq, 4u32)
                 };
-                (
-                    kq,
-                    kt,
-                    KernelId::MvIq4XsDp4aPreq,
-                    KernelId::MvQ6kDp4aPreq,
-                    KernelId::MvQ5kDp4aPreq,
-                    KernelId::MvQ4kDp4aPreq,
-                )
+                let (q6, q5, q4) = match qk_lf() {
+                    2 => (KernelId::MvQ6kDp4aPreqLf2, KernelId::MvQ5kDp4aPreqLf2, KernelId::MvQ4kDp4aPreqLf2),
+                    3 => (KernelId::MvQ6kDp4aPreqLf3, KernelId::MvQ5kDp4aPreqLf3, KernelId::MvQ4kDp4aPreqLf3),
+                    _ => (KernelId::MvQ6kDp4aPreq, KernelId::MvQ5kDp4aPreq, KernelId::MvQ4kDp4aPreq),
+                };
+                (kq, kt, KernelId::MvIq4XsDp4aPreq, q6, q5, q4)
             } else {
                 (
                     KernelId::MvQ8Dp4a,
@@ -1942,6 +2004,7 @@ impl<'a> Step<'a> {
                 (k_q5k, 8, &q5k[..]),
                 (k_q4k, 8, &q4k[..]),
                 (KernelId::MvBf161r, 1, &bf16[..]),
+                (KernelId::MvIq3XxsLf, 8, &iq3[..]),
                 (KernelId::Mv, 8, &other[..]),
             ] {
                 if !group.is_empty() {
@@ -2016,6 +2079,28 @@ impl<'a> Step<'a> {
         job.out_off[..outs.len()].copy_from_slice(outs);
         job.norm_off[..norms.len()].copy_from_slice(norms);
         job
+    }
+
+    /// Asks a decode mix to also write its first `outs` outputs pre-quantized, into the
+    /// `act` slots `mv_in` would quantize them to (lever 8 item 5). Returns what to hand to
+    /// `self.prequant` once the mix is launched; empty when the next matvec quantizes itself.
+    #[cfg(feature = "cuda")]
+    fn mix_prequant(&self, job: &mut MixJob, outs: usize, tokens: usize) -> ArrayVec<(u32, u32), 3> {
+        let mut pre = ArrayVec::new();
+        if tokens == 1
+            && self.generation
+            && self.prefill.is_fast()
+            && cuda_dp4a_enabled()
+            && mix_q8_enabled()
+            && job.tstride == 0
+            && self.ar.act.is_multiple_of(64)
+        {
+            for q in 0..outs.min(3) {
+                job.q8_out |= self.ar.act | (1 << q);
+                pre.push((job.out_off[q], self.ar.act + q as u32 * preq_words(E as u32)));
+            }
+        }
+        pre
     }
 
     /// `jobs` are consecutive controller channels starting at `first`, each reading
@@ -2364,7 +2449,13 @@ impl<'a> Step<'a> {
             };
             let mut ja = self.mix_job(&st, l.attn_res_query, nq, &ar.inp[..nq as usize], &nn);
             ja.tstride = tstride;
+            #[cfg(feature = "cuda")]
+            let pre = self.mix_prequant(&mut ja, if l.swa { 1 } else { nq as usize }, tokens);
             self.mix_rows_with(mix, &[ja], tokens)?;
+            #[cfg(feature = "cuda")]
+            {
+                self.prequant = pre;
+            }
             if l.swa {
                 [ar.inp[0]; 3]
             } else {
@@ -3319,7 +3410,13 @@ impl<'a> Step<'a> {
         if use_ctl {
             jf.ncopy[0][0] = ar.cat[3] as i32;
         }
+        #[cfg(feature = "cuda")]
+        let pre = if use_ctl { ArrayVec::new() } else { self.mix_prequant(&mut jf, 1, tokens) };
         self.mix_rows(&[jf], tokens)?;
+        #[cfg(feature = "cuda")]
+        {
+            self.prequant = pre;
+        }
         if use_ctl {
             let lw = &self.model.loops[ip - LOOP_START];
             let jobs = [CtrlJob {

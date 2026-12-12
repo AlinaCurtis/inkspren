@@ -19,6 +19,8 @@ pub(crate) struct RoutedMmvq {
     down: [Function; 3],
     grouped_down: [Function; 3],
     down_post: [Function; 3],
+    /// Output rows per block of the `down_post` kernels (2 for v1).
+    down_post_rows: usize,
     // GU finishes reading before down replaces the groups on the same stream.
     scratch: Buffer<u32>,
     stream: Arc<Stream>,
@@ -40,6 +42,7 @@ impl RoutedMmvq {
         )?;
         let load = |name: &str| -> Result<Function> { Ok(module.load_function(name)?) };
         let (gu_suffix, gu_rows) = gu_kernel();
+        let (down_suffix, down_post_rows) = down_post_kernel();
         Ok(Self {
             quantize_x: load("k_mmvq_quantize_x")?,
             quantize_x_batch: load("k_mmvq_quantize_x_batch")?,
@@ -58,8 +61,9 @@ impl RoutedMmvq {
                 load(&format!("k_mmvq_grouped_down_{}", f.suffix()))
             })?,
             down_post: load_formats(DownFormat::ALL, |f| {
-                load(&format!("k_mmvq_down_post_{}", f.suffix()))
+                load(&format!("k_mmvq_down_post_{}{down_suffix}", f.suffix()))
             })?,
+            down_post_rows,
             scratch: stream.alloc_zeros(MAX_GROUPED_TOKENS * TOPK * FF / GROUP_COLS * GROUP_WORDS)?,
             stream: stream.clone(),
         })
@@ -165,7 +169,7 @@ impl RoutedMmvq {
                 .arg(&post)
                 .launch(LaunchConfig {
                     #[cfg(feature = "cuda")]
-                    grid_dim: ((E / 2) as u32, 1, 1),
+                    grid_dim: ((E / self.down_post_rows) as u32, 1, 1),
                     #[cfg(not(feature = "cuda"))]
                     grid_dim: (E as u32, 1, 1),
                     #[cfg(feature = "cuda")]
@@ -301,6 +305,35 @@ fn gu_kernel() -> (&'static str, usize) {
         eprintln!("[inkspren] decode gate_up: k_mmvq_gu_*{suffix} (INK_MMVQ_GU={})", name.trim());
     }
     *GU_VARIANTS.iter().find(|(s, _)| *s == suffix).expect("listed variant")
+}
+
+/// The CUDA decode down + post variants, as (kernel suffix, output rows per block); all are
+/// bit-identical. `""` is the 2-row kernel (v1); `"_r<R>"` read R rows per block (lever 8 item 4,
+/// DECODE_ITEMS.md). The default is `_r4` (fastest in-stream, 2026-12-12).
+pub(crate) const DOWN_POST_VARIANTS: [(&str, usize); 6] =
+    [("", 2), ("_r4", 4), ("_r6", 6), ("_r8", 8), ("_r12", 12), ("_r16", 16)];
+
+/// `INK_MMVQ_DOWN=v1|r4|r6|r8|r12|r16` picks the CUDA down + post kernel for A/B runs.
+fn down_post_kernel() -> (&'static str, usize) {
+    if !cfg!(feature = "cuda") {
+        return ("", 1);
+    }
+    let name = std::env::var("INK_MMVQ_DOWN").unwrap_or_default();
+    let suffix = match name.trim() {
+        "" => "_r4",
+        "v1" => "",
+        other => match DOWN_POST_VARIANTS.iter().find(|(s, _)| s.strip_prefix('_') == Some(other)) {
+            Some((s, _)) => *s,
+            None => {
+                eprintln!("[inkspren] INK_MMVQ_DOWN={other:?} is not a down variant; using r4");
+                "_r4"
+            }
+        },
+    };
+    if !name.trim().is_empty() {
+        eprintln!("[inkspren] decode down: k_mmvq_down_post_*{suffix} (INK_MMVQ_DOWN={})", name.trim());
+    }
+    *DOWN_POST_VARIANTS.iter().find(|(s, _)| *s == suffix).expect("listed variant")
 }
 
 fn grid(rows: usize, slots: usize) -> LaunchConfig {
@@ -674,6 +707,139 @@ mod tests {
                 stream.memset_zeros(&mut act)?;
                 launch(name, rows, &mut act)?;
                 check(name, stream.clone_dtoh(&act)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Every CUDA decode down + post variant (`DOWN_POST_VARIANTS`) must match the 2-row v1
+    /// kernel bit for bit: the routed sums, the post outputs, the conv history and the failure
+    /// flag, on random weights for every row, in all three down formats, through the address
+    /// table and the stack, with valid routes and with one invalid route.
+    #[test]
+    #[ignore = "requires an exclusive supported GPU lease"]
+    fn down_post_matches_v1() -> Result<()> {
+        if !cfg!(feature = "cuda") {
+            return Ok(());
+        }
+        let ctx = crate::driver::new_context(crate::driver::device_ordinal()?)?;
+        crate::driver::validate_device(&ctx)?;
+        let stream = ctx.default_stream();
+        let mut op = RoutedMmvq::new(&stream)?;
+        let module = crate::driver::load_module(
+            stream.context(),
+            include_bytes!(concat!(env!("OUT_DIR"), "/routed_mmvq.module")),
+        )?;
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let scales: Vec<f32> = (0..TOPK).map(|id| 0.75 + id as f32 / 16.0).collect();
+        let dev_scales = stream.clone_htod(&scales)?;
+        let scale = dev_scales.device_ptr(&stream).0 as u64;
+        let input: Vec<f32> = (0..TOPK * FF)
+            .map(|_| ((next() % 20001) as f32 - 10000.0) / 4096.0)
+            .collect();
+        let act = stream.clone_htod(&input)?;
+        let taps: Vec<f32> = (0..4 * E).map(|_| ((next() % 2001) as f32 - 1000.0) / 1024.0).collect();
+        let pb = stream.clone_htod(&taps.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<u8>>())?;
+        let history: Vec<f32> = (0..3 * E).map(|_| ((next() % 2001) as f32 - 1000.0) / 512.0).collect();
+        let residual: Vec<f32> = (0..E).map(|_| ((next() % 2001) as f32 - 1000.0) / 256.0).collect();
+        let (sum_off, out_off) = (2 * TOPK + E, 2 * TOPK + 2 * E);
+        let post = PostOffsets {
+            history: 0,
+            convw: 0,
+            residual: (2 * TOPK) as u32,
+            out: out_off as u32,
+        };
+        for (fi, format) in DownFormat::ALL.into_iter().enumerate() {
+            let (block, rb) = match fi {
+                0 => (36usize, 648usize),
+                1 => (18, 648),
+                _ => (18, 324),
+            };
+            let mut data = vec![0u8; TOPK * E * rb];
+            for b in data.chunks_exact_mut(block) {
+                for v in b.iter_mut() {
+                    *v = next() as u8;
+                }
+                if block == 18 {
+                    // A finite block scale, +-2^-10..2^-4.
+                    let bits = (next() as u16 & 0x83ff) | ((5 + (next() % 7) as u16) << 10);
+                    b[..2].copy_from_slice(&bits.to_le_bytes());
+                }
+            }
+            let dev = stream.clone_htod(&data)?;
+            let stack = dev.device_ptr(&stream).0 as u64;
+            let addrs: Vec<u64> = (0..TOPK)
+                .flat_map(|id| [0u64, stack + (id * E * rb) as u64])
+                .collect();
+            let dev_table = stream.clone_htod(&addrs)?;
+            let table = dev_table.device_ptr(&stream).0 as u64;
+            let suffix = format.suffix();
+            for (case, invalid_slot) in [None, Some(3usize)].into_iter().enumerate() {
+                let mut fused = vec![0.0f32; 3 * E + 2 * TOPK];
+                for (i, &id) in ROUTES.iter().enumerate() {
+                    fused[i] = if Some(i) == invalid_slot { -1.0 } else { id as f32 };
+                    fused[TOPK + i] = (i + 1) as f32 / 32.0;
+                }
+                fused[2 * TOPK..2 * TOPK + E].copy_from_slice(&residual);
+                for use_table in [false, true] {
+                    let w = MmvqWeights { stack, table: if use_table { table } else { 0 }, scale };
+                    let mut run = |name: &str, rows: usize| -> Result<(Vec<f32>, Vec<f32>, Vec<u32>)> {
+                        let mut arena = stream.clone_htod(&fused)?;
+                        let mut cs = stream.clone_htod(&history)?;
+                        let mut failed = stream.alloc_zeros::<u32>(1)?;
+                        // quantize_down writes op.scratch, as down_post does before its kernel.
+                        op.quantize_down(&act)?;
+                        let f = module.load_function(&format!("k_mmvq_down_post_{suffix}{name}"))?;
+                        unsafe {
+                            stream
+                                .launch_builder(&f)
+                                .arg(&w.stack)
+                                .arg(&w.table)
+                                .arg(&w.scale)
+                                .arg(&mut arena)
+                                .arg(&0u32)
+                                .arg(&(sum_off as u32))
+                                .arg(&op.scratch)
+                                .arg(&mut failed)
+                                .arg(&pb)
+                                .arg(&mut cs)
+                                .arg(&post)
+                                .launch(LaunchConfig {
+                                    grid_dim: ((E / rows) as u32, 1, 1),
+                                    block_dim: ((TOPK * (FF / GROUP_COLS)) as u32, 1, 1),
+                                    shared_mem_bytes: 0,
+                                })?;
+                        }
+                        Ok((stream.clone_dtoh(&arena)?, stream.clone_dtoh(&cs)?, stream.clone_dtoh(&failed)?))
+                    };
+                    let (ea, ec, ef) = run("", 2)?;
+                    if invalid_slot.is_none() {
+                        assert!(ea[sum_off..].iter().all(|v| v.is_finite()), "{suffix}: v1 not finite");
+                        assert_eq!(ef, [0]);
+                    } else {
+                        assert_eq!(ef, [1], "{suffix}: invalid route not flagged");
+                    }
+                    for (name, rows) in DOWN_POST_VARIANTS {
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let (sa, sc, sf) = run(name, rows)?;
+                        let what = format!("{suffix}{name} case {case} table {use_table}");
+                        if let Some(i) = ea.iter().zip(&sa).position(|(a, b)| a.to_bits() != b.to_bits()) {
+                            panic!("{what}: arena differs at {i}: {} vs v1 {}", sa[i], ea[i]);
+                        }
+                        if let Some(i) = ec.iter().zip(&sc).position(|(a, b)| a.to_bits() != b.to_bits()) {
+                            panic!("{what}: conv history differs at {i}: {} vs v1 {}", sc[i], ec[i]);
+                        }
+                        assert_eq!(sf, ef, "{what}: failure flag");
+                    }
+                }
             }
         }
         Ok(())

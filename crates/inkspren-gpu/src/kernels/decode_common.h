@@ -64,10 +64,12 @@ struct alignas(4) Seg {
 };
 static_assert(sizeof(Seg) == 80 && offsetof(Seg, weight_src) == 68);
 
-// Mirrors abi.rs MvArgs; eps and the post/ctr/bias_off/sel_off/wscale half feed the dropped
-// fused top-k, kept for the Rust layout
+// Mirrors abi.rs MvArgs. seg_starts holds every segment's tg_start as 12 u16 (two per word), so a
+// workgroup finds its segment in one constant line instead of one line per segment (lever 8 item
+// 7, DECODE_ITEMS.md); entry 0 is 0 when the table is valid. These six words held the dropped
+// fused top-k's eps/post/ctr/bias_off/sel_off/wscale, which no kernel read.
 struct alignas(4) MvArgs {
-    uint nseg; float eps; uint post, ctr, bias_off, sel_off; float wscale; uint tstride;
+    uint nseg; uint seg_starts[6]; uint tstride;
     Seg seg[12];
 };
 static_assert(sizeof(MvArgs) == 992);
@@ -207,3 +209,79 @@ __device__ inline float tg_max(float value, float *shared, uint wave, uint lane,
     __syncthreads();
     return simd_max(lane < waves ? shared[lane] : -INFINITY);
 }
+
+#if defined(__CUDACC__)
+// XOR shuffle within 8-lane groups. FullWarp: all 32 lanes are known to be active, so the full mask
+// gives the same values; a computed mask makes ptxas route every shuffle of the kernel, its other
+// reductions included, through a call (seen in the B1 mixes, lever 8 item 5).
+template <bool FullWarp, typename T>
+__device__ __forceinline__ T sub8_xor(T val, int lane_mask) {
+    if constexpr (FullWarp) {
+        return __shfl_xor_sync(0xffffffffu, val, lane_mask, 8);
+    } else {
+        return ink_subwarp_xor<8>(val, lane_mask);
+    }
+}
+
+// Quantize 4 floats per thread across an 8-thread subwarp (32 elements per group).
+template <bool NeedSum = false, bool FullWarp = false>
+__device__ __forceinline__ void quantize_x_subwarp(
+    const float4 v, uint32_t &out_packed, float &out_d, float &out_sum
+) {
+    uint32_t bad = !(isfinite(v.x) && isfinite(v.y) && isfinite(v.z) && isfinite(v.w));
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    float sum = NeedSum ? ((v.x + v.y) + (v.z + v.w)) : 0.0f;
+    #pragma unroll
+    for (int offset = 4; offset != 0; offset >>= 1) {
+        amax = fmaxf(amax, sub8_xor<FullWarp>(amax, offset));
+        bad |= sub8_xor<FullWarp>(bad, offset);
+        if constexpr (NeedSum) sum += sub8_xor<FullWarp>(sum, offset);
+    }
+    out_d = bad ? __int_as_float(0x7fc00000) : (amax * (1.0f / 127.0f));
+    out_sum = sum;
+    out_packed = 0u;
+    if (!bad && amax > 0.0f) {
+        const float inv = 127.0f / amax;
+        const bool normal_inv = isfinite(inv);
+        auto q_byte = [&](float val) -> uint32_t {
+            const float scaled = normal_inv ? (val * inv) : ((val / amax) * 127.0f);
+            const int q = min(127, max(-127, __float2int_rn(scaled)));
+            return uint32_t(uint8_t(int8_t(q)));
+        };
+        out_packed = q_byte(v.x) | (q_byte(v.y) << 8) | (q_byte(v.z) << 16) | (q_byte(v.w) << 24);
+    }
+}
+
+// k_quant_x_q8_b1 for one 32-value group per 8 lanes (lane `part` holds values 4 part..4 part + 3
+// of group g): the same quantize_x_subwarp and the same stores, so a producer that holds the
+// values can write the dp4a matvecs' pre-quantized input itself (lever 8 item 5, DECODE_ITEMS.md).
+template <bool FullWarp = false>
+__device__ __forceinline__ void store_preq_group(float *A, uint dst, uint nb, uint g, uint part,
+                                                 float4 v) {
+    uint32_t packed;
+    float d, sum;
+    quantize_x_subwarp<true, FullWarp>(v, packed, d, sum);
+    uint32_t *pq = reinterpret_cast<uint32_t *>(A + dst);
+    float *pd = reinterpret_cast<float *>(pq + nb * 8u);
+    float *ps = pd + nb;
+    pq[g * 8u + part] = packed;
+    if (part == 0u) {
+        pd[g] = d;
+        ps[g] = sum;
+    }
+}
+
+// The B1 mixes' pre-quantized outputs (MixJob.q8_out): bit q set writes output q (thread tid holds
+// its values 4 tid..4 tid + 3) at (q8 & ~63) + q * E / 32 * 10. All 576 threads call it; one
+// copy of the quantize code (a loop, not unrolled per output) keeps the kernels small.
+__device__ __forceinline__ void store_preq_outputs(float *A, uint q8, uint n_out, uint tid, float4 v0,
+                                                   float4 v1, float4 v2, float4 v3) {
+    #pragma unroll 1
+    for (uint q = 0; q < n_out; q++) {
+        if (!((q8 >> q) & 1u)) continue;
+        const float4 v = q == 0u ? v0 : q == 1u ? v1 : q == 2u ? v2 : v3;
+        store_preq_group<true>(A, (q8 & ~63u) + q * (uint(E) / 32u * 10u), uint(E) / 32u, tid >> 3,
+                               tid & 7u, v);
+    }
+}
+#endif
