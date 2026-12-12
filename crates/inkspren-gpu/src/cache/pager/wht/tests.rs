@@ -293,6 +293,8 @@ fn args(pos: usize, rows: usize) -> WhtArgs {
         valid_rows: 0,
         first_row: 0,
         row_count: 0,
+        v2: 0,
+        mu: [0, 0],
     }
 }
 
@@ -966,5 +968,132 @@ fn split_selector_matches_fused() -> Result<()> {
         }
         eprintln!("split selector matches fused: far={far} rows={rows} groups={groups}");
     }
+    Ok(())
+}
+
+/// KV4 format v2 (lever 22): the GPU encoder with the 16-level grid and centred keys, against a
+/// CPU reference of the same rotation, and `k_wht_query`'s sink fold. Not byte-exact (the GPU
+/// rotates in FP32): every code must be the nearest grid level of the reference value, the scale
+/// 0.88 * max / 7.5, and the sink must move by exactly q_rot . mu_rot.
+#[test]
+#[ignore = "requires an explicitly assigned ROCm or CUDA GPU; no model required"]
+fn cuda_hip_kv4_v2_encode() -> Result<()> {
+    let ctx = driver::new_context(driver::device_ordinal()?)?;
+    driver::validate_device(&ctx)?;
+    let stream = ctx.new_stream()?;
+    let module = driver::load_module(
+        &ctx,
+        include_bytes!(concat!(env!("OUT_DIR"), "/wht_attention.module")),
+    )?;
+    let mut raw_params = vec![1.; NH * (HD + 16)];
+    raw_params.extend(std::iter::repeat_n(0., EXT * 16));
+    let params = stream.clone_htod(&raw_params)?;
+    let null = 0u64;
+    let launch =
+        |id: KernelId, packed: ArgPack, arena: &mut Buffer<f32>, grid, threads| -> Result<()> {
+            let fun = module.load_function(id.name())?;
+            let mut builder = stream.launch_builder(&fun);
+            builder.arg(&null).arg(&params).arg(arena).arg(&null).arg(&null).arg(&null).arg(&packed);
+            unsafe {
+                builder.launch(LaunchConfig { grid_dim: grid, block_dim: (threads, 1, 1), shared_mem_bytes: 0 })?
+            };
+            Ok(())
+        };
+    // An arbitrary mean table (already in the rotated basis, as the kernels read it).
+    let mu: Vec<f32> = (0..N_SLOT * NKV * HD)
+        .map(|i| ((i % 13) as f32 - 6.) * 0.0021 * (1 + (i / HD) % NKV) as f32)
+        .collect();
+    let mu_buf = stream.clone_htod(&mu)?;
+    let mu_addr = mu_buf.device_ptr(&stream).0 as usize;
+    let page: Buffer<u16> = stream.alloc_zeros(PAGE_BYTES / 2)?;
+    let table = stream.clone_htod(&[page.device_ptr(&stream).0 as u64])?;
+    let summary: Buffer<u32> = stream.alloc_zeros(SUMMARY_WORDS)?;
+    let rows = PAGE_ROWS;
+    let mut base = args(0, rows);
+    base.v2 = V2_GRID | V2_CENTER;
+    base.mu = address(mu_addr);
+    let sparse = SparseArgs {
+        base,
+        summary: address(summary.device_ptr(&stream).0 as usize),
+        work: [0, 0],
+        pins: [0, 0],
+        counters: [0, 0],
+        style: 1,
+        far: 0,
+        top: 0,
+        words: 0,
+    };
+    let input_rows = input(0, rows, false);
+    let mut arena = stream.clone_htod(&input_rows)?;
+    let fold = FoldArgs::new(base, Some(sparse), table.device_ptr(&stream).0 as usize, 0, 0..1, rows, true);
+    launch(KernelId::WhtAppendChunk, ArgPack::new(&[fold]), &mut arena, (rows as u32, NKV as u32, 1), 128)?;
+    launch(KernelId::WhtSealChunk, ArgPack::new(&[fold]), &mut arena, (NKV as u32, 1, 1), 128)?;
+    stream.synchronize()?;
+    let words = stream.clone_dtoh(&page)?;
+    stream.synchronize()?;
+    let bytes: Vec<u8> = words.into_iter().flat_map(u16::to_le_bytes).collect();
+    let f16 = |b: u16| -> f64 {
+        if b == 0 { 0. } else { (1. + f64::from(b & 1023) / 1024.) * 2f64.powi(i32::from(b >> 10) - 15) }
+    };
+    let mut codes_seen = [0usize; 16];
+    let mut worst = 0f64;
+    for value in [false, true] {
+        for g in 0..NKV {
+            for row in 0..rows {
+                // The engine's rotation of this row: WHT-128 / sqrt(128) of sign * x, minus mu.
+                let arena_row = &input_rows[(rows - 1 - row) * STRIDE..][..STRIDE];
+                let x: [f64; HD] = std::array::from_fn(|d| {
+                    f64::from(arena_row[if value { V } else { K } + g * HD + d])
+                        * f64::from(wht_sign(VISIT, g as u32, d as u32))
+                });
+                let reference: [f64; HD] = std::array::from_fn(|i| {
+                    let r = (0..HD).map(|j| walsh(i, j) * x[j]).sum::<f64>() / (HD as f64).sqrt();
+                    if value { r } else { r - f64::from(mu[(VISIT as usize * NKV + g) * HD + i]) }
+                });
+                let i = (usize::from(value) * NKV + g) * PAGE_ROWS + row;
+                let scale = f16(u16::from_le_bytes(bytes[CODE_BYTES + 2 * i..][..2].try_into().unwrap()));
+                let peak = reference.iter().fold(0f64, |m, &v| m.max(v / 7.).max(-v / 8.));
+                let want = peak * 0.88;
+                assert!((scale - want).abs() <= want * 2e-3, "scale {scale} vs {want} (value={value} g={g} row={row})");
+                for d in 0..HD {
+                    let c = (bytes[i * HD / 2 + d / 2] >> ((d % 2) * 4)) & 15;
+                    codes_seen[usize::from(c)] += 1;
+                    let nearest = (reference[d] / scale).round().clamp(-8., 7.);
+                    let got = f64::from(c) - 8.;
+                    // A reference within 1e-3 steps of a rounding boundary may round either way.
+                    let edge = ((reference[d] / scale).fract().abs() - 0.5).abs() < 1e-3;
+                    assert!(got == nearest || edge, "code {got} vs {nearest} (value={value} g={g} row={row} d={d})");
+                    worst = worst.max((got * scale - reference[d].clamp(-8. * scale, 7. * scale)).abs() / scale);
+                }
+            }
+        }
+    }
+    assert!(codes_seen[0] > 0, "the -8 level is never used");
+    // The sink fold: run k_wht_query on one row with and without centring.
+    let one = input(5, 1, false);
+    let mut plain = stream.clone_htod(&one)?;
+    let mut centred = stream.clone_htod(&one)?;
+    let mut off = args(5, 1);
+    off.v2 = V2_GRID;
+    off.mu = address(mu_addr);
+    let mut on = off;
+    on.v2 = V2_GRID | V2_CENTER;
+    launch(KernelId::WhtQuery, ArgPack::new(&[off]), &mut plain, (1, NKV as u32, 1), 128)?;
+    launch(KernelId::WhtQuery, ArgPack::new(&[on]), &mut centred, (1, NKV as u32, 1), 128)?;
+    stream.synchronize()?;
+    let plain = stream.clone_dtoh(&plain)?;
+    let centred = stream.clone_dtoh(&centred)?;
+    stream.synchronize()?;
+    for h in 0..NH {
+        let g = h / 3;
+        assert_eq!(plain[Q + h * HD..][..HD], centred[Q + h * HD..][..HD], "q changed");
+        assert_eq!(plain[SINK + h], one[SINK + h], "sink moved without centring");
+        let dot: f64 = (0..HD)
+            .map(|d| f64::from(plain[Q + h * HD + d]) * f64::from(mu[(VISIT as usize * NKV + g) * HD + d]))
+            .sum();
+        let moved = f64::from(one[SINK + h]) - f64::from(centred[SINK + h]);
+        assert!((moved - dot).abs() <= 1e-5 + 1e-4 * dot.abs(), "head {h}: sink moved {moved}, q.mu {dot}");
+    }
+    eprintln!("KV4 v2 encode: codes {codes_seen:?}, worst |error| {worst:.3} steps");
     Ok(())
 }

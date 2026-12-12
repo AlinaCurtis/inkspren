@@ -587,6 +587,7 @@ impl<'a> Step<'a> {
             |device: &mut Device, name, args: &ArgPack, grid, kv: Option<&mut Buffer<u16>>| {
                 launch(device, name, args, grid, 128, kv)
             };
+        let mean_keys = pool.mean_keys(self.device)?;
         let prepared = WhtArgs {
             chunk: base,
             visit: slot as u32,
@@ -595,6 +596,8 @@ impl<'a> Step<'a> {
             valid_rows: 0,
             first_row: 0,
             row_count: 0,
+            v2: pool.v2,
+            mu: [mean_keys as u32, (mean_keys >> 32) as u32],
         };
         let packed = |a| ArgPack::new(&[a]);
         let prepare = (KernelId::PagedKvPrepare, ArgPack::new(&[base]));

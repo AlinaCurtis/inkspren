@@ -2436,20 +2436,23 @@ impl Device {
         [k, v, stride]: [usize; 3],
         page: usize,
         kv8: bool,
+        v2: u32,
+        mean_keys: usize,
     ) -> Result<()> {
         use super::model::NKV;
         let visit = slot as u32;
         let kv8 = u32::from(kv8);
+        let mean_keys = mean_keys as u64;
         let mut pack = self.stream.launch_builder(self.functions.require(KernelId::WhtImportPage));
         pack.arg(self.full.buffer()).arg(&mut *target).arg(&visit)
-            .arg(&k).arg(&v).arg(&stride).arg(&kv8);
+            .arg(&k).arg(&v).arg(&stride).arg(&kv8).arg(&v2).arg(&mean_keys);
         let config = |grid_dim| LaunchConfig {
             grid_dim, block_dim: (128, 1, 1), shared_mem_bytes: 0,
         };
         unsafe { pack.launch(config((128, NKV as u32, 1)))? };
         let logical = u32::try_from(page)?;
         let mut seal = self.stream.launch_builder(self.functions.require(KernelId::WhtImportSummary));
-        seal.arg(&*target).arg(summary).arg(&logical);
+        seal.arg(&*target).arg(summary).arg(&logical).arg(&v2);
         unsafe { seal.launch(config((NKV as u32, 1, 1)))? };
         Ok(())
     }

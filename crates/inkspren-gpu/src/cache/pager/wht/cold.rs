@@ -2626,6 +2626,8 @@ fn gpu_clock_cache_matches_reference_and_handles_grow_shrink() -> Result<()> {
             valid_rows: 0,
             first_row: 0,
             row_count: 0,
+            v2: 0,
+            mu: [0, 0],
         },
         summary: [0, 0],
         work: super::wide_u64(work_addr),

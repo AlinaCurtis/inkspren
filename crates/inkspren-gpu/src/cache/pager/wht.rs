@@ -5,7 +5,7 @@ mod tests;
 use super::{Device, DevicePage, Result, table_capacity};
 use crate::model::abi::Argument;
 use crate::cache::DedicatedBuffer;
-use crate::driver::{Buffer, DevicePtrMut};
+use crate::driver::{Buffer, DevicePtr, DevicePtrMut};
 use crate::model::{EXT, HD, N_SLOT, NH, NKV};
 use crate::cache::paged_attention::PagedArgs;
 
@@ -13,6 +13,65 @@ pub(crate) const PAGE_ROWS: usize = 128;
 pub(crate) const QUERY_GROUP: usize = 16;
 /// Far pages scored per CTA by `k_wht_select_score` (`select_tile_pages` in the kernel).
 pub(crate) const SELECT_TILE_PAGES: usize = 64;
+
+/// KV4 format v2 (lever 22, `KV4_V2.md`): the 16-level clipped grid for every 4-bit code
+/// (rows and page centroids), decoded unchanged as (c - 8) * scale.
+pub(crate) const V2_GRID: u32 = 1;
+/// KV4 format v2: keys are stored minus a fixed per-(visit, KV head) mean key, and the sink
+/// takes q.mu (`k_wht_query`), so attention is unchanged in exact arithmetic.
+pub(crate) const V2_CENTER: u32 = 2;
+
+/// `INK_KV4_V2`: `1` (or `on`) = grid and centred keys; `grid` or `center` alone; unset or `0`
+/// = v1, today's format. Read once per process: pages of one format must never meet the other.
+pub(crate) fn kv4_v2() -> u32 {
+    static V2: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V2.get_or_init(|| match std::env::var("INK_KV4_V2").as_deref() {
+        Ok("1") | Ok("on") => V2_GRID | V2_CENTER,
+        Ok("grid") => V2_GRID,
+        Ok("center") => V2_CENTER,
+        Ok("0") | Ok("") | Err(_) => 0,
+        Ok(other) => panic!("INK_KV4_V2={other}: expected 1, grid, center or 0"),
+    })
+}
+
+/// The fixed mean keys of the full-attention visits (`kv4_mean_keys.bin`, calibrated offline on
+/// real text, `bench/kv4v2/mean_keys.py`): u32 count, count visit ids, then count x NKV x HD
+/// FP32 means of the normalized keys before rotation. Any table is exact (the sink absorbs it);
+/// a good one lowers the 4-bit error.
+const MEAN_KEYS: &[u8] = include_bytes!("wht/kv4_mean_keys.bin");
+
+/// The mean keys rotated like the pages (`pool::sign`, WHT-128 / sqrt(128)), `[visit][NKV][HD]`.
+pub(crate) fn rotated_mean_keys() -> Vec<f32> {
+    let word = |i: usize| u32::from_le_bytes(MEAN_KEYS[4 * i..4 * i + 4].try_into().unwrap());
+    let count = word(0) as usize;
+    let mut out = vec![0f32; N_SLOT * NKV * HD];
+    for e in 0..count {
+        let visit = word(1 + e) as usize;
+        assert!(visit < N_SLOT, "kv4_mean_keys.bin: visit {visit}");
+        for g in 0..NKV {
+            let base = 1 + count + (e * NKV + g) * HD;
+            let x: Vec<f64> = (0..HD)
+                .map(|j| f64::from(f32::from_bits(word(base + j))) * f64::from(wht_sign(visit as u32, g as u32, j as u32)))
+                .collect();
+            for d in 0..HD {
+                let sum: f64 = (0..HD)
+                    .map(|j| if (d & j).count_ones() % 2 == 0 { x[j] } else { -x[j] })
+                    .sum();
+                out[(visit * NKV + g) * HD + d] = (sum / (HD as f64).sqrt()) as f32;
+            }
+        }
+    }
+    out
+}
+
+/// `pool::sign` (wht_pool.h).
+pub(crate) fn wht_sign(visit: u32, head: u32, dim: u32) -> f32 {
+    let mut h = visit.wrapping_mul(2654435761) ^ head.wrapping_mul(2246822519) ^ dim.wrapping_mul(3266489917);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13;
+    if h & 1 != 0 { -1.0 } else { 1.0 }
+}
 
 pub(crate) fn far_pages(first_query: usize) -> usize {
     first_query.saturating_add(1).saturating_sub(EXT) / PAGE_ROWS
@@ -71,7 +130,7 @@ pub(crate) struct SparseArgs {
     pub top: u32,
     words: u32,
 }
-const _: () = assert!(size_of::<SparseArgs>() == 772 && align_of::<SparseArgs>() == 4);
+const _: () = assert!(size_of::<SparseArgs>() == 784 && align_of::<SparseArgs>() == 4);
 // Pointers are serialized as two initialized words; owners live on the same stream.
 unsafe impl Argument for SparseArgs {}
 
@@ -115,7 +174,7 @@ pub(crate) struct FoldArgs {
     emit: u32,
     head_table: u32,
 }
-const _: () = assert!(size_of::<FoldArgs>() == 812 && align_of::<FoldArgs>() == 4);
+const _: () = assert!(size_of::<FoldArgs>() == 824 && align_of::<FoldArgs>() == 4);
 // Matches the HIP struct; included buffers and the page owners live on the same stream.
 unsafe impl Argument for FoldArgs {}
 
@@ -185,7 +244,7 @@ pub(crate) struct FetchArgs {
     target: [u32; 2],
     words: u32,
 }
-const _: () = assert!(size_of::<FetchArgs>() == 784 && align_of::<FetchArgs>() == 4);
+const _: () = assert!(size_of::<FetchArgs>() == 796 && align_of::<FetchArgs>() == 4);
 // Initialized words; the output buffer remains owned through readback.
 unsafe impl Argument for FetchArgs {}
 
@@ -570,8 +629,12 @@ pub(crate) struct WhtArgs {
     pub valid_rows: u32,
     pub first_row: u32,
     pub row_count: u32,
+    /// KV4 format v2 (lever 22): `V2_GRID` | `V2_CENTER`, 0 for v1.
+    pub v2: u32,
+    /// Device address of the rotated mean keys, `[visit][NKV][HD]` FP32 (`V2_CENTER`).
+    pub mu: [u32; 2],
 }
-const _: () = assert!(size_of::<WhtArgs>() == 724 && align_of::<WhtArgs>() == 4);
+const _: () = assert!(size_of::<WhtArgs>() == 736 && align_of::<WhtArgs>() == 4);
 // The layout consists of initialized 32-bit words and contains no pointers.
 unsafe impl Argument for WhtArgs {}
 
@@ -612,6 +675,10 @@ pub(crate) struct Pool {
     /// `INK_KV4_GPU_PAGES`: the device page count is held at the cap (see `crate::pin`).
     pinned_pages: Option<usize>,
     trial: Option<Trial>,
+    /// KV4 format v2 flags (`kv4_v2`), fixed for the pool's life.
+    pub(crate) v2: u32,
+    /// `V2_CENTER`: the rotated mean keys on the device, `[visit][NKV][HD]` FP32.
+    mean_keys: Option<Buffer<f32>>,
 }
 
 impl Pool {
@@ -639,7 +706,24 @@ impl Pool {
             payload_cap,
             pinned_pages,
             trial: None,
+            v2: kv4_v2(),
+            mean_keys: None,
         })
+    }
+
+    /// The device address of the rotated mean keys (`V2_CENTER`), uploaded on first use; 0
+    /// without centring.
+    pub(crate) fn mean_keys(&mut self, device: &Device) -> Result<usize> {
+        if self.v2 & V2_CENTER == 0 {
+            return Ok(0);
+        }
+        if self.mean_keys.is_none() {
+            let table = rotated_mean_keys();
+            device.check_required_kv(0, table.len() * size_of::<f32>())?;
+            self.mean_keys = Some(device.stream.clone_htod(&table)?);
+        }
+        let (ptr, _guard) = self.mean_keys.as_ref().unwrap().device_ptr(&device.stream);
+        Ok(ptr as usize)
     }
 
     /// Logs, once, that VRAM did not hold the pinned device page count.
@@ -662,6 +746,7 @@ impl Pool {
             + self.selection.as_ref().map_or(0, Selection::bytes)
             + self.partial.as_ref().map_or(0, Buffer::num_bytes)
             + self.fetch.as_ref().map_or(0, Buffer::num_bytes)
+            + self.mean_keys.as_ref().map_or(0, Buffer::num_bytes)
             + self.cold.workspace()[0]
             + self.recent.as_ref().map_or(0, |recent| {
                 recent.states.num_bytes() + recent.scratch.buffer().num_bytes()
@@ -761,13 +846,14 @@ impl Pool {
                     visit.table = Some(next);
                 }
             }
+            let mean_keys = self.mean_keys(device)?;
             let charge = overhead + self.allocation();
             let scratch = &mut self.recent.as_mut().unwrap().scratch;
             let owner = resident.as_mut().unwrap_or(scratch);
             let summary = self.selection.as_mut().unwrap().summaries[slot].as_mut().unwrap();
             device.import_wht_page(owner.buffer_mut(), summary.buffer_mut(), slot,
                                    [k + physical * vw, v + physical * vw, stride], index,
-                                   encoding.is_kv8())?;
+                                   encoding.is_kv8(), self.v2, mean_keys)?;
             let visit = &mut self.visits[slot];
             let page = if let Some(owner) = resident {
                 device.publish_page_encoding(owner.buffer(), visit.table.as_mut().unwrap(), index, false)?;
@@ -1239,6 +1325,8 @@ pub(crate) struct VisitSnapshot {
 
 pub(crate) struct WhtSnapshot {
     pub(crate) mode: Mode,
+    /// KV4 format v2 flags of the pages.
+    pub(crate) v2: u32,
     pub(crate) has_recent: bool,
     pub(crate) has_selection: bool,
     pub(crate) top: usize,
@@ -1327,6 +1415,7 @@ impl Pool {
             .map_or((false, 0), |s| (true, s.top));
         Ok(WhtSnapshot {
             mode: self.mode,
+            v2: self.v2,
             has_recent: self.recent.is_some(),
             has_selection,
             top,
@@ -1341,6 +1430,7 @@ impl Pool {
         snap: &WhtSnapshot,
     ) -> Result<()> {
         assert_eq!(self.mode, snap.mode);
+        assert_eq!(self.v2, snap.v2, "KV4 snapshot of another format (INK_KV4_V2)");
         let page_words = self.mode.page_bytes() / size_of::<u16>();
         for vs in &snap.visits {
             if vs.rows == 0 && vs.pages.is_empty() {

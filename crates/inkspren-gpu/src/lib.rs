@@ -533,6 +533,7 @@ impl Engine {
         let [ram, file] = pool.backing_bytes();
         let recent_label = if encoding.is_kv8() { "KV8" } else { "FP16" };
         eprintln!("[inkspren] Full KV migrated at row {pos}: sparse before {first}, {recent_label} recent from {first}, {ram} RAM + {file} file B, {:.3} s", started.elapsed().as_secs_f64());
+        log_kv4_v2();
         pager.wht = Some(pool);
         self.cache.install_recent(&mut self.device, recent, RECENT_ROWS);
         self.pager = Some(pager);
@@ -2330,6 +2331,19 @@ fn fresh_session(engine: &mut Engine, eos: u32) -> Session<'_> {
     }
 }
 
+/// Logs the KV4 page format when `INK_KV4_V2` changes it (lever 22).
+fn log_kv4_v2() {
+    use cache::pager::wht::{kv4_v2, V2_CENTER, V2_GRID};
+    let v2 = kv4_v2();
+    if v2 != 0 {
+        eprintln!(
+            "[inkspren] cache: KV4 v2 (INK_KV4_V2): {}{}",
+            if v2 & V2_GRID != 0 { "16-level clipped grid" } else { "v1 grid" },
+            if v2 & V2_CENTER != 0 { ", keys centred on fixed mean keys" } else { "" }
+        );
+    }
+}
+
 fn report_policy(engine: &Engine) {
     let [swa, full] = engine.cache.capacities_now();
     let tape = engine.device.toks.len();
@@ -2352,6 +2366,7 @@ fn report_policy(engine: &Engine) {
             Kv4Selection::Sparse => "WHT2 (24 far pages per head and query group)",
         };
         eprintln!("[inkspren] cache: KV4 full-attention K/V, FP16 sliding; selection: {selection}");
+        log_kv4_v2();
     }
     if engine.guidance() == Guidance::Hidden {
         eprintln!("[inkspren] generation: LoopCD-Hidden (alpha=0.30, passes=3)");

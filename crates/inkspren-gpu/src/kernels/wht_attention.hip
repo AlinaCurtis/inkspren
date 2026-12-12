@@ -15,15 +15,25 @@ constexpr uint page_rows = sp::page_rows;
 struct WhtArgs {
     PagedArgs chunk;
     uint visit, mode, page_start, valid_rows, first_row, row_count;
+    // KV4 format v2 (lever 22, INK_KV4_V2): bit 0, the 16-level clipped grid (wht_pool.h);
+    // bit 1, mean-centred keys: `mu` holds each visit's rotated mean key, [visit][NKV][HD] FP32,
+    // subtracted before packing; k_wht_query folds q.mu into the sink.
+    uint v2;
+    WideWords mu;
 };
-static_assert(sizeof(WhtArgs) == 724 && alignof(WhtArgs) == 4);
+static_assert(sizeof(WhtArgs) == 736 && alignof(WhtArgs) == 4);
+constexpr uint v2_grid = 1u, v2_center = 2u;
+
+__device__ inline const float *mean_key(const WhtArgs &a, uint g) {
+    return reinterpret_cast<const float *>(a.mu.value()) + (size_t(a.visit) * NKV + g) * HD;
+}
 
 struct SparseArgs {
     WhtArgs base;
     WideWords summary, work, pins, counters;
     uint style, far, top, words;
 };
-static_assert(sizeof(SparseArgs) == 772 && alignof(SparseArgs) == 4);
+static_assert(sizeof(SparseArgs) == 784 && alignof(SparseArgs) == 4);
 
 struct FoldArgs {
     SparseArgs sparse;
@@ -32,7 +42,7 @@ struct FoldArgs {
     // Nonzero: `table` holds one frame per (page, KV head), `[page - begin][g]`; zero: one per page.
     uint head_table;
 };
-static_assert(sizeof(FoldArgs) == 812 && alignof(FoldArgs) == 4);
+static_assert(sizeof(FoldArgs) == 824 && alignof(FoldArgs) == 4);
 
 // Exact-recent hybrid: the native paged splits are reduced into an external
 // [row][head][HD+2] buffer while A.part_off is reused for the far fold's packed state.
@@ -55,7 +65,8 @@ __device__ void make_summary(const SparseArgs a, const half *kv, float *scratch)
     const auto *scale = reinterpret_cast<const ink_f16 *>(code + l.words_per_page());
     const uint pg = a.base.page_start / page_rows, g = blockIdx.x;
     const auto sums = reinterpret_cast<Summary *>(a.summary.value());
-    sp::summarize(sums[pg*NKV+g], code, scale, l, a.base.valid_rows, pg, g, threadIdx.x, scratch);
+    sp::summarize(sums[pg*NKV+g], code, scale, l, a.base.valid_rows, pg, g, threadIdx.x, scratch,
+                  (a.base.v2 & v2_grid) != 0);
 }
 
 __device__ inline pool::Layout layout(uint mode) { return {page_rows, 1, pool::Mode(mode)}; }
@@ -99,7 +110,14 @@ INK_KERNEL(k_wht_query) {
         const float ss = tg_sum(q * q, reduce, sg, lane, 4);
         const float f = clamp(QK_CLIP / (sqrtf(ss) + 1e-6f), 0.0f, 1.0f) * c.tau[row] * 0.08838834764831845f;
         const float qr = pool::transform(wave, pool::sign(a.visit, g, tid) * (q * f), tid, scratch);
-        act[d.q_off + qi] = ink_from_f16(ink_to_f16(qr));
+        const float qh = ink_from_f16(ink_to_f16(qr));
+        act[d.q_off + qi] = qh;
+        if (a.v2 & v2_center) {
+            // Pages hold k - mu: q.k - sink = q.(k - mu) - (sink - q.mu). Every page reader runs
+            // after this kernel and reads the sink from here; exact recent rows ran before it.
+            const float dc = tg_sum(qh * mean_key(a, g)[tid], reduce, sg, lane, 4);
+            if (tid == 0) act[d.sink_off + g * 3 + h] -= dc;
+        }
     }
     const uint h = tid / NREL, i = tid % NREL;
     const uint ci = (g * 3 + h) * NREL + i;
@@ -114,7 +132,7 @@ INK_KERNEL(k_wht_query) {
 // append path would, so folds and summaries read imported pages like any other page.
 extern "C" __global__ void k_wht_import_page(const half *source, half *target, uint visit,
                                              size_t k_base, size_t v_base, size_t head_stride,
-                                             uint kv8) {
+                                             uint kv8, uint v2, const float *mu) {
     const uint row = blockIdx.x, g = blockIdx.y, tid = threadIdx.x;
     const auto l = pool::Layout{page_rows, 1, pool::Mode::KV4};
     auto *codes = reinterpret_cast<uint32_t *>(target);
@@ -132,22 +150,24 @@ extern "C" __global__ void k_wht_import_page(const half *source, half *target, u
         } else {
             x = __half2float(src_row[tid]);
         }
-        const float rot = pool::transform(wave, x * pool::sign(visit, g, tid), tid, scratch);
+        float rot = pool::transform(wave, x * pool::sign(visit, g, tid), tid, scratch);
+        if (!value && (v2 & v2_center)) rot -= mu[(size_t(visit) * NKV + g) * HD + tid];
         const uint bits = value ? pool::value_bits(l.mode) : pool::key_bits(l.mode);
         pool::pack(wave, rot, bits, tid, reduce, codes + l.word(0, 0, g, value, row),
-                   sc + l.scale(0, 0, g, value, row));
+                   sc + l.scale(0, 0, g, value, row), (v2 & v2_grid) != 0);
     }
 }
 
 // Per-head Wht2 sketch of the freshly imported page, keyed by its logical page id.
-extern "C" __global__ void k_wht_import_summary(const half *page, void *summary, uint logical_page) {
+extern "C" __global__ void k_wht_import_summary(const half *page, void *summary, uint logical_page,
+                                                uint v2) {
     const auto l = pool::Layout{page_rows, 1, pool::Mode::KV4};
     const auto *code = reinterpret_cast<const uint *>(page);
     const auto *scale = reinterpret_cast<const ink_f16 *>(code + l.words_per_page());
     auto *sums = reinterpret_cast<sp::Wht2 *>(summary);
     __shared__ float scratch[4];
     sp::summarize(sums[logical_page * NKV + blockIdx.x], code, scale, l, page_rows,
-                  logical_page, blockIdx.x, threadIdx.x, scratch);
+                  logical_page, blockIdx.x, threadIdx.x, scratch, (v2 & v2_grid) != 0);
 }
 
 namespace {
@@ -163,9 +183,10 @@ __device__ __forceinline__ void append_row(const WhtArgs &a, float *A, half *pag
         const uint offset = value ? a.chunk.attn.v_off : a.chunk.attn.k_off;
         const uint bits = value ? pool::value_bits(l.mode) : pool::key_bits(l.mode);
         const float x = act[offset + g * HD + tid] * pool::sign(a.visit, g, tid);
-        const float rot = pool::transform(wave, x, tid, scratch);
+        float rot = pool::transform(wave, x, tid, scratch);
+        if (!value && (a.v2 & v2_center)) rot -= mean_key(a, g)[tid];
         pool::pack(wave, rot, bits, tid, reduce, codes + l.word(0, 0, g, value, row),
-                   sc + l.scale(0, 0, g, value, row));
+                   sc + l.scale(0, 0, g, value, row), (a.v2 & v2_grid) != 0);
     }
 }
 } // namespace
@@ -1562,7 +1583,7 @@ struct FetchArgs {
     WideWords target;
     uint words;
 };
-static_assert(sizeof(FetchArgs) == 784 && alignof(FetchArgs) == 4);
+static_assert(sizeof(FetchArgs) == 796 && alignof(FetchArgs) == 4);
 } // namespace
 
 // Fold masks remain per query group/KV head; the cold payloads each KV head requests are

@@ -38,7 +38,8 @@ __device__ inline void quest_vector(float x, int8_t *q, ink_f16 *out_scale, uint
 }
 
 __device__ inline void summarize(Quest &out, const uint32_t *codes, const ink_f16 *scales,
-                                 pool::Layout l, uint count, uint page, uint g, uint d, float *scratch) {
+                                 pool::Layout l, uint count, uint page, uint g, uint d, float *scratch,
+                                 bool = false) {
     float mn = 1e30f, mx = -1e30f, sum = 0.f, vs = 0.f;
     for (uint t = 0; t < count; ++t) {
         const float k = coord(codes, scales, l, g, t, d, false);
@@ -54,7 +55,8 @@ __device__ inline void summarize(Quest &out, const uint32_t *codes, const ink_f1
 }
 
 __device__ inline void summarize(Wht2 &out, const uint32_t *codes, const ink_f16 *scales,
-                                 pool::Layout l, uint count, uint page, uint g, uint d, float *scratch) {
+                                 pool::Layout l, uint count, uint page, uint g, uint d, float *scratch,
+                                 bool grid16 = false) {
     pool::Wave32 wave;
     const uint sub_rows = l.page_rows / subblocks;
     float ks = 0.f, vs = 0.f;
@@ -72,8 +74,8 @@ __device__ inline void summarize(Wht2 &out, const uint32_t *codes, const ink_f16
     }
     for (uint t = 0; t < count; ++t) vs += coord(codes, scales, l, g, t, d, true);
     const float inv = 1.f / float(count);
-    pool::pack(wave, ks * inv, 4, d, scratch, out.k_mean4, &out.sc_kmean);
-    pool::pack(wave, vs * inv, 4, d, scratch, out.v_mean4, &out.sc_vmean);
+    pool::pack(wave, ks * inv, 4, d, scratch, out.k_mean4, &out.sc_kmean, grid16);
+    pool::pack(wave, vs * inv, 4, d, scratch, out.v_mean4, &out.sc_vmean, grid16);
     if (d == 0) { out.count = count; out.page_id = page; out.pad0 = 0; }
 }
 

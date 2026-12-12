@@ -27,6 +27,7 @@ struct Wave32 {
     __device__ float sqrt(float x) { return sqrtf(x); }
     __device__ float round_even(float x) { return rintf(x); }
     __device__ int clip_code(int x) { return x < -7 ? -7 : x > 7 ? 7 : x; }
+    __device__ int clip_code16(int x) { return x < -8 ? -8 : x > 7 ? 7 : x; }
     __device__ Half to_half(float x) { return ink_to_f16(x); }
 };
 } // namespace ink_wht_pool

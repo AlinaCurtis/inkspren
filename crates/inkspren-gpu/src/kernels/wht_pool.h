@@ -101,15 +101,23 @@ INK_WHT_BLOCK float transform(Ops &op, float x, uint32_t dim, float *scratch) {
     return r * 0.08838834764831845f;
 }
 
+// KV4 format v2 (lever 22): 4-bit codes use all 16 levels, -8..7. The step fits the row's
+// one-sided extremes, 0.88 * max(max/7, -min/8): the larger end clips by 12 %, either sign. The
+// decoders are unchanged ((c - 8) * scale); only the encoder differs.
+constexpr float grid16_clip = 0.88f;
+
 template <class Ops>
 INK_WHT_BLOCK void pack(Ops &op, float val, uint32_t bits, uint32_t dim, float *partials,
-                         uint32_t *words, typename Ops::Half *scale) {
+                         uint32_t *words, typename Ops::Half *scale, bool grid16 = false) {
     const uint32_t wave = dim >> 5, lane = dim & 31u;
-    const float stat = bits == 4u ? op.wave_max(op.abs(val)) : op.wave_sum(val * val);
+    const float stat = bits == 4u
+        ? op.wave_max(grid16 ? op.max(val * (1.0f / 7.0f), val * (-1.0f / 8.0f)) : op.abs(val))
+        : op.wave_sum(val * val);
     if (lane == 0) partials[wave] = stat;
     op.sync();
+    const float amax = op.max(op.max(partials[0], partials[1]), op.max(partials[2], partials[3]));
     const float sc = bits == 4u
-        ? op.max(op.max(op.max(partials[0], partials[1]), op.max(partials[2], partials[3])) / 7.0f, 1e-7f)
+        ? op.max(grid16 ? amax * grid16_clip : amax / 7.0f, 1e-7f)
         : op.max(op.sqrt((partials[0] + partials[1] + partials[2] + partials[3]) * (1.0f / 128.0f)), 1e-7f);
     const float u = val / sc;
     if (bits == 3u) {
@@ -122,7 +130,7 @@ INK_WHT_BLOCK void pack(Ops &op, float val, uint32_t bits, uint32_t dim, float *
     } else {
         const uint32_t elements = 32u / bits;
         const uint32_t q = bits == 4u
-            ? uint32_t(op.clip_code(int(op.round_even(u))) + 8)
+            ? uint32_t((grid16 ? op.clip_code16(int(op.round_even(u))) : op.clip_code(int(op.round_even(u)))) + 8)
             : uint32_t((u >= -0.9815988f) + (u >= 0.0f) + (u >= 0.9815988f));
         uint32_t w = q << ((dim & (elements - 1u)) * bits);
         for (uint32_t stride = 1; stride < elements; stride <<= 1) w |= op.xor_lane(w, stride);
