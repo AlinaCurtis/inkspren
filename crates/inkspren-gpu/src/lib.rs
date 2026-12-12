@@ -512,7 +512,8 @@ impl Engine {
                                  self.pager_policy.page_device_cap)?;
         #[cfg(test)]
         pool.restrict_backing(self.pager_policy.migration_ram_cap, self.pager_policy.migration_file_cap);
-        pool.selection = Some(Selection::new(&self.device, Some(24), self.position_limit(), &[])?);
+        pool.selection = Some(Selection::new(&self.device, Some(cache::pager::wht::kv4_top()),
+                                             self.position_limit(), &[])?);
         let overhead = pager.allocated_workspace().0;
         pool.enable_recent(&self.device, overhead + pool.allocation())?;
         for slot in visits {
@@ -568,7 +569,7 @@ impl Engine {
             if selection == Kv4Selection::Sparse {
                 pool.selection = Some(Selection::new(
                     &self.device,
-                    Some(24),
+                    Some(cache::pager::wht::kv4_top()),
                     self.position_limit(),
                     &[],
                 )?);
@@ -2332,7 +2333,24 @@ fn fresh_session(engine: &mut Engine, eos: u32) -> Session<'_> {
 }
 
 /// Logs the KV4 page format when `INK_KV4_V2` changes it (lever 22).
+/// Page-selection switches (levers 18 and 19, `PAGE_SELECT.md`), when set.
+fn log_page_select() {
+    use cache::pager::wht::{kv4_share_select, kv4_top, ShareSelect};
+    let share = match kv4_share_select() {
+        ShareSelect::Off => None,
+        ShareSelect::All => Some("passes 2 and 3 of layers 11 and 17 reuse pass 1's selection"),
+        ShareSelect::Pass3 => Some("pass 3 of layers 11 and 17 reuses pass 2's selection"),
+    };
+    if std::env::var_os("INK_KV4_TOP").is_some() {
+        eprintln!("[inkspren] cache: INK_KV4_TOP={}: far pages per head and query group", kv4_top());
+    }
+    if let Some(share) = share {
+        eprintln!("[inkspren] cache: INK_KV4_SHARE_SELECT: {share}");
+    }
+}
+
 fn log_kv4_v2() {
+    log_page_select();
     use cache::pager::wht::{kv4_v2, V2_CENTER, V2_GRID};
     let v2 = kv4_v2();
     if v2 != 0 {
@@ -2362,8 +2380,9 @@ fn report_policy(engine: &Engine) {
     }
     if let Some(mode) = engine.pager_policy.kv4 {
         let selection = match mode {
-            Kv4Selection::Full => "full scan",
-            Kv4Selection::Sparse => "WHT2 (24 far pages per head and query group)",
+            Kv4Selection::Full => "full scan".to_string(),
+            Kv4Selection::Sparse => format!(
+                "WHT2 ({} far pages per head and query group)", cache::pager::wht::kv4_top()),
         };
         eprintln!("[inkspren] cache: KV4 full-attention K/V, FP16 sliding; selection: {selection}");
         log_kv4_v2();

@@ -363,6 +363,7 @@ fn cuda_hip_kv4_oracle() -> Result<()> {
         far: FAR as u32,
         top: TOP as u32,
         words: words as u32,
+        masks: [0, 0],
     };
     // Append across every page boundary, including a final 1+2 tail crossing.
     let mut pos = 0;
@@ -933,6 +934,7 @@ fn split_selector_matches_fused() -> Result<()> {
             far: far as u32,
             top: TOP as u32,
             words: mask_words as u32,
+            masks: [0, 0],
         };
         let grid = (groups as u32, NKV as u32, 1);
         let tiles = far.div_ceil(SELECT_TILE_PAGES) as u32;
@@ -1022,6 +1024,7 @@ fn cuda_hip_kv4_v2_encode() -> Result<()> {
         far: 0,
         top: 0,
         words: 0,
+        masks: [0, 0],
     };
     let input_rows = input(0, rows, false);
     let mut arena = stream.clone_htod(&input_rows)?;

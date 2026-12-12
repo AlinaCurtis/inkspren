@@ -1565,8 +1565,11 @@ impl Cold {
             p as u64
         };
 
+        // The lookup reads head g's mask at work + g * (far + mask_words) + far: pass the mask
+        // layout as far = 0 and the pitch, which also covers the pass-shared masks.
+        let (mask_base, mask_pitch) = sparse.mask_layout();
         let lookup_args = super::CacheLookupArgs {
-            work: super::wide_u64(sparse.work_address()),
+            work: super::wide_u64(mask_base),
             visit_slots: super::wide_u64(visit_slots_ptr),
             pinned_bases: super::wide_u64(pinned_bases_ptr),
             page_to_frame: super::wide_u64(p2f_ptr),
@@ -1582,8 +1585,8 @@ impl Cold {
             num_segs: num_segs as u32,
             cap: cache.cap as u32,
             max_frames: MAX_CACHE_PAGES as u32,
-            far: sparse.far,
-            mask_words: sparse.mask_words() as u32,
+            far: 0,
+            mask_words: mask_pitch as u32,
             hot_start: hot_start as u32,
             page_bytes: self.backing.page_bytes as u32,
             epoch: gpu.epoch,
@@ -2637,6 +2640,7 @@ fn gpu_clock_cache_matches_reference_and_handles_grow_shrink() -> Result<()> {
         far: far as u32,
         top: TOP as u32,
         words: mask_words as u32,
+        masks: [0, 0],
     };
 
     let share = WORDS / NKV;

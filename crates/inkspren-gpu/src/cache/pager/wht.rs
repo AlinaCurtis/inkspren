@@ -8,6 +8,7 @@ use crate::cache::DedicatedBuffer;
 use crate::driver::{Buffer, DevicePtr, DevicePtrMut};
 use crate::model::{EXT, HD, N_SLOT, NH, NKV};
 use crate::cache::paged_attention::PagedArgs;
+use inkspren_core::traversal::{physical_layer, BLOCK, LOOP_END, LOOP_START, N_PHYS};
 
 pub(crate) const PAGE_ROWS: usize = 128;
 pub(crate) const QUERY_GROUP: usize = 16;
@@ -32,6 +33,95 @@ pub(crate) fn kv4_v2() -> u32 {
         Ok("0") | Ok("") | Err(_) => 0,
         Ok(other) => panic!("INK_KV4_V2={other}: expected 1, grid, center or 0"),
     })
+}
+
+/// Most far pages one selection may keep per KV head and query group (`Selection::new`,
+/// `cold::MAX_GPU_SELECT_PER_HEAD`, `sp::max_top`).
+pub(crate) const MAX_TOP: usize = 128;
+
+/// `INK_KV4_TOP=<n>` (lever 19, `PAGE_SELECT.md`): far pages read exactly per KV head and query
+/// group by `--kv4 sparse` and the default mode's KV8 -> KV4 migration. Unset or empty: 48 (24
+/// before 2026-12-12; `INK_KV4_TOP=24` gives the old selection).
+pub(crate) fn kv4_top() -> usize {
+    static TOP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *TOP.get_or_init(|| match std::env::var("INK_KV4_TOP").as_deref() {
+        Err(_) | Ok("") => 48,
+        Ok(v) => match v.parse::<usize>() {
+            Ok(n) if (1..=MAX_TOP).contains(&n) => n,
+            _ => panic!("INK_KV4_TOP={v}: expected 1 to {MAX_TOP}"),
+        },
+    })
+}
+
+/// `INK_KV4_SHARE_SELECT` (lever 18, `PAGE_SELECT.md`): a later pass of a looped full-attention
+/// layer reuses an earlier pass's far-page selection instead of scoring its own. Layer 11 runs
+/// as slots 11, 29, 41 and layer 17 as 17, 35, 47 (`traversal`); slots 5 and 23 always select.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShareSelect {
+    /// Unset, `0` or empty: every slot selects its own pages (8 selections per token).
+    Off,
+    /// `1` or `all`: passes 2 and 3 reuse pass 1's selection (4 per token).
+    All,
+    /// `pass3`: pass 3 reuses pass 2's selection (6 per token).
+    Pass3,
+}
+
+pub(crate) fn kv4_share_select() -> ShareSelect {
+    static SHARE: std::sync::OnceLock<ShareSelect> = std::sync::OnceLock::new();
+    *SHARE.get_or_init(|| match std::env::var("INK_KV4_SHARE_SELECT").as_deref() {
+        Err(_) | Ok("") | Ok("0") => ShareSelect::Off,
+        Ok("1") | Ok("all") => ShareSelect::All,
+        Ok("pass3") => ShareSelect::Pass3,
+        Ok(other) => panic!("INK_KV4_SHARE_SELECT={other}: expected all, pass3 or 0"),
+    })
+}
+
+/// Looped full-attention layers whose passes can share: one mask section each.
+const SHARE_SECTIONS: usize = (LOOP_END - LOOP_START) / BLOCK;
+/// Mask entries per section: one per 128-row attention tile of a prefill chunk, keyed by the
+/// tile's first row; chunks of more tiles fall back to their own selection.
+const SHARE_ENTRIES: usize = 16;
+
+/// A slot's part in `INK_KV4_SHARE_SELECT`: its mask section, and whether it writes the
+/// section's masks (`Lead`) or reads them (`Follow`). `None`: it selects alone, in the scratch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShareRole {
+    Lead(usize),
+    Follow(usize),
+}
+
+fn share_role(mode: ShareSelect, slot: usize) -> Option<ShareRole> {
+    let layer = physical_layer(slot);
+    if mode == ShareSelect::Off || !(LOOP_START..LOOP_END).contains(&layer) {
+        return None;
+    }
+    let pass = if slot < N_PHYS { 0 } else { 1 + (slot - N_PHYS) / (LOOP_END - LOOP_START) };
+    let section = (layer - LOOP_START) / BLOCK;
+    match (mode, pass) {
+        (ShareSelect::All, 0) | (ShareSelect::Pass3, 1) => Some(ShareRole::Lead(section)),
+        (ShareSelect::All, _) | (ShareSelect::Pass3, 2) => Some(ShareRole::Follow(section)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn share_roles_follow_the_traversal() {
+    use ShareRole::{Follow, Lead};
+    let roles = |mode| [5, 11, 17, 23, 29, 35, 41, 47].map(|slot| share_role(mode, slot));
+    assert_eq!(roles(ShareSelect::Off), [None; 8]);
+    assert_eq!(
+        roles(ShareSelect::All),
+        [None, Some(Lead(0)), Some(Lead(1)), None, Some(Follow(0)), Some(Follow(1)), Some(Follow(0)), Some(Follow(1))]
+    );
+    assert_eq!(
+        roles(ShareSelect::Pass3),
+        [None, None, None, None, Some(Lead(0)), Some(Lead(1)), Some(Follow(0)), Some(Follow(1))]
+    );
+    // Execution order: every leader runs before its followers.
+    let order: Vec<usize> = inkspren_core::traversal::execution_slots().collect();
+    let at = |slot| order.iter().position(|&s| s == slot).unwrap();
+    assert!(at(11) < at(29) && at(29) < at(41) && at(17) < at(35) && at(35) < at(47));
 }
 
 /// The fixed mean keys of the full-attention visits (`kv4_mean_keys.bin`, calibrated offline on
@@ -129,8 +219,11 @@ pub(crate) struct SparseArgs {
     pub far: u32,
     pub top: u32,
     words: u32,
+    /// Nonzero (`INK_KV4_SHARE_SELECT`): the masks live here, `[group][KV head][words]`, in a
+    /// pass-shared store; zero: after each (group, KV head)'s scores in `work`.
+    masks: [u32; 2],
 }
-const _: () = assert!(size_of::<SparseArgs>() == 784 && align_of::<SparseArgs>() == 4);
+const _: () = assert!(size_of::<SparseArgs>() == 792 && align_of::<SparseArgs>() == 4);
 // Pointers are serialized as two initialized words; owners live on the same stream.
 unsafe impl Argument for SparseArgs {}
 
@@ -142,6 +235,18 @@ impl SparseArgs {
 
     pub(crate) fn mask_words(&self) -> usize {
         self.words as usize
+    }
+
+    /// Device address of group 0, KV head 0's mask, and the words from one KV head's mask to
+    /// the next (`mask_for` in wht_attention.hip).
+    pub(crate) fn mask_layout(&self) -> (u64, usize) {
+        let masks = u64::from(self.masks[0]) | u64::from(self.masks[1]) << 32;
+        if masks != 0 {
+            (masks, self.words as usize)
+        } else {
+            (self.work_address() + u64::from(self.far) * size_of::<u32>() as u64,
+             (self.far + self.words) as usize)
+        }
     }
 }
 
@@ -174,7 +279,7 @@ pub(crate) struct FoldArgs {
     emit: u32,
     head_table: u32,
 }
-const _: () = assert!(size_of::<FoldArgs>() == 824 && align_of::<FoldArgs>() == 4);
+const _: () = assert!(size_of::<FoldArgs>() == 832 && align_of::<FoldArgs>() == 4);
 // Matches the HIP struct; included buffers and the page owners live on the same stream.
 unsafe impl Argument for FoldArgs {}
 
@@ -199,6 +304,7 @@ impl FoldArgs {
             far: 0,
             top: 0,
             words: 0,
+            masks: [0; 2],
         });
         Self {
             sparse: SparseArgs { base, ..sparse },
@@ -244,7 +350,7 @@ pub(crate) struct FetchArgs {
     target: [u32; 2],
     words: u32,
 }
-const _: () = assert!(size_of::<FetchArgs>() == 796 && align_of::<FetchArgs>() == 4);
+const _: () = assert!(size_of::<FetchArgs>() == 804 && align_of::<FetchArgs>() == 4);
 // Initialized words; the output buffer remains owned through readback.
 unsafe impl Argument for FetchArgs {}
 
@@ -378,12 +484,55 @@ struct Scratch {
     layout: ScratchLayout,
 }
 
+/// `INK_KV4_SHARE_SELECT`'s pass-shared masks, `[section][entry][SELECT_GROUPS][NKV][words]`
+/// with `words` for the scratch's pages, and per entry the (first row, rows, scratch
+/// generation) of the leader's selection it holds.
+struct SharedMasks {
+    buffer: DedicatedBuffer<u32>,
+    entry_words: usize,
+    stamps: Box<[Option<(usize, usize, u64)>]>,
+}
+
+impl SharedMasks {
+    fn entry_words(pages: usize) -> usize {
+        SELECT_GROUPS * NKV * pages.div_ceil(32)
+    }
+
+    fn words(pages: usize) -> usize {
+        SHARE_SECTIONS * SHARE_ENTRIES * Self::entry_words(pages)
+    }
+}
+
 pub(crate) struct Selection {
     top: usize,
     capacity: usize,
     anchors: Box<[usize]>,
     summaries: [Option<DedicatedBuffer<u32>>; N_SLOT],
     scratch: Option<Scratch>,
+    share: ShareSelect,
+    shared: Option<SharedMasks>,
+    /// Bumped whenever the scratch (and the shared masks) are reallocated.
+    generation: u64,
+    share_stats: ShareStats,
+}
+
+/// `INK_KV4_SHARE_SELECT`: follower selections reused from their leader, and made alone
+/// because the leader's masks for the same rows were not there. Reported when dropped.
+#[derive(Default)]
+struct ShareStats {
+    reused: u64,
+    alone: u64,
+}
+
+impl Drop for ShareStats {
+    fn drop(&mut self) {
+        if self.reused + self.alone != 0 {
+            eprintln!(
+                "[inkspren] INK_KV4_SHARE_SELECT: {} selections reused from an earlier pass, {} made alone",
+                self.reused, self.alone
+            );
+        }
+    }
 }
 
 impl Selection {
@@ -412,6 +561,10 @@ impl Selection {
             anchors: anchors.into_boxed_slice(),
             summaries: std::array::from_fn(|_| None),
             scratch: None,
+            share: kv4_share_select(),
+            shared: None,
+            generation: 0,
+            share_stats: ShareStats::default(),
         })
     }
 
@@ -419,6 +572,7 @@ impl Selection {
         self.scratch
             .as_ref()
             .map_or(0, |s| s.buffer.buffer().num_bytes())
+            + self.shared.as_ref().map_or(0, |m| m.buffer.buffer().num_bytes())
             + self
                 .summaries
                 .iter()
@@ -459,8 +613,13 @@ impl Selection {
 
     fn scratch_growth_bytes(&self, end: usize) -> usize {
         self.scratch_growth(end).map_or(0, |pages| {
-            ScratchLayout::new(pages, !self.anchors.is_empty()).words() * size_of::<u32>()
+            (ScratchLayout::new(pages, !self.anchors.is_empty()).words() + self.shared_words(pages))
+                * size_of::<u32>()
         })
+    }
+
+    fn shared_words(&self, pages: usize) -> usize {
+        if self.share == ShareSelect::Off { 0 } else { SharedMasks::words(pages) }
     }
 
     fn grow(
@@ -499,6 +658,22 @@ impl Selection {
                 old.buffer.retire()?;
             }
             occupied += bytes;
+            self.generation += 1;
+            let shared = self.shared_words(pages);
+            if shared != 0 {
+                if let Some(old) = self.shared.take() {
+                    occupied -= old.buffer.buffer().num_bytes();
+                    old.buffer.retire()?;
+                }
+                device.check_required_kv(occupied, shared * size_of::<u32>())?;
+                let buffer = Self::allocate(device, shared, "WHT shared selection allocation failed")?;
+                occupied += shared * size_of::<u32>();
+                self.shared = Some(SharedMasks {
+                    buffer,
+                    entry_words: SharedMasks::entry_words(pages),
+                    stamps: vec![None; SHARE_SECTIONS * SHARE_ENTRIES].into_boxed_slice(),
+                });
+            }
         }
 
         let bound = self.summary_growth(slot, end);
@@ -528,16 +703,49 @@ impl Selection {
         Ok(())
     }
 
+    /// Issues `slot`'s attention over rows `first..first + rows` with its selector arguments.
+    /// `issue`'s flag says the masks are already in place (`INK_KV4_SHARE_SELECT`: an earlier
+    /// pass selected for these rows), so the selector kernels must not run.
     pub fn dispatch<T>(
         &mut self,
         device: &mut Device,
         slot: usize,
         first: usize,
+        rows: usize,
         base: WhtArgs,
-        issue: impl FnOnce(&mut Device, SparseArgs) -> Result<T>,
+        issue: impl FnOnce(&mut Device, SparseArgs, bool) -> Result<T>,
     ) -> Result<T> {
         let far = far_pages(first);
         let stream = device.stream.clone();
+        let role = (self.top > 0 && self.top < far).then(|| share_role(self.share, slot)).flatten();
+        let (masks, reuse, mw) = match (role, self.shared.as_mut()) {
+            (Some(role), Some(shared)) => {
+                let section = match role { ShareRole::Lead(s) | ShareRole::Follow(s) => s };
+                let entry = section * SHARE_ENTRIES + (first / PAGE_ROWS) % SHARE_ENTRIES;
+                let stamp = Some((first, rows, self.generation));
+                let (ptr, guard) = shared.buffer.buffer_mut().device_ptr_mut(&stream);
+                let address = ptr as usize + entry * shared.entry_words * size_of::<u32>();
+                match role {
+                    ShareRole::Lead(_) => {
+                        shared.stamps[entry] = stamp;
+                        (address, false, Some(guard))
+                    }
+                    ShareRole::Follow(_) if shared.stamps[entry] == stamp => {
+                        self.share_stats.reused += 1;
+                        (address, true, Some(guard))
+                    }
+                    ShareRole::Follow(_) => {
+                        if self.share_stats.alone == 0 {
+                            eprintln!("[inkspren] INK_KV4_SHARE_SELECT: slot {slot} rows {first}+{rows}: \
+                                       no leader selection for these rows, selecting alone");
+                        }
+                        self.share_stats.alone += 1;
+                        (0, false, None)
+                    }
+                }
+            }
+            _ => (0, false, None),
+        };
         let (summary, sw) = self.summaries[slot].as_mut().map_or((0, None), |owner| {
             let (ptr, guard) = owner.buffer_mut().device_ptr_mut(&stream);
             (ptr as usize, Some(guard))
@@ -569,9 +777,10 @@ impl Selection {
             far: far as u32,
             top: self.top as u32,
             words: far.div_ceil(32) as u32,
+            masks: address(masks),
         };
-        let result = issue(device, args);
-        drop((sw, ww));
+        let result = issue(device, args, reuse);
+        drop((sw, ww, mw));
         result
     }
 }

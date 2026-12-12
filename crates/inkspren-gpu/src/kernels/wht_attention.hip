@@ -32,8 +32,11 @@ struct SparseArgs {
     WhtArgs base;
     WideWords summary, work, pins, counters;
     uint style, far, top, words;
+    // Nonzero (INK_KV4_SHARE_SELECT, lever 18): the masks live here, [group][KV head][words],
+    // in a store shared by a looped layer's passes; zero: after each scores row in `work`.
+    WideWords masks;
 };
-static_assert(sizeof(SparseArgs) == 784 && alignof(SparseArgs) == 4);
+static_assert(sizeof(SparseArgs) == 792 && alignof(SparseArgs) == 4);
 
 struct FoldArgs {
     SparseArgs sparse;
@@ -42,7 +45,7 @@ struct FoldArgs {
     // Nonzero: `table` holds one frame per (page, KV head), `[page - begin][g]`; zero: one per page.
     uint head_table;
 };
-static_assert(sizeof(FoldArgs) == 824 && alignof(FoldArgs) == 4);
+static_assert(sizeof(FoldArgs) == 832 && alignof(FoldArgs) == 4);
 
 // Exact-recent hybrid: the native paged splits are reduced into an external
 // [row][head][HD+2] buffer while A.part_off is reused for the far fold's packed state.
@@ -53,9 +56,14 @@ struct RecentArgs {
 };
 static_assert(sizeof(RecentArgs) == 712 && alignof(RecentArgs) == 4);
 
+__device__ inline uint *score_for(SparseArgs a, uint group, uint g) {
+    return reinterpret_cast<uint *>(a.work.value()) + (size_t(group) * NKV + g) * (a.far + a.words);
+}
+
 __device__ inline uint *mask_for(SparseArgs a, uint group, uint g) {
-    return reinterpret_cast<uint *>(a.work.value()) +
-        (size_t(group) * NKV + g) * (a.far + a.words) + a.far;
+    if (a.masks.value() != 0)
+        return reinterpret_cast<uint *>(a.masks.value()) + (size_t(group) * NKV + g) * a.words;
+    return score_for(a, group, g) + a.far;
 }
 
 template<class Summary>
@@ -243,7 +251,7 @@ __device__ __forceinline__ void select_pages(SparseArgs a, float *A) {
     const uint group = blockIdx.x, g = blockIdx.y;
     const uint first = group*Group, end = min(first+Group,c.tokens);
     auto *mask = mask_for(a,group,g);
-    auto *score = mask - a.far;
+    auto *score = score_for(a,group,g);
     const auto *pins = reinterpret_cast<const uint *>(a.pins.value());
     const auto *wht = reinterpret_cast<const sp::Wht2 *>(a.summary.value());
     const auto *quest = reinterpret_cast<const sp::Quest *>(a.summary.value());
@@ -368,7 +376,7 @@ __device__ __forceinline__ void score_pages(SparseArgs a, float *A) {
     if (begin >= a.far) return;
     const uint stop = min(a.far, begin + select_tile_pages);
     const uint first = group*Group, end = min(first+Group,c.tokens);
-    auto *score = mask_for(a,group,g) - a.far;
+    auto *score = score_for(a,group,g);
     const auto *pins = reinterpret_cast<const uint *>(a.pins.value());
     const auto *wht = reinterpret_cast<const sp::Wht2 *>(a.summary.value());
     const auto *quest = reinterpret_cast<const sp::Quest *>(a.summary.value());
@@ -469,7 +477,7 @@ template<uint Group>
 __device__ __forceinline__ void top_pages(SparseArgs a) {
     const uint tid = threadIdx.x, lane = tid & 31u, wave = tid >> 5;
     auto *mask = mask_for(a, blockIdx.x, blockIdx.y);
-    const auto *score = mask - a.far;
+    const auto *score = score_for(a, blockIdx.x, blockIdx.y);
     __shared__ uint hist[256], prefix, remaining, equal_base;
     __shared__ uint counts[8];
     for (uint i = tid; i < a.words; i += 256) mask[i] = 0;
@@ -1583,7 +1591,7 @@ struct FetchArgs {
     WideWords target;
     uint words;
 };
-static_assert(sizeof(FetchArgs) == 796 && alignof(FetchArgs) == 4);
+static_assert(sizeof(FetchArgs) == 804 && alignof(FetchArgs) == 4);
 } // namespace
 
 // Fold masks remain per query group/KV head; the cold payloads each KV head requests are

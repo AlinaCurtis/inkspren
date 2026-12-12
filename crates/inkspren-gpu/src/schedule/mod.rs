@@ -125,10 +125,10 @@ fn trace_head_masks(
         return;
     };
     let far = a.far as usize;
-    let row = far + a.mask_words();
-    // SAFETY: group 0's rows lie inside the selector scratch, which outlives this stream-ordered copy;
-    // the view is leaked, never freed.
-    let view = unsafe { crate::driver::upgrade_ptr::<u32>(stream, a.work_address(), NKV * row) }
+    let (base, row) = a.mask_layout();
+    // SAFETY: group 0's masks lie inside the selector scratch or the pass-shared store, which
+    // outlive this stream-ordered copy; the view is leaked, never freed.
+    let view = unsafe { crate::driver::upgrade_ptr::<u32>(stream, base, (NKV - 1) * row + a.mask_words()) }
         .expect("wrap selector scratch");
     let host = stream.clone_dtoh(&view);
     crate::driver::leak_slice(view);
@@ -144,7 +144,7 @@ fn trace_head_masks(
         cache_pages as u32,
     ];
     for g in 0..NKV {
-        record.extend_from_slice(&host[g * row + far..][..words]);
+        record.extend_from_slice(&host[g * row..][..words]);
     }
     let bytes: Vec<u8> = record.iter().flat_map(|w| w.to_le_bytes()).collect();
     let mut out = trace.lock().unwrap();
@@ -663,10 +663,12 @@ impl<'a> Step<'a> {
         } else {
             (0, None)
         };
-        let mut attend = |device: &mut Device, sparse: Option<SparseArgs>| -> Result<()> {
+        // `reused`: an earlier pass of this layer already selected these rows' pages
+        // (INK_KV4_SHARE_SELECT), so the masks are in place and the selector must not run.
+        let mut attend = |device: &mut Device, sparse: Option<SparseArgs>, reused: bool| -> Result<()> {
             let groups = if independent { rows } else { rows.div_ceil(QUERY_GROUP) };
             let scored = sparse.filter(|a| a.top > 0 && a.top < a.far);
-            if let Some(a) = scored {
+            if let Some(a) = scored.filter(|_| !reused) {
                 // Score page tiles across the device, then pick each group's top pages.
                 let (score, topk) = if independent {
                     (KernelId::WhtSelectScoreIndependent, KernelId::WhtSelectTopkIndependent)
@@ -947,11 +949,11 @@ impl<'a> Step<'a> {
             Ok(())
         };
         if let Some(s) = &mut pool.selection {
-            s.dispatch(self.device, slot, pos, prepared, |device, args| {
-                attend(device, Some(args))
+            s.dispatch(self.device, slot, pos, rows, prepared, |device, args, reused| {
+                attend(device, Some(args), reused)
             })?;
         } else {
-            attend(self.device, None)?;
+            attend(self.device, None, false)?;
         }
         drop((table_guard, partial_guard));
         if let Some((args, guard)) = recent {
