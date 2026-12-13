@@ -1331,11 +1331,12 @@ impl Pool {
                 .cold
                 .proportional_cache_reserve_bytes(self.pages + payload, self.payload_cap);
         let free = device.pager_headroom(occupied, reserve)?.available();
-        let fits = workspace <= free && payload <= self.payload_room(free - workspace);
+        let physical_total = physical_prefill_bytes(workspace, payload, self.mode.page_bytes());
+        let fits = physical_total <= free && payload <= self.payload_room(free - workspace);
         let arena_room = device
-            .pager_headroom(occupied, 0)?
+            .physical_headroom(0)?
             .available()
-            .saturating_sub(workspace + payload * self.mode.page_bytes());
+            .saturating_sub(physical_total);
         Ok(fits && arena_room >= scratch)
     }
 
@@ -2077,6 +2078,31 @@ impl Pool {
     }
 }
 
+/// Physical VRAM consumed by `workspace` metadata buffers plus `pages` dedicated
+/// `DevicePage` allocations. On CUDA, `cuMemAlloc` sub-allocates buffers smaller than
+/// 2 MiB from 2 MiB driver slabs without crossing slab boundaries (`15` 132 KiB KV4
+/// pages per 2 MiB slab, leaving 68 KiB unused per slab), plus up to two 2 MiB slab
+/// tails across the separate table, summary, selection, and partial-row allocations.
+fn physical_prefill_bytes(workspace: usize, pages: usize, page_bytes: usize) -> usize {
+    const CUDA_SLAB_BYTES: usize = 2 << 20;
+    if cfg!(feature = "cuda") && page_bytes > 0 && page_bytes < CUDA_SLAB_BYTES {
+        let per_slab = CUDA_SLAB_BYTES / page_bytes;
+        let page_slabs = if pages == 0 {
+            0
+        } else {
+            pages.div_ceil(per_slab) * CUDA_SLAB_BYTES
+        };
+        let workspace_slack = if workspace == 0 {
+            0
+        } else {
+            2 * CUDA_SLAB_BYTES
+        };
+        workspace + workspace_slack + page_slabs
+    } else {
+        workspace + pages * page_bytes
+    }
+}
+
 #[cfg(all(test, all(feature = "rocm", feature = "iq3")))]
 #[test]
 fn trial_never_turns_rejected_suffix_into_an_eviction_source() {
@@ -2188,4 +2214,29 @@ fn snapshot_excludes_preallocated_unsealed_pages() -> Result<()> {
     assert_eq!(pool.live_page_count(&pool.visits[0]), 1_429);
     assert_eq!(pool.snapshot_bytes(), 1_429 * Mode::Kv4.page_bytes());
     Ok(())
+}
+
+#[test]
+fn physical_prefill_bytes_accounts_for_cuda_2mib_slab_packing() {
+    let page_bytes = Mode::Kv4.page_bytes();
+    assert_eq!(page_bytes, 135_168);
+    assert_eq!(physical_prefill_bytes(0, 0, page_bytes), 0);
+    assert_eq!(physical_prefill_bytes(0, 3, 2 << 20), 6 << 20);
+    if cfg!(feature = "cuda") {
+        let mib = 1usize << 20;
+        let workspace = 34 * mib + 147_456;
+        let headroom = 906 * mib;
+        let min_wide = 287 * mib;
+        // 68,107 tokens = 533 pages/slot * 8 slots = 4,264 KV4 pages -> 285 * 2 MiB slabs (570 MiB).
+        let phys_68k = physical_prefill_bytes(workspace, 4_264, page_bytes);
+        assert_eq!(phys_68k - workspace, (285 * 2 + 4) * mib);
+        assert!(headroom.saturating_sub(phys_68k) >= min_wide);
+        // 70,033 tokens = 548 pages/slot * 8 slots = 4,384 KV4 pages -> 293 * 2 MiB slabs (586 MiB).
+        // Logical accounting underestimated this by ~21 MiB of slab tails and missed min_wide (287 MiB).
+        let logical_70k = workspace + 4_384 * page_bytes;
+        let phys_70k = physical_prefill_bytes(workspace, 4_384, page_bytes);
+        assert_eq!(phys_70k - workspace, (293 * 2 + 4) * mib);
+        assert!(headroom.saturating_sub(logical_70k) >= min_wide);
+        assert!(headroom.saturating_sub(phys_70k) < min_wide);
+    }
 }
