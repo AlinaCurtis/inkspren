@@ -2354,7 +2354,8 @@ fn fresh_session(engine: &mut Engine, eos: u32) -> Session<'_> {
 }
 
 /// Logs the KV4 page format when `INK_KV4_V2` changes it (lever 22).
-/// Page-selection switches (levers 18 and 19, `PAGE_SELECT.md`), when set.
+/// Page-selection switches (levers 18 and 19, `PAGE_SELECT.md`; lever 28, `PAGE_SCORER.md`),
+/// when set.
 fn log_page_select() {
     use cache::pager::wht::{kv4_share_select, kv4_top, ShareSelect};
     let share = match kv4_share_select() {
@@ -2367,6 +2368,13 @@ fn log_page_select() {
     }
     if let Some(share) = share {
         eprintln!("[inkspren] cache: INK_KV4_SHARE_SELECT: {share}");
+    }
+    match cache::pager::wht::kv4_scorer() {
+        0 => {}
+        cache::pager::wht::V2_KMEANS => eprintln!(
+            "[inkspren] cache: INK_KV4_SCORER=kmeans: far pages scored by 8 k-means cluster sketches (lever 28)"),
+        _ => eprintln!(
+            "[inkspren] cache: INK_KV4_SCORER=lse: far pages scored by log-sum-exp over the WHT2 sketch (lever 28)"),
     }
 }
 

@@ -213,12 +213,12 @@ impl Engine {
     /// sliding-window state, every full slot's pages and, with a selection, its summaries.
     #[cfg(any(feature = "rocm", feature = "cuda"))]
     fn kv4_checkpoint_estimate(&self, pos: usize) -> usize {
-        use crate::cache::pager::wht::{summary_words, Mode, PAGE_ROWS};
+        use crate::cache::pager::wht::{km_words, summary_words, Mode, PAGE_ROWS};
         let shape = self.device.prefix_shape_at(&self.cache, pos, 0);
         let full_slots = (0..N_SLOT).filter(|&s| self.cache.is_full(s)).count();
         let pages = pos.div_ceil(PAGE_ROWS) * Mode::Kv4.page_bytes();
         let summaries = if self.pager_policy.kv4 == Some(crate::Kv4Selection::Sparse) {
-            summary_words(pos) * size_of::<u32>()
+            (summary_words(pos) + km_words(pos)) * size_of::<u32>()
         } else {
             0
         };
@@ -236,7 +236,7 @@ impl Engine {
         keep_free: usize,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Restored> {
-        use crate::cache::pager::wht::{kv4_top, kv4_v2, DiskLayout, Mode, Pool, Selection, SnapSource};
+        use crate::cache::pager::wht::{kv4_format, kv4_top, DiskLayout, Mode, Pool, Selection, SnapSource};
         let shape = &checkpoint.dense;
         let dense_bytes = self.device.prefix_state_bytes_at(&self.cache, *shape) as u64;
         let Ok(Some(layout)) = DiskLayout::read(file, dense_bytes) else {
@@ -247,7 +247,7 @@ impl Engine {
         {
             return Ok(Restored::Unreadable);
         }
-        if layout.mode != Mode::Kv4 || layout.v2 != kv4_v2() || layout.has_recent {
+        if layout.mode != Mode::Kv4 || layout.v2 != kv4_format() || layout.has_recent {
             return Ok(Restored::Incompatible);
         }
         if cancelled() {
@@ -356,11 +356,15 @@ impl Engine {
         let _ = writeln!(out, "v8_on_spill={}", self.pager_policy.v8_on_spill);
         #[cfg(any(feature = "rocm", feature = "cuda"))]
         {
-            use crate::cache::pager::wht::{kv4_v2, summary_words, Mode, PAGE_ROWS};
+            use crate::cache::pager::wht::{kv4_scorer, kv4_v2, km_words, summary_words, Mode, PAGE_ROWS};
             let _ = writeln!(out, "auto_sparse={}", self.pager_policy.auto_sparse);
             let _ = writeln!(out, "kv4_v2={}", kv4_v2());
             let _ = writeln!(out, "kv4_page_bytes={} page_rows={PAGE_ROWS} summary_words={}",
                 Mode::Kv4.page_bytes(), summary_words(PAGE_ROWS));
+            // Lever 28: only when set, so stores written without it keep their key.
+            if kv4_scorer() != 0 {
+                let _ = writeln!(out, "kv4_scorer={} km_words={}", kv4_scorer(), km_words(PAGE_ROWS));
+            }
         }
         let _ = writeln!(out, "guidance={:?}", self.guidance());
         let _ = writeln!(out, "patch_cache_key={:016x}", self.device.patch_cache_key());

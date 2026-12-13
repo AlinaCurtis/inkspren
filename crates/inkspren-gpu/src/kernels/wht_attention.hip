@@ -23,6 +23,11 @@ struct WhtArgs {
 };
 static_assert(sizeof(WhtArgs) == 736 && alignof(WhtArgs) == 4);
 constexpr uint v2_grid = 1u, v2_center = 2u;
+// Lever 28 (INK_KV4_SCORER=kmeans): pages carry k-means cluster sketches (sp::summarize_kmeans)
+// and the selector scores them by log-sum-exp. Shares the format-flags word with KV4 v2.
+constexpr uint v2_kmeans = 4u;
+// INK_KV4_SCORER=lse: today's WHT2 sketch, scored by log-sum-exp instead of max.
+constexpr uint v2_lse = 8u;
 
 __device__ inline const float *mean_key(const WhtArgs &a, uint g) {
     return reinterpret_cast<const float *>(a.mu.value()) + (size_t(a.visit) * NKV + g) * HD;
@@ -35,8 +40,10 @@ struct SparseArgs {
     // Nonzero (INK_KV4_SHARE_SELECT, lever 18): the masks live here, [group][KV head][words],
     // in a store shared by a looped layer's passes; zero: after each scores row in `work`.
     WideWords masks;
+    // v2_kmeans (lever 28): the slot's sp::KmHigh entries, [page][KV head]; zero otherwise.
+    WideWords km;
 };
-static_assert(sizeof(SparseArgs) == 792 && alignof(SparseArgs) == 4);
+static_assert(sizeof(SparseArgs) == 800 && alignof(SparseArgs) == 4);
 
 struct FoldArgs {
     SparseArgs sparse;
@@ -45,7 +52,7 @@ struct FoldArgs {
     // Nonzero: `table` holds one frame per (page, KV head), `[page - begin][g]`; zero: one per page.
     uint head_table;
 };
-static_assert(sizeof(FoldArgs) == 832 && alignof(FoldArgs) == 4);
+static_assert(sizeof(FoldArgs) == 840 && alignof(FoldArgs) == 4);
 
 // Exact-recent hybrid: the native paged splits are reduced into an external
 // [row][head][HD+2] buffer while A.part_off is reused for the far fold's packed state.
@@ -67,7 +74,8 @@ __device__ inline uint *mask_for(SparseArgs a, uint group, uint g) {
 }
 
 template<class Summary>
-__device__ void make_summary(const SparseArgs a, const half *kv, float *scratch) {
+__device__ void make_summary(const SparseArgs a, const half *kv, float *scratch,
+                             sp::KmScratch *km = nullptr) {
     const auto l = pool::Layout{page_rows, 1, pool::Mode(a.base.mode)};
     const auto *code = reinterpret_cast<const uint *>(kv);
     const auto *scale = reinterpret_cast<const ink_f16 *>(code + l.words_per_page());
@@ -75,6 +83,14 @@ __device__ void make_summary(const SparseArgs a, const half *kv, float *scratch)
     const auto sums = reinterpret_cast<Summary *>(a.summary.value());
     sp::summarize(sums[pg*NKV+g], code, scale, l, a.base.valid_rows, pg, g, threadIdx.x, scratch,
                   (a.base.v2 & v2_grid) != 0);
+    if constexpr (std::is_same_v<Summary, sp::Wht2>) {
+        if ((a.base.v2 & v2_kmeans) && km) {
+            __syncthreads();
+            auto *high = reinterpret_cast<sp::KmHigh *>(a.km.value());
+            sp::summarize_kmeans(sums[pg*NKV+g], high[pg*NKV+g], code, scale, l, a.base.valid_rows,
+                                 g, threadIdx.x, scratch, *km);
+        }
+    }
 }
 
 __device__ inline pool::Layout layout(uint mode) { return {page_rows, 1, pool::Mode(mode)}; }
@@ -166,16 +182,24 @@ extern "C" __global__ void k_wht_import_page(const half *source, half *target, u
     }
 }
 
-// Per-head Wht2 sketch of the freshly imported page, keyed by its logical page id.
+// Per-head Wht2 sketch of the freshly imported page, keyed by its logical page id. With
+// v2_kmeans the k-means clusters replace the sketch; `km` holds the slot's KmHigh entries.
 extern "C" __global__ void k_wht_import_summary(const half *page, void *summary, uint logical_page,
-                                                uint v2) {
+                                                uint v2, void *km) {
     const auto l = pool::Layout{page_rows, 1, pool::Mode::KV4};
     const auto *code = reinterpret_cast<const uint *>(page);
     const auto *scale = reinterpret_cast<const ink_f16 *>(code + l.words_per_page());
     auto *sums = reinterpret_cast<sp::Wht2 *>(summary);
     __shared__ float scratch[4];
+    __shared__ sp::KmScratch kms;
     sp::summarize(sums[logical_page * NKV + blockIdx.x], code, scale, l, page_rows,
                   logical_page, blockIdx.x, threadIdx.x, scratch, (v2 & v2_grid) != 0);
+    if ((v2 & v2_kmeans) && km) {
+        __syncthreads();
+        auto *high = reinterpret_cast<sp::KmHigh *>(km);
+        sp::summarize_kmeans(sums[logical_page * NKV + blockIdx.x], high[logical_page * NKV + blockIdx.x],
+                             code, scale, l, page_rows, blockIdx.x, threadIdx.x, scratch, kms);
+    }
 }
 
 namespace {
@@ -212,7 +236,8 @@ INK_KERNEL(k_wht_append) {
 INK_KERNEL(k_wht_summary) {
     const auto a = arg<SparseArgs>(packed_args);
     __shared__ float scratch[4];
-    if (a.style == 1) make_summary<sp::Wht2>(a, KV, scratch);
+    __shared__ sp::KmScratch km;
+    if (a.style == 1) make_summary<sp::Wht2>(a, KV, scratch, &km);
     else make_summary<sp::Quest>(a, KV, scratch);
 }
 #endif
@@ -235,7 +260,8 @@ INK_KERNEL(k_wht_seal_chunk) {
     a.base.valid_rows = page_rows;
     const auto *page = reinterpret_cast<const half *>(table[p - f.begin]);
     __shared__ float scratch[4];
-    if (a.style == 1) make_summary<sp::Wht2>(a, page, scratch);
+    __shared__ sp::KmScratch km;
+    if (a.style == 1) make_summary<sp::Wht2>(a, page, scratch, &km);
     else make_summary<sp::Quest>(a, page, scratch);
 }
 
@@ -250,6 +276,7 @@ __device__ __forceinline__ void select_pages(SparseArgs a, float *A) {
     const uint tid = threadIdx.x, lane = tid & 31u, wave = tid >> 5;
     const uint group = blockIdx.x, g = blockIdx.y;
     const uint first = group*Group, end = min(first+Group,c.tokens);
+    if (a.base.v2 & (v2_kmeans | v2_lse)) ink_trap();  // INK_KV4_SCORER: only the split selector scores it
     auto *mask = mask_for(a,group,g);
     auto *score = score_for(a,group,g);
     const auto *pins = reinterpret_cast<const uint *>(a.pins.value());
@@ -390,6 +417,71 @@ __device__ __forceinline__ void score_pages(SparseArgs a, float *A) {
         sink[i/3][i%3] = c.arena(A, first+i/3)[c.attn.sink_off + g*3+i%3];
     __syncthreads();
     const auto pinned = [&](uint p) { return pins && ((pins[p/32] >> (p%32)) & 1u); };
+    if (a.style == 1 && (a.base.v2 & (v2_kmeans | v2_lse))) {
+        // Lever 28: one page per warp pass; lane = (cluster or sub-block, quarter of the dims).
+        // Score = log-sum-exp over the group's rows, the 3 query heads and the 8 clusters of
+        // q.centre * scale + ln(rows in the cluster) - sink: an estimate of the page's mass.
+        // v2_lse: the same over today's 2-bit sub-block sketch (16 rows each, so no size term).
+        const bool kmeans = (a.base.v2 & v2_kmeans) != 0;
+        const auto *high = reinterpret_cast<const sp::KmHigh *>(a.km.value());
+        const uint cl = lane >> 2, quarter = lane & 3u;
+        for (uint p = begin + wave; p < stop; p += 8) {
+            const auto &s = wht[p * NKV + g];
+            float kc[32], scale, logn;
+            if (kmeans) {
+                const auto &h = high[p * NKV + g];
+                const uint *w = cl < 4 ? &s.k_sk[0][0] + 16 * cl + 4 * quarter : &h.codes[cl - 4][4 * quarter];
+                scale = ink_from_f16(cl < 4 ? s.sc_sk[cl] : h.sc[cl - 4]);
+                logn = ink_from_f16(cl < 4 ? s.sc_sk[4 + cl] : h.logn[cl - 4]);
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i) {
+                    const uint word = w[i];
+                    #pragma unroll
+                    for (uint j = 0; j < 8; ++j) kc[8 * i + j] = float(int((word >> (4u * j)) & 0xFu) - 8);
+                }
+            } else {
+                constexpr float lm2[4] = {-1.5104176f, -0.45278004f, 0.45278004f, 1.5104176f};
+                const uint w0 = s.k_sk[cl][quarter * 2], w1 = s.k_sk[cl][quarter * 2 + 1];
+                scale = ink_from_f16(s.sc_sk[cl]);
+                logn = scale > 0.f ? 0.f : -INFINITY;  // empty sub-blocks never score
+                #pragma unroll
+                for (uint i = 0; i < 16; ++i) {
+                    kc[i]      = lm2[(w0 >> (2u * i)) & 3u];
+                    kc[16 + i] = lm2[(w1 >> (2u * i)) & 3u];
+                }
+            }
+            float m = -INFINITY, z = 0.f;
+            const uint nrows = end - first;
+            for (uint r = 0; r < nrows; ++r) {
+                #pragma unroll
+                for (uint hh = 0; hh < 3; ++hh) {
+                    const auto *qh = reinterpret_cast<const float4 *>(q[r][hh][quarter]);
+                    float x = 0.f;
+                    #pragma unroll
+                    for (uint i = 0; i < 8; ++i) {
+                        const float4 v = qh[i];
+                        x += v.x * kc[4 * i];
+                        x += v.y * kc[4 * i + 1];
+                        x += v.z * kc[4 * i + 2];
+                        x += v.w * kc[4 * i + 3];
+                    }
+                    x += ink_subwarp_xor<4>(x, 1);
+                    x += ink_subwarp_xor<4>(x, 2);
+                    const float v = x * scale + logn - sink[r][hh];
+                    // Running log-sum-exp; quarters 1-3 hold copies of quarter 0's value.
+                    if (quarter == 0 && v > -INFINITY) {
+                        if (v > m) { z = z * expf(m - v) + 1.f; m = v; }
+                        else z += expf(v - m);
+                    }
+                }
+            }
+            const float m_all = simd_max(m);
+            const float z_all = simd_sum(m_all > -INFINITY && m > -INFINITY ? z * expf(m - m_all) : 0.f);
+            const float best = m_all > -INFINITY ? m_all + logf(z_all) : -INFINITY;
+            if (lane == 0) score[p] = sp::order(pinned(p) ? sp::pin_score : best);
+        }
+        return;
+    }
     if (a.style == 1) {
         // Two pages per warp pass: every staged Q float4 feeds both pages' sketches.
         constexpr float lm2[4] = {-1.5104176f, -0.45278004f, 0.45278004f, 1.5104176f};
@@ -1591,7 +1683,7 @@ struct FetchArgs {
     WideWords target;
     uint words;
 };
-static_assert(sizeof(FetchArgs) == 804 && alignof(FetchArgs) == 4);
+static_assert(sizeof(FetchArgs) == 812 && alignof(FetchArgs) == 4);
 } // namespace
 
 // Fold masks remain per query group/KV head; the cold payloads each KV head requests are

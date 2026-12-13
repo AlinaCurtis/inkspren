@@ -364,6 +364,7 @@ fn cuda_hip_kv4_oracle() -> Result<()> {
         top: TOP as u32,
         words: words as u32,
         masks: [0, 0],
+        km: [0, 0],
     };
     // Append across every page boundary, including a final 1+2 tail crossing.
     let mut pos = 0;
@@ -935,6 +936,7 @@ fn split_selector_matches_fused() -> Result<()> {
             top: TOP as u32,
             words: mask_words as u32,
             masks: [0, 0],
+            km: [0, 0],
         };
         let grid = (groups as u32, NKV as u32, 1);
         let tiles = far.div_ceil(SELECT_TILE_PAGES) as u32;
@@ -1025,6 +1027,7 @@ fn cuda_hip_kv4_v2_encode() -> Result<()> {
         top: 0,
         words: 0,
         masks: [0, 0],
+        km: [0, 0],
     };
     let input_rows = input(0, rows, false);
     let mut arena = stream.clone_htod(&input_rows)?;
@@ -1099,4 +1102,369 @@ fn cuda_hip_kv4_v2_encode() -> Result<()> {
     }
     eprintln!("KV4 v2 encode: codes {codes_seen:?}, worst |error| {worst:.3} steps");
     Ok(())
+}
+
+/// Lever 28 (`INK_KV4_SCORER`): the seal kernel's k-means summary against a CPU k-means of the
+/// same 4-bit keys, and the split selector's k-means and LSE scores against a CPU reference.
+#[test]
+#[ignore = "requires an explicitly assigned ROCm or CUDA GPU; no model required"]
+fn cuda_kv4_scorer_kmeans_and_lse() -> Result<()> {
+    const WHT2_WORDS: usize = 104;
+    let ctx = driver::new_context(driver::device_ordinal()?)?;
+    driver::validate_device(&ctx)?;
+    let stream = ctx.new_stream()?;
+    let module = driver::load_module(
+        &ctx,
+        include_bytes!(concat!(env!("OUT_DIR"), "/wht_attention.module")),
+    )?;
+    let mut raw_params = vec![1.; NH * (HD + 16)];
+    raw_params.extend(std::iter::repeat_n(0., EXT * 16));
+    let params = stream.clone_htod(&raw_params)?;
+    let null = 0u64;
+    let launch = |id: KernelId, packed: ArgPack, arena: &Buffer<f32>, grid, threads| -> Result<()> {
+        let fun = module.load_function(id.name())?;
+        let mut builder = stream.launch_builder(&fun);
+        builder.arg(&null).arg(&params).arg(arena).arg(&null).arg(&null).arg(&null).arg(&packed);
+        unsafe {
+            builder.launch(LaunchConfig { grid_dim: grid, block_dim: (threads, 1, 1), shared_mem_bytes: 0 })?
+        };
+        Ok(())
+    };
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    // f16 bits of a non-negative value in the normal range (or zero), round to nearest.
+    let to_f16 = |v: f64| -> u32 {
+        if v == 0. { return 0; }
+        let mut e = v.log2().floor() as i32;
+        let mut m = ((v / 2f64.powi(e) - 1.) * 1024.).round() as u32;
+        if m == 1024 { m = 0; e += 1; }
+        ((e + 15) as u32) << 10 | m
+    };
+    let f16 = |b: u16| -> f64 {
+        let e = i32::from((b >> 10) & 31);
+        let m = f64::from(b & 1023);
+        let v = if e == 0 { m / 1024. * 2f64.powi(-14) } else if e == 31 {
+            if m == 0. { f64::INFINITY } else { f64::NAN }
+        } else { (1. + m / 1024.) * 2f64.powi(e - 15) };
+        if b & 0x8000 != 0 { -v } else { v }
+    };
+
+    // A. Summary: one page of random keys through append + seal with V2_KMEANS.
+    let rows = PAGE_ROWS;
+    let mut arena_rows = vec![0f32; rows * STRIDE];
+    for value in &mut arena_rows {
+        *value = ((next() % 2001) as f32 - 1000.) / 1000.;
+    }
+    let arena = stream.clone_htod(&arena_rows)?;
+    let page: Buffer<u16> = stream.alloc_zeros(PAGE_BYTES / 2)?;
+    let table = stream.clone_htod(&[page.device_ptr(&stream).0 as u64])?;
+    let summary: Buffer<u32> = stream.alloc_zeros(SUMMARY_WORDS)?;
+    let km: Buffer<u32> = stream.alloc_zeros(KM_WORDS)?;
+    let mut base = args(0, rows);
+    base.v2 = V2_KMEANS;
+    let sparse = SparseArgs {
+        base,
+        summary: address(summary.device_ptr(&stream).0 as usize),
+        work: [0, 0],
+        pins: [0, 0],
+        counters: [0, 0],
+        style: 1,
+        far: 0,
+        top: 0,
+        words: 0,
+        masks: [0, 0],
+        km: address(km.device_ptr(&stream).0 as usize),
+    };
+    let fold = FoldArgs::new(base, Some(sparse), table.device_ptr(&stream).0 as usize, 0, 0..1, rows, true);
+    launch(KernelId::WhtAppendChunk, ArgPack::new(&[fold]), &arena, (rows as u32, NKV as u32, 1), 128)?;
+    launch(KernelId::WhtSealChunk, ArgPack::new(&[fold]), &arena, (NKV as u32, 1, 1), 128)?;
+    let page_words = stream.clone_dtoh(&page)?;
+    let sum_words = stream.clone_dtoh(&summary)?;
+    let km_words = stream.clone_dtoh(&km)?;
+    stream.synchronize()?;
+    let bytes: Vec<u8> = page_words.into_iter().flat_map(u16::to_le_bytes).collect();
+    let mut exact_heads = 0;
+    let mut worst = 0f64;
+    for g in 0..NKV {
+        // The page's 4-bit keys, decoded exactly.
+        let keys: Vec<[f64; HD]> = (0..rows).map(|row| {
+            let i = g * PAGE_ROWS + row;
+            let scale = f16(u16::from_le_bytes(bytes[CODE_BYTES + 2 * i..][..2].try_into().unwrap()));
+            std::array::from_fn(|d| (f64::from((bytes[i * HD / 2 + d / 2] >> ((d % 2) * 4)) & 15) - 8.) * scale)
+        }).collect();
+        // CPU k-means: 8 clusters from the 16-row sub-block means, 10 Lloyd steps, ties low.
+        let mut centre: Vec<[f64; HD]> = (0..8).map(|c| std::array::from_fn(|d| {
+            (0..16).map(|t| keys[16 * c + t][d]).sum::<f64>() / 16.
+        })).collect();
+        let mut count = [16usize; 8];
+        for _ in 0..10 {
+            let assign: Vec<usize> = keys.iter().map(|k| {
+                let dist = |c: &[f64; HD]| (0..HD).map(|d| (k[d] - c[d]).powi(2)).sum::<f64>();
+                (0..8).fold(0, |best, c| if dist(&centre[c]) < dist(&centre[best]) { c } else { best })
+            }).collect();
+            count = [0; 8];
+            let mut sum = vec![[0f64; HD]; 8];
+            for (k, &a) in keys.iter().zip(&assign) {
+                count[a] += 1;
+                for d in 0..HD { sum[a][d] += k[d]; }
+            }
+            for c in 0..8 {
+                if count[c] > 0 {
+                    for d in 0..HD { centre[c][d] = sum[c][d] / count[c] as f64; }
+                }
+            }
+        }
+        // The engine's clusters: 0-3 in the WHT2 sketch words, 4-7 in the KmHigh entry.
+        let s = &sum_words[g * WHT2_WORDS..][..WHT2_WORDS];
+        let h = &km_words[g * 68..][..68];
+        let half = |w: &[u32], i: usize| (w[i / 2] >> (16 * (i % 2))) as u16;
+        let mut gpu_count = [0usize; 8];
+        for c in 0..8 {
+            let (codes, scale, logn) = if c < 4 {
+                (&s[16 * c..][..16], f16(half(&s[96..], c)), f16(half(&s[96..], 4 + c)))
+            } else {
+                (&h[16 * (c - 4)..][..16], f16(half(&h[64..], c - 4)), f16(half(&h[66..], c - 4)))
+            };
+            gpu_count[c] = if logn == f64::NEG_INFINITY { 0 } else { logn.exp().round() as usize };
+            if count[c] > 0 {
+                for d in 0..HD {
+                    let got = (f64::from((codes[d / 8] >> (4 * (d % 8))) & 15) - 8.) * scale;
+                    worst = worst.max((got - centre[c][d]).abs() / scale);
+                }
+            }
+        }
+        if gpu_count == count { exact_heads += 1; } else {
+            eprintln!("head {g}: cluster sizes GPU {gpu_count:?} CPU {count:?}");
+        }
+    }
+    eprintln!("k-means summary: {exact_heads}/8 heads with the CPU's cluster sizes, worst centroid error {worst:.3} steps");
+    assert!(exact_heads >= 7, "k-means cluster sizes differ from the CPU on {} heads", 8 - exact_heads);
+    // The packer rounds with the fp32 scale and stores it as f16: up to 7 * 2^-11 steps more.
+    assert!(worst <= 0.5 + 7. / 2048. + 1e-6, "centroid off the nearest 4-bit level: {worst}");
+
+    // B. Scores: random WHT2 + KmHigh summaries, random queries; GPU vs CPU log-sum-exp.
+    for (mode, far, rows, independent) in [
+        (V2_KMEANS, 300, 16, false), (V2_KMEANS, 129, 1, false), (V2_KMEANS, 77, 3, true),
+        (V2_LSE, 300, 16, false), (V2_LSE, 65, 1, false),
+    ] {
+        let mut words = vec![0u32; far * NKV * WHT2_WORDS];
+        let mut high = vec![0u32; far * NKV * 68];
+        let pos_scale = |next: &mut dyn FnMut() -> u64| ((9 + next() % 6) << 10 | next() % 1024) as u32;
+        for (sm, hm) in words.chunks_exact_mut(WHT2_WORDS).zip(high.chunks_exact_mut(68)) {
+            for w in &mut sm[..64] { *w = next() as u32; }
+            for w in &mut hm[..64] { *w = next() as u32; }
+            for i in 0..8 {
+                let sc = if mode == V2_LSE && next() % 23 == 0 { 0 } else { pos_scale(&mut next) };
+                sm[96 + i / 2] |= sc << (16 * (i % 2));
+            }
+            for i in 0..4 {
+                hm[64 + i / 2] |= pos_scale(&mut next) << (16 * (i % 2));
+                // ln of 1..=40 rows (f16), or an empty cluster
+                let n = next() % 41;
+                let ln = if n == 0 { 0xfc00u32 } else { to_f16((n as f64).ln()) };
+                hm[66 + i / 2] |= ln << (16 * (i % 2));
+                if mode == V2_KMEANS {
+                    let n = 1 + next() % 40;
+                    let ln = to_f16((n as f64).ln());
+                    sm[96 + (4 + i) / 2] = (sm[96 + (4 + i) / 2] & !(0xffff << (16 * (i % 2)))) | ln << (16 * (i % 2));
+                }
+            }
+            sm[101] = PAGE_ROWS as u32;
+        }
+        let mask_words = far.div_ceil(32);
+        let mut arena = vec![0f32; rows * STRIDE];
+        for value in &mut arena { *value = ((next() % 2001) as f32 - 1000.) / 4000.; }
+        let groups = if independent { rows } else { rows.div_ceil(QUERY_GROUP) };
+        let summary = stream.clone_htod(&words)?;
+        let km = stream.clone_htod(&high)?;
+        let arena_buf = stream.clone_htod(&arena)?;
+        let work = stream.clone_htod(&vec![0u32; groups * NKV * (far + mask_words)])?;
+        let mut base = args(POS, rows);
+        base.v2 = mode;
+        let sparse = SparseArgs {
+            base,
+            summary: address(summary.device_ptr(&stream).0 as usize),
+            work: address(work.device_ptr(&stream).0 as usize),
+            pins: [0, 0],
+            counters: [0, 0],
+            style: 1,
+            far: far as u32,
+            top: TOP as u32,
+            words: mask_words as u32,
+            masks: [0, 0],
+            km: address(km.device_ptr(&stream).0 as usize),
+        };
+        let (score, topk) = if independent {
+            (KernelId::WhtSelectScoreIndependent, KernelId::WhtSelectTopkIndependent)
+        } else {
+            (KernelId::WhtSelectScore, KernelId::WhtSelectTopk)
+        };
+        let tiles = far.div_ceil(SELECT_TILE_PAGES) as u32;
+        launch(score, ArgPack::new(&[sparse]), &arena_buf, (groups as u32, NKV as u32, tiles), 256)?;
+        launch(topk, ArgPack::new(&[sparse]), &arena_buf, (groups as u32, NKV as u32, 1), 256)?;
+        let got = stream.clone_dtoh(&work)?;
+        stream.synchronize()?;
+        let lm2 = [-1.5104176f64, -0.45278004, 0.45278004, 1.5104176];
+        let unorder = |u: u32| f32::from_bits(if u >> 31 == 1 { u ^ 0x8000_0000 } else { !u }) as f64;
+        let mut worst = 0f64;
+        for group in 0..groups {
+            let members: Vec<usize> = if independent { vec![group] } else {
+                (group * QUERY_GROUP..((group + 1) * QUERY_GROUP).min(rows)).collect()
+            };
+            for g in 0..NKV {
+                let block = &got[(group * NKV + g) * (far + mask_words)..][..far + mask_words];
+                let mut want = vec![0f64; far];
+                for p in 0..far {
+                    let sm = &words[(p * NKV + g) * WHT2_WORDS..][..WHT2_WORDS];
+                    let hm = &high[(p * NKV + g) * 68..][..68];
+                    let half = |w: &[u32], i: usize| (w[i / 2] >> (16 * (i % 2))) as u16;
+                    let mut terms = Vec::new();
+                    for &r in &members {
+                        let row = &arena[(rows - 1 - r) * STRIDE..][..STRIDE];
+                        for hh in 0..3 {
+                            let q = &row[Q + (3 * g + hh) * HD..][..HD];
+                            let sink = f64::from(row[SINK + 3 * g + hh]);
+                            for c in 0..8 {
+                                let (x, scale, logn) = if mode == V2_KMEANS {
+                                    let codes = if c < 4 { &sm[16 * c..][..16] } else { &hm[16 * (c - 4)..][..16] };
+                                    let x: f64 = (0..HD).map(|d| f64::from(q[d])
+                                        * (f64::from((codes[d / 8] >> (4 * (d % 8))) & 15) - 8.)).sum();
+                                    let (sc, ln) = if c < 4 { (half(&sm[96..], c), half(&sm[96..], 4 + c)) }
+                                                   else { (half(&hm[64..], c - 4), half(&hm[66..], c - 4)) };
+                                    (x, f16(sc), f16(ln))
+                                } else {
+                                    let codes = &sm[8 * c..][..8];
+                                    let x: f64 = (0..HD).map(|d| f64::from(q[d])
+                                        * lm2[((codes[d / 16] >> (2 * (d % 16))) & 3) as usize]).sum();
+                                    let sc = f16(half(&sm[96..], c));
+                                    (x, sc, if sc > 0. { 0. } else { f64::NEG_INFINITY })
+                                };
+                                if logn > f64::NEG_INFINITY { terms.push(x * scale + logn - sink); }
+                            }
+                        }
+                    }
+                    let m = terms.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                    want[p] = m + terms.iter().map(|t| (t - m).exp()).sum::<f64>().ln();
+                }
+                for p in 0..far {
+                    let have = unorder(block[p]);
+                    worst = worst.max((have - want[p]).abs() / (1. + want[p].abs()));
+                }
+                // The mask holds the TOP pages of the GPU's own scores (ties low).
+                let mut order: Vec<usize> = (0..far).collect();
+                order.sort_by(|&a, &b| block[b].cmp(&block[a]).then(a.cmp(&b)));
+                let mut mask = vec![0u32; mask_words];
+                for &p in &order[..TOP.min(far)] { mask[p / 32] |= 1 << (p % 32); }
+                assert_eq!(&block[far..], &mask[..], "mode {mode} far {far} rows {rows}: mask");
+            }
+        }
+        eprintln!("INK_KV4_SCORER mode {mode}: far {far} rows {rows} independent {independent}: worst score error {worst:.2e}");
+        assert!(worst < 2e-4, "mode {mode}: score error {worst}");
+    }
+    Ok(())
+}
+
+/// Lever 28 with lever 26's disk format: a sparse KV4 checkpoint with k-means summaries goes to a
+/// disk backing and back with its clusters after the summaries; the same checkpoint without
+/// them keeps lever 26's layout, and a flipped format flag no longer matches the file's length.
+#[test]
+fn wht_disk_round_trip_kmeans() {
+    use crate::cache::backing::PageBacking;
+    let page_words = Mode::Kv4.page_bytes() / size_of::<u16>();
+    let fill16 = |n: usize, salt: u32| -> Vec<u16> {
+        (0..n as u32).map(|i| (i.wrapping_mul(2_654_435_761) ^ salt.wrapping_mul(40_503)) as u16).collect()
+    };
+    let fill32 = |n: usize, salt: u32| -> Vec<u32> {
+        (0..n as u32).map(|i| i.wrapping_mul(2_246_822_519) ^ salt.wrapping_mul(3_266_489_917)).collect()
+    };
+    // (slot, rows, pages, summaries): two visits with summaries, one too short for any.
+    let shape = [(5, 300, 3, true), (11, 100, 1, false), (17, 1000, 8, true)];
+    let snapshot = |v2: u32| WhtSnapshot {
+        mode: Mode::Kv4,
+        v2,
+        has_recent: false,
+        has_selection: true,
+        top: 48,
+        visits: shape
+            .iter()
+            .map(|&(slot, rows, pages, summaries)| VisitSnapshot {
+                slot,
+                rows,
+                pages: (0..pages).map(|p| fill16(page_words, (slot * 64 + p) as u32)).collect(),
+                summaries: summaries.then(|| fill32(summary_words(rows), slot as u32)),
+                km: (summaries && v2 & V2_KMEANS != 0).then(|| fill32(km_len(v2, rows), 1000 + slot as u32)),
+            })
+            .collect(),
+    };
+    // An odd-length dense part before the WHT header, as `Checkpoint::write_parked` writes.
+    let dense = fill16(37, 9);
+    let write = |snap: &WhtSnapshot| {
+        let mut file = PageBacking::ram(64 << 20);
+        file.append(&dense).unwrap();
+        snap.write_disk(&mut file).unwrap();
+        assert_eq!(file.len_bytes(), (dense.len() * 2 + snap.disk_bytes()) as u64);
+        file
+    };
+    let offset = (dense.len() * 2) as u64;
+
+    let km = snapshot(V2_KMEANS);
+    let file = write(&km);
+    let layout = DiskLayout::read(&file, offset).unwrap().unwrap();
+    assert_eq!((layout.v2, layout.end, layout.visits.len()), (V2_KMEANS, file.len_bytes(), shape.len()));
+    for (vs, dv) in km.visits.iter().zip(&layout.visits) {
+        assert_eq!((dv.slot, dv.rows, dv.pages), (vs.slot, vs.rows, vs.pages.len()));
+        assert_eq!(dv.summaries, vs.summaries.as_ref().map(Vec::len));
+        assert_eq!(dv.km, vs.km.as_ref().map(Vec::len));
+        for (index, page) in vs.pages.iter().enumerate() {
+            let mut back = vec![0u16; page_words];
+            file.read(dv.page_at(index), &mut back).unwrap();
+            assert_eq!(&back, page);
+        }
+        for (want, at) in [(&vs.summaries, dv.summary_offset()), (&vs.km, dv.km_offset())] {
+            if let Some(want) = want {
+                let mut back = vec![0u32; want.len()];
+                file.read(at, u32_words_mut(&mut back)).unwrap();
+                assert_eq!(&back, want);
+            }
+        }
+    }
+    assert_eq!(layout.visits[0].km, Some(2 * KM_WORDS));
+    assert_eq!(layout.visits[1].km, None);
+    assert_eq!(layout.visits[2].km, Some(7 * KM_WORDS));
+
+    // Without k-means: lever 26's layout, the clusters' bytes fewer.
+    let plain_file = write(&snapshot(0));
+    let plain = DiskLayout::read(&plain_file, offset).unwrap().unwrap();
+    assert!(plain.visits.iter().all(|v| v.km.is_none()));
+    assert_eq!(plain.end, plain_file.len_bytes());
+    assert_eq!(file.len_bytes() - plain_file.len_bytes(), (9 * KM_WORDS * 4) as u64);
+
+    // The format word decides the layout: flipped either way, the header no longer ends at the
+    // file's end, so `restore_wht_disk` refuses it as unreadable.
+    let flip = |file: &PageBacking, v2: u32| {
+        let mut words = vec![0u16; (file.len_bytes() / 2) as usize];
+        file.read(0, &mut words).unwrap();
+        let at = dense.len() + 3 * 2;
+        words[at..at + 2].copy_from_slice(&[v2 as u16, (v2 >> 16) as u16]);
+        let mut out = PageBacking::ram(64 << 20);
+        out.append(&words).unwrap();
+        out
+    };
+    let km_as_plain = flip(&file, 0);
+    assert_ne!(DiskLayout::read(&km_as_plain, offset).unwrap().unwrap().end, km_as_plain.len_bytes());
+    let plain_as_km = flip(&plain_file, V2_KMEANS);
+    assert_ne!(DiskLayout::read(&plain_as_km, offset).unwrap().unwrap().end, plain_as_km.len_bytes());
+
+    // A k-means checkpoint missing its clusters is a bug, not a file to write.
+    let mut broken = snapshot(V2_KMEANS);
+    broken.visits[0].km = None;
+    let wrote = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        broken.write_disk(&mut PageBacking::ram(64 << 20))
+    }));
+    assert!(wrote.is_err());
 }

@@ -2432,6 +2432,7 @@ impl Device {
         &self,
         target: &mut Buffer<u16>,
         summary: &mut Buffer<u32>,
+        km: Option<&mut Buffer<u32>>,
         slot: usize,
         [k, v, stride]: [usize; 3],
         page: usize,
@@ -2451,8 +2452,16 @@ impl Device {
         };
         unsafe { pack.launch(config((128, NKV as u32, 1)))? };
         let logical = u32::try_from(page)?;
+        // INK_KV4_SCORER=kmeans: the slot's k-means clusters 4-7 (0 = none).
+        let (km, _km_guard) = match km {
+            Some(buf) => {
+                let (ptr, guard) = crate::driver::DevicePtrMut::device_ptr_mut(buf, &self.stream);
+                (ptr as u64, Some(guard))
+            }
+            None => (0u64, None),
+        };
         let mut seal = self.stream.launch_builder(self.functions.require(KernelId::WhtImportSummary));
-        seal.arg(&*target).arg(summary).arg(&logical).arg(&v2);
+        seal.arg(&*target).arg(summary).arg(&logical).arg(&v2).arg(&km);
         unsafe { seal.launch(config((NKV as u32, 1, 1)))? };
         Ok(())
     }

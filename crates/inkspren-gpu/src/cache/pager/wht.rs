@@ -22,6 +22,51 @@ pub(crate) const V2_GRID: u32 = 1;
 /// takes q.mu (`k_wht_query`), so attention is unchanged in exact arithmetic.
 pub(crate) const V2_CENTER: u32 = 2;
 
+/// Lever 28 (`PAGE_SCORER.md`, `INK_KV4_SCORER=kmeans`): far pages carry 8 k-means cluster
+/// sketches of their keys (4-bit, with log row counts) instead of 8 contiguous 2-bit sub-block
+/// means, and the selector scores them by log-sum-exp. Clusters 0-3 take the WHT2 sketch's
+/// place; 4-7 live in a second per-slot buffer (`KM_PAGE_BYTES` per page).
+pub(crate) const V2_KMEANS: u32 = 4;
+/// `INK_KV4_SCORER=lse`: today's WHT2 sketch, scored by log-sum-exp over the rows, query heads
+/// and sub-blocks instead of their max. No format change.
+pub(crate) const V2_LSE: u32 = 8;
+const KM_PAGE_BYTES: usize = NKV * 272;
+const KM_WORDS: usize = KM_PAGE_BYTES / size_of::<u32>();
+
+/// `INK_KV4_SCORER`: `kmeans` = lever 28's k-means page sketches (`V2_KMEANS`); `lse` = today's
+/// sketch scored by log-sum-exp (`V2_LSE`); unset, empty, `0` or `sketch` = today's selector.
+/// Read once per process, like `INK_KV4_V2`: summaries of one kind must never meet the other
+/// selector. Returns the format flag.
+pub(crate) fn kv4_scorer() -> u32 {
+    static SCORER: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SCORER.get_or_init(|| match std::env::var("INK_KV4_SCORER").as_deref() {
+        Err(_) | Ok("") | Ok("0") | Ok("sketch") => 0,
+        Ok("kmeans") => V2_KMEANS,
+        Ok("lse") => V2_LSE,
+        Ok(other) => panic!("INK_KV4_SCORER={other}: expected kmeans, lse or sketch"),
+    })
+}
+
+pub(crate) fn kv4_scorer_kmeans() -> bool {
+    kv4_scorer() == V2_KMEANS
+}
+
+/// The pool's format flags: `INK_KV4_V2` and `INK_KV4_SCORER`. A checkpoint restores only into
+/// a pool with the same flags (`KV_DISK.md`, the store's compatibility block).
+pub(crate) fn kv4_format() -> u32 {
+    kv4_v2() | kv4_scorer()
+}
+
+/// k-means words of one visit at `rows` rows in format `v2`: 0 without `V2_KMEANS`.
+fn km_len(v2: u32, rows: usize) -> usize {
+    if v2 & V2_KMEANS != 0 { rows / PAGE_ROWS * KM_WORDS } else { 0 }
+}
+
+/// k-means words of one visit at `rows` rows, as a checkpoint of this process saves them.
+pub(crate) fn km_words(rows: usize) -> usize {
+    km_len(kv4_format(), rows)
+}
+
 /// `INK_KV4_V2`: `1` (or `on`) = grid and centred keys; `grid` or `center` alone; unset or `0`
 /// = v1, today's format. Read once per process: pages of one format must never meet the other.
 pub(crate) fn kv4_v2() -> u32 {
@@ -222,8 +267,10 @@ pub(crate) struct SparseArgs {
     /// Nonzero (`INK_KV4_SHARE_SELECT`): the masks live here, `[group][KV head][words]`, in a
     /// pass-shared store; zero: after each (group, KV head)'s scores in `work`.
     masks: [u32; 2],
+    /// `V2_KMEANS` (lever 28): the slot's second summary buffer, `[page][KV head]` 272 B; 0 otherwise.
+    km: [u32; 2],
 }
-const _: () = assert!(size_of::<SparseArgs>() == 792 && align_of::<SparseArgs>() == 4);
+const _: () = assert!(size_of::<SparseArgs>() == 800 && align_of::<SparseArgs>() == 4);
 // Pointers are serialized as two initialized words; owners live on the same stream.
 unsafe impl Argument for SparseArgs {}
 
@@ -279,7 +326,7 @@ pub(crate) struct FoldArgs {
     emit: u32,
     head_table: u32,
 }
-const _: () = assert!(size_of::<FoldArgs>() == 832 && align_of::<FoldArgs>() == 4);
+const _: () = assert!(size_of::<FoldArgs>() == 840 && align_of::<FoldArgs>() == 4);
 // Matches the HIP struct; included buffers and the page owners live on the same stream.
 unsafe impl Argument for FoldArgs {}
 
@@ -305,6 +352,7 @@ impl FoldArgs {
             top: 0,
             words: 0,
             masks: [0; 2],
+            km: [0; 2],
         });
         Self {
             sparse: SparseArgs { base, ..sparse },
@@ -350,7 +398,7 @@ pub(crate) struct FetchArgs {
     target: [u32; 2],
     words: u32,
 }
-const _: () = assert!(size_of::<FetchArgs>() == 804 && align_of::<FetchArgs>() == 4);
+const _: () = assert!(size_of::<FetchArgs>() == 812 && align_of::<FetchArgs>() == 4);
 // Initialized words; the output buffer remains owned through readback.
 unsafe impl Argument for FetchArgs {}
 
@@ -513,6 +561,9 @@ pub(crate) struct Selection {
     capacity: usize,
     anchors: Box<[usize]>,
     summaries: [Option<DedicatedBuffer<u32>>; N_SLOT],
+    /// `INK_KV4_SCORER=kmeans`: k-means clusters 4-7 per page and KV head, grown with `summaries`.
+    km: [Option<DedicatedBuffer<u32>>; N_SLOT],
+    kmeans: bool,
     scratch: Option<Scratch>,
     share: ShareSelect,
     shared: Option<SharedMasks>,
@@ -565,6 +616,8 @@ impl Selection {
             capacity,
             anchors: anchors.into_boxed_slice(),
             summaries: std::array::from_fn(|_| None),
+            km: std::array::from_fn(|_| None),
+            kmeans: kv4_scorer_kmeans(),
             scratch: None,
             share: kv4_share_select(),
             shared: None,
@@ -581,6 +634,7 @@ impl Selection {
             + self
                 .summaries
                 .iter()
+                .chain(self.km.iter())
                 .flatten()
                 .map(|b| b.buffer().num_bytes())
                 .sum::<usize>()
@@ -603,17 +657,29 @@ impl Selection {
         .then(|| allocation_pages(logical, self.capacity))
     }
 
-    fn summary_growth(&self, slot: usize, end: usize) -> usize {
+    /// Pages the slot's summary buffers must grow to for `end` rows, if they must.
+    fn summary_pages(&self, slot: usize, end: usize) -> Option<usize> {
         let complete = end / PAGE_ROWS;
         if complete == 0
             || self.summaries[slot]
                 .as_ref()
                 .is_some_and(|a| a.buffer().len() >= complete * SUMMARY_WORDS)
         {
-            0
+            None
         } else {
-            summary_allocation_pages(complete, self.capacity) * SUMMARY_WORDS
+            Some(summary_allocation_pages(complete, self.capacity))
         }
+    }
+
+    /// Words per page of the slot's summary buffers: the WHT2 summaries, plus the k-means
+    /// clusters 4-7 under `INK_KV4_SCORER=kmeans`.
+    fn summary_page_words(&self) -> usize {
+        SUMMARY_WORDS + if self.kmeans { KM_WORDS } else { 0 }
+    }
+
+    /// Words the slot's summary buffers grow by for `end` rows (both buffers), for VRAM checks.
+    fn summary_growth(&self, slot: usize, end: usize) -> usize {
+        self.summary_pages(slot, end).map_or(0, |pages| pages * self.summary_page_words())
     }
 
     fn scratch_growth_bytes(&self, end: usize) -> usize {
@@ -681,29 +747,33 @@ impl Selection {
             }
         }
 
-        let bound = self.summary_growth(slot, end);
-        if bound == 0 {
+        let Some(pages) = self.summary_pages(slot, end) else {
             return Ok(());
+        };
+        device.check_required_kv(occupied, pages * self.summary_page_words() * size_of::<u32>())?;
+        let mut buffers = vec![(&mut self.summaries[slot], SUMMARY_WORDS, "WHT summary allocation failed")];
+        if self.kmeans {
+            buffers.push((&mut self.km[slot], KM_WORDS, "WHT k-means summary allocation failed"));
         }
-        let owner = &mut self.summaries[slot];
-        device.check_required_kv(occupied, bound * size_of::<u32>())?;
-        let mut next = Self::allocate(device, bound, "WHT summary allocation failed")?;
-        if let Some(old) = owner.as_ref() {
-            let prefix = summary_prefix(previous_rows);
-            let copied = if prefix.is_empty() {
-                Ok(())
-            } else {
-                device.stream.memcpy_dtod(
-                    &old.buffer().slice(prefix.clone()),
-                    &mut next.buffer_mut().slice_mut(prefix),
-                )
-            };
-            let drained = device.stream.synchronize();
-            copied?;
-            drained?;
-        }
-        if let Some(old) = owner.replace(next) {
-            old.retire()?;
+        for (owner, page_words, error) in buffers {
+            let mut next = Self::allocate(device, pages * page_words, error)?;
+            if let Some(old) = owner.as_ref() {
+                let prefix = 0..previous_rows / PAGE_ROWS * page_words;
+                let copied = if prefix.is_empty() {
+                    Ok(())
+                } else {
+                    device.stream.memcpy_dtod(
+                        &old.buffer().slice(prefix.clone()),
+                        &mut next.buffer_mut().slice_mut(prefix),
+                    )
+                };
+                let drained = device.stream.synchronize();
+                copied?;
+                drained?;
+            }
+            if let Some(old) = owner.replace(next) {
+                old.retire()?;
+            }
         }
         Ok(())
     }
@@ -755,6 +825,10 @@ impl Selection {
             let (ptr, guard) = owner.buffer_mut().device_ptr_mut(&stream);
             (ptr as usize, Some(guard))
         });
+        let (km, kw) = self.km[slot].as_mut().map_or((0, None), |owner| {
+            let (ptr, guard) = owner.buffer_mut().device_ptr_mut(&stream);
+            (ptr as usize, Some(guard))
+        });
         let (work, pins, ww) = if self.top > 0 && self.top < far {
             let scratch = self
                 .scratch
@@ -783,9 +857,10 @@ impl Selection {
             top: self.top as u32,
             words: far.div_ceil(32) as u32,
             masks: address(masks),
+            km: address(km),
         };
         let result = issue(device, args, reuse);
-        drop((sw, ww, mw));
+        drop((sw, kw, ww, mw));
         result
     }
 }
@@ -922,7 +997,7 @@ impl Pool {
             payload_cap,
             pinned_pages,
             trial: None,
-            v2: kv4_v2(),
+            v2: kv4_format(),
             mean_keys: None,
             restore_keep_free: 0,
         })
@@ -1071,8 +1146,10 @@ impl Pool {
             let charge = overhead + self.allocation();
             let scratch = &mut self.recent.as_mut().unwrap().scratch;
             let owner = resident.as_mut().unwrap_or(scratch);
-            let summary = self.selection.as_mut().unwrap().summaries[slot].as_mut().unwrap();
-            device.import_wht_page(owner.buffer_mut(), summary.buffer_mut(), slot,
+            let selection = self.selection.as_mut().unwrap();
+            let summary = selection.summaries[slot].as_mut().unwrap();
+            let km = selection.km[slot].as_mut().map(|b| b.buffer_mut());
+            device.import_wht_page(owner.buffer_mut(), summary.buffer_mut(), km, slot,
                                    [k + physical * vw, v + physical * vw, stride], index,
                                    encoding.is_kv8(), self.v2, mean_keys)?;
             let visit = &mut self.visits[slot];
@@ -1542,6 +1619,8 @@ pub(crate) struct VisitSnapshot {
     pub(crate) rows: usize,
     pub(crate) pages: Vec<Vec<u16>>,
     pub(crate) summaries: Option<Vec<u32>>,
+    /// `INK_KV4_SCORER=kmeans`: the k-means clusters 4-7 of the complete pages.
+    pub(crate) km: Option<Vec<u32>>,
 }
 
 pub(crate) struct WhtSnapshot {
@@ -1554,7 +1633,10 @@ pub(crate) struct WhtSnapshot {
     pub(crate) visits: Vec<VisitSnapshot>,
 }
 
-/// On-disk WHT checkpoint header (lever 26, `KV_DISK.md`): `WHTS`, then the version.
+/// On-disk WHT checkpoint header (lever 26, `KV_DISK.md`): `WHTS`, then the version. Each
+/// visit's pages, then its summaries, then (format `V2_KMEANS`, lever 28) its k-means clusters
+/// 4-7, whose length the format flag and the rows give. Checkpoints without k-means are laid
+/// out as before lever 28.
 const DISK_MAGIC: u32 = 0x5354_4857;
 const DISK_VERSION: u32 = 1;
 const DISK_HEADER_WORDS: usize = 8;
@@ -1576,8 +1658,24 @@ pub(crate) struct DiskVisit {
     pub(crate) rows: usize,
     pub(crate) pages: usize,
     pub(crate) summaries: Option<usize>,
+    /// k-means words (format `V2_KMEANS`), after the summaries.
+    pub(crate) km: Option<usize>,
     /// Byte offset of the first page in the backing.
     page_offset: u64,
+}
+
+impl DiskVisit {
+    fn page_at(&self, index: usize) -> u64 {
+        self.page_offset + (index * Mode::Kv4.page_bytes()) as u64
+    }
+
+    fn summary_offset(&self) -> u64 {
+        self.page_at(self.pages)
+    }
+
+    fn km_offset(&self) -> u64 {
+        self.summary_offset() + self.summaries.map_or(0, |n| n as u64 * 4)
+    }
 }
 
 /// The header of a WHT checkpoint written by [`WhtSnapshot::write_disk`].
@@ -1617,14 +1715,18 @@ impl DiskLayout {
             {
                 return Ok(None);
             }
+            let km = summaries.filter(|_| v2 & V2_KMEANS != 0).map(|_| km_len(v2, rows));
             visits.push(DiskVisit {
                 slot: slot as usize,
                 rows,
                 pages: pages as usize,
                 summaries,
+                km,
                 page_offset: at,
             });
-            at += pages as u64 * page_bytes + summaries.map_or(0, |n| n as u64 * 4);
+            at += pages as u64 * page_bytes
+                + summaries.map_or(0, |n| n as u64 * 4)
+                + km.map_or(0, |n| n as u64 * 4);
         }
         Ok(Some(Self {
             mode: Mode::Kv4,
@@ -1681,6 +1783,12 @@ impl WhtSnapshot {
             if let Some(summaries) = &v.summaries {
                 out.append(u32_words(summaries))?;
             }
+            // `DiskLayout::read` derives the k-means length from the format flag and the rows.
+            let km_len = v.summaries.as_ref().filter(|_| self.v2 & V2_KMEANS != 0).map(|_| km_len(self.v2, v.rows));
+            assert_eq!(v.km.as_ref().map(Vec::len), km_len, "k-means summaries out of step with the KV4 format");
+            if let Some(km) = &v.km {
+                out.append(u32_words(km))?;
+            }
         }
         Ok(())
     }
@@ -1691,6 +1799,7 @@ impl WhtSnapshot {
             .map(|v| {
                 v.pages.iter().map(|p| p.len() * size_of::<u16>()).sum::<usize>()
                     + v.summaries.as_ref().map_or(0, |s| s.len() * size_of::<u32>())
+                    + v.km.as_ref().map_or(0, |s| s.len() * size_of::<u32>())
             })
             .sum()
     }
@@ -1713,8 +1822,8 @@ impl Pool {
             .enumerate()
             .map(|(slot, v)| {
                 let pages = self.live_page_count(v) * page_bytes;
-                let summaries = if self.selection.as_ref().is_some_and(|s| s.summaries[slot].is_some()) {
-                    summary_prefix(v.rows).len() * size_of::<u32>()
+                let summaries = if let Some(s) = self.selection.as_ref().filter(|s| s.summaries[slot].is_some()) {
+                    v.rows / PAGE_ROWS * s.summary_page_words() * size_of::<u32>()
                 } else {
                     0
                 };
@@ -1752,11 +1861,23 @@ impl Pool {
             } else {
                 None
             };
+            let km = match self.selection.as_ref().and_then(|sel| sel.km[slot].as_ref()) {
+                Some(buf) => {
+                    let prefix = 0..visit.rows / PAGE_ROWS * KM_WORDS;
+                    if prefix.is_empty() {
+                        Some(Vec::new())
+                    } else {
+                        Some(device.stream.clone_dtoh(&buf.buffer().slice(prefix))?)
+                    }
+                }
+                None => None,
+            };
             visits.push(VisitSnapshot {
                 slot,
                 rows: visit.rows,
                 pages,
                 summaries,
+                km,
             });
         }
         device.stream.synchronize()?;
@@ -1802,6 +1923,7 @@ impl Pool {
         let page_words = self.mode.page_bytes() / size_of::<u16>();
         let mut page_scratch = Vec::new();
         let mut summary_scratch = Vec::new();
+        let mut km_scratch = Vec::new();
         for visit in 0..visits {
             let (slot, rows, count) = match &source {
                 SnapSource::Ram(snap) => {
@@ -1824,11 +1946,26 @@ impl Pool {
                         None => None,
                         Some(n) => {
                             summary_scratch.resize(n, 0);
-                            let at = vs.page_offset + (vs.pages * self.mode.page_bytes()) as u64;
-                            if file.read(at, u32_words_mut(&mut summary_scratch)).is_err() {
+                            if file.read(vs.summary_offset(), u32_words_mut(&mut summary_scratch)).is_err() {
                                 return Ok(false);
                             }
                             Some(&summary_scratch)
+                        }
+                    }
+                }
+            };
+            let km: Option<&[u32]> = match &source {
+                SnapSource::Ram(snap) => snap.visits[visit].km.as_deref(),
+                SnapSource::Disk(file, layout) => {
+                    let vs = &layout.visits[visit];
+                    match vs.km {
+                        None => None,
+                        Some(n) => {
+                            km_scratch.resize(n, 0);
+                            if file.read(vs.km_offset(), u32_words_mut(&mut km_scratch)).is_err() {
+                                return Ok(false);
+                            }
+                            Some(&km_scratch)
                         }
                     }
                 }
@@ -1837,6 +1974,17 @@ impl Pool {
             if let Some(sel) = &mut self.selection {
                 sel.grow(device, occupied, slot, 0, rows)?;
                 if let (Some(words), Some(buf)) = (summaries, &mut sel.summaries[slot]) {
+                    if !words.is_empty() {
+                        device
+                            .stream
+                            .memcpy_htod(words, &mut buf.buffer_mut().slice_mut(..words.len()))?;
+                        if matches!(source, SnapSource::Disk(..)) {
+                            device.stream.synchronize()?;
+                        }
+                    }
+                }
+                assert_eq!(km.is_some(), sel.km[slot].is_some(), "KV4 snapshot of another scorer (INK_KV4_SCORER)");
+                if let (Some(words), Some(buf)) = (km, &mut sel.km[slot]) {
                     if !words.is_empty() {
                         device
                             .stream
@@ -1886,8 +2034,7 @@ impl Pool {
                     SnapSource::Ram(snap) => &snap.visits[visit].pages[index],
                     SnapSource::Disk(file, layout) => {
                         page_scratch.resize(page_words, 0);
-                        let at = layout.visits[visit].page_offset
-                            + (index * self.mode.page_bytes()) as u64;
+                        let at = layout.visits[visit].page_at(index);
                         if file.read(at, &mut page_scratch).is_err() {
                             return Ok(false);
                         }

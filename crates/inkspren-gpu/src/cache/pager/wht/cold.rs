@@ -2641,6 +2641,7 @@ fn gpu_clock_cache_matches_reference_and_handles_grow_shrink() -> Result<()> {
         top: TOP as u32,
         words: mask_words as u32,
         masks: [0, 0],
+        km: [0, 0],
     };
 
     let share = WORDS / NKV;
