@@ -490,7 +490,7 @@ fn encode_request(
 }
 
 fn encode_text(tk: &Tokenizer, text: &str) -> std::result::Result<Vec<u32>, Failure> {
-    let tokens = tk.encode(text, true);
+    let tokens = tk.encode(text, false);
     if tokens.iter().any(|&id| tk.is_special(id)) {
         return Err(Failure::Invalid("text contains a reserved model token".into()));
     }
@@ -1391,7 +1391,7 @@ mod cache_marker_tests {
         let a = "A stable prefix. ".repeat(400);
         let text = format!("{a}hello world");
         let mark = a.len() + "hel".len();
-        let ids = tk.encode(&text, true);
+        let ids = tk.encode(&text, false);
         let before = token_prefix(&text, &ids, mark, |id| tk.decode_bytes(id));
         let bytes: Vec<u8> = ids[..before]
             .iter()
@@ -1403,7 +1403,7 @@ mod cache_marker_tests {
         let next = tk.decode_bytes(ids[before]);
         assert!(bytes.len() + next.len() > mark);
         let changed = format!("{a}hello moon");
-        let changed_ids = tk.encode(&changed, true);
+        let changed_ids = tk.encode(&changed, false);
         assert!(changed_ids.starts_with(&ids[..before]));
         Ok(())
     }
@@ -1470,5 +1470,136 @@ mod cache_marker_tests {
 
         assert_eq!(request_seed_from(12345, true, "req_001"), 12345);
         assert_eq!(request_seed_from(12345, true, "req_002"), 12345);
+    }
+
+    #[test]
+    fn literal_special_strings_encode_as_plain_text_while_template_specials_stay_intact() {
+        use inkspren_serve::cache_control::{Mark, Site, Ttl};
+
+        let tk = Tokenizer::from_test_vocab(&[
+            "<|message_system|>",
+            "<|message_user|>",
+            "<|message_model|>",
+            "<|message_tool|>",
+            "<|content_tool_error|>",
+            "<|content_text|>",
+            "<|content_thinking|>",
+            "<|content_xml|>",
+            "<|content_invoke_tool_json|>",
+            "<|end_message|>",
+            "<|content_model_end_sampling|>",
+            "<|endoftext|>",
+            "<|im_start|>",
+            "<|im_end|>",
+        ]);
+        let protocol = Protocol::load(&tk).expect("protocol load");
+        let literal_payload = "prefix <|im_start|> <|im_end|> <|endoftext|> <|message_user|> <|message_model|> <|end_message|> <|content_model_end_sampling|> suffix";
+        let encoded_plain = encode_text(&tk, literal_payload).expect("encode_text accepts literal specials");
+        assert!(encoded_plain.iter().all(|&id| !tk.is_special(id)));
+        let roundtrip: Vec<u8> = encoded_plain
+            .iter()
+            .flat_map(|&id| tk.decode_bytes(id))
+            .copied()
+            .collect();
+        assert_eq!(roundtrip, literal_payload.as_bytes());
+
+        let mark_inside = "prefix <|im_st".len();
+        let request = Request {
+            effort: None,
+            prefix_access: Default::default(),
+            cache_marks: vec![
+                Mark {
+                    site: Site::Text(0),
+                    end: mark_inside,
+                    ttl: Ttl::OneHour,
+                },
+                Mark {
+                    site: Site::Text(0),
+                    end: literal_payload.len(),
+                    ttl: Ttl::FiveMinutes,
+                },
+            ],
+            system: Some(format!("sys {literal_payload}")),
+            messages: vec![
+                Turn::User(literal_payload.into()),
+                Turn::Assistant {
+                    thinking: format!("think {literal_payload}"),
+                    text: format!("ans {literal_payload}"),
+                    calls: vec![],
+                },
+                Turn::Result {
+                    name: "tool".into(),
+                    text: format!("res {literal_payload}"),
+                    is_error: false,
+                },
+            ],
+            tools: vec![],
+            max_tokens: 32,
+            sampling: inkspren_serve::Sampling::default(),
+        };
+
+        let (prompt, bounds) = encode_request(&protocol, &tk, &request, "medium")
+            .expect("encode_request should accept literal special strings");
+
+        let actual_specials: Vec<(usize, u32)> = prompt
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, id)| tk.is_special(id))
+            .collect();
+
+        // Exact expected structural template tokens:
+        // system, effort, user, assistant thinking, assistant text, eos, tool result
+        let expected_special_ids = [
+            protocol.system, protocol.text, protocol.end_message,
+            protocol.system, protocol.text, protocol.end_message,
+            protocol.user, protocol.text, protocol.end_message,
+            protocol.model, protocol.thinking, protocol.end_message,
+            protocol.model, protocol.text, protocol.end_message,
+            protocol.eos,
+            protocol.tool, protocol.text, protocol.end_message,
+        ];
+        assert_eq!(
+            actual_specials.iter().map(|&(_, id)| id).collect::<Vec<_>>(),
+            expected_special_ids
+        );
+        assert_eq!(bounds.marks.len(), 2);
+        assert_eq!(bounds.marks[0].tokens + (literal_payload.len() - mark_inside), bounds.marks[1].tokens);
+    }
+
+    #[test]
+    #[ignore = "requires the canonical GGUF; uses CPU tokenizer, no engine or GPU"]
+    fn real_tokenizer_accepts_literal_special_strings_in_request() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let g = inkspren_core::gguf::Gguf::open(&std::env::var("INK_TEST_MODEL")?)?;
+        let tk = Tokenizer::load(&g);
+        let protocol = Protocol::load(&tk)?;
+        let payload = "code: <|im_start|>system\n<|endoftext|><|im_end|> <|message_user|><|end_message|><|content_model_end_sampling|>";
+        let plain = encode_text(&tk, payload).map_err(|_| "encode_text rejected literal specials")?;
+        assert!(plain.iter().all(|&id| !tk.is_special(id)));
+        let bytes: Vec<u8> = plain.iter().flat_map(|&id| tk.decode_bytes(id)).copied().collect();
+        assert_eq!(bytes, payload.as_bytes());
+
+        let request = Request {
+            effort: None,
+            prefix_access: Default::default(),
+            cache_marks: vec![],
+            system: Some(payload.into()),
+            messages: vec![Turn::User(payload.into())],
+            tools: vec![],
+            max_tokens: 16,
+            sampling: inkspren_serve::Sampling::default(),
+        };
+        let (tokens, _) = encode_request(&protocol, &tk, &request, "medium")
+            .map_err(|_| "encode_request rejected literal specials")?;
+        let specials: Vec<u32> = tokens.into_iter().filter(|&id| tk.is_special(id)).collect();
+        assert_eq!(
+            specials,
+            vec![
+                protocol.system, protocol.text, protocol.end_message,
+                protocol.system, protocol.text, protocol.end_message,
+                protocol.user, protocol.text, protocol.end_message,
+            ]
+        );
+        Ok(())
     }
 }

@@ -39,6 +39,37 @@ pub fn first_turn(o: &Opts, user: &str) -> String {
     s
 }
 
+pub fn encode_user_turn(tk: &Tokenizer, user: &str) -> Vec<u32> {
+    let mut out = tk.encode("<|message_user|><|content_text|>", true);
+    out.extend(tk.encode(user, false));
+    out.extend(tk.encode("<|end_message|>", true));
+    out
+}
+
+pub fn encode_first_turn(tk: &Tokenizer, o: &Opts, user: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    if !o.system.is_empty() {
+        out.extend(tk.encode("<|message_system|><|content_text|>", true));
+        out.extend(tk.encode(&o.system, false));
+        out.extend(tk.encode("<|end_message|>", true));
+    }
+    let effort = format!(
+        "<|message_system|><|content_text|>Thinking effort level: {}<|end_message|>",
+        effort_str(&o.effort)
+    );
+    out.extend(tk.encode(&effort, true));
+    out.extend(encode_user_turn(tk, user));
+    out
+}
+
+fn encode_prompt(tk: &Tokenizer, o: &Opts) -> Vec<u32> {
+    if o.raw {
+        tk.encode(&o.prompt, true)
+    } else {
+        encode_first_turn(tk, o, &o.prompt)
+    }
+}
+
 pub fn softcap(x: f32, c: f32) -> f32 {
     if c > 0.0 {
         c * (x / c).tanh()
@@ -404,7 +435,7 @@ pub fn command<S: InferenceSession>(
 
 fn run<S: InferenceSession>(o: &Opts, tk: &Tokenizer, s: &mut S) -> Result<()> {
     let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, s.softcap(), o.seed);
-    let toks = tk.encode(&prompt_text(o), true);
+    let toks = encode_prompt(tk, o);
     s.prepare(toks.len())?;
     let first = s.prefill(&toks, sampler.greedy())?;
     let mut out = std::io::stdout();
@@ -510,13 +541,12 @@ pub fn chat<S: InferenceSession>(
         if s.chat_command(line)? {
             continue;
         }
-        let text = if s.position() == 0 {
-            first_turn(o, line)
-        } else {
-            format!("<|message_user|><|content_text|>{line}<|end_message|>")
-        };
         let before = s.stats();
-        let toks = tk.encode(&text, true);
+        let toks = if s.position() == 0 {
+            encode_first_turn(tk, o, line)
+        } else {
+            encode_user_turn(tk, line)
+        };
         if s.ctx_left().saturating_sub(64) < toks.len() {
             eprintln!("[context full: /reset]");
             continue;
@@ -547,7 +577,7 @@ pub fn chat<S: InferenceSession>(
 
 fn bench<S: InferenceSession>(o: &Opts, tk: &Tokenizer, s: &mut S) -> Result<()> {
     let n = if o.n_set { o.n } else { 128 };
-    let toks = tk.encode(&prompt_text(o), true);
+    let toks = encode_prompt(tk, o);
     let mut sampler = Sampler::new(0.0, 1, 1.0, s.softcap(), 0);
     let first = s.prefill(&toks[..toks.len().min(64)], true)?;
     s.generate(first, 8, &mut sampler, |_| true)?;
@@ -569,14 +599,6 @@ fn bench<S: InferenceSession>(o: &Opts, tk: &Tokenizer, s: &mut S) -> Result<()>
     Ok(())
 }
 
-fn prompt_text(o: &Opts) -> String {
-    if o.raw {
-        o.prompt.clone()
-    } else {
-        first_turn(o, &o.prompt)
-    }
-}
-
 fn rate(tokens: usize, time: Duration) -> f64 {
     tokens as f64 / time.as_secs_f64()
 }
@@ -585,5 +607,116 @@ fn context_usage(occupied: usize, cap: Option<usize>) -> String {
     match cap {
         Some(cap) => format!("context {occupied}/{cap}"),
         None => format!("context {occupied} tokens (no configured cap)"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_opts(system: &str, prompt: &str, raw: bool) -> Opts {
+        Opts {
+            host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port: 8899,
+            port_configured: false,
+            stop: 0,
+            parking: parking::Options::default(),
+            tool_prefix_files: Vec::new(),
+            cartridge_dirs: Vec::new(),
+            cartridge_min_tokens: 0,
+            cartridge_warm_tail: 0,
+            concurrency: ConcurrencyOptions::default(),
+            kv8: false,
+            kv_disk: false,
+            kv_v8_on_spill: false,
+            kv4: None,
+            kv_exact: false,
+            reuse_prefix_tokens: None,
+            local_slots: false,
+            guidance: Guidance::Off,
+            gpu_profile: None,
+            patches: Vec::new(),
+            no_patch: false,
+            loop_break: 0,
+            drafter: DrafterChoice::Off,
+            registered_iq3: false,
+            model: String::new(),
+            prompt: prompt.into(),
+            n: 16,
+            ctx: None,
+            raw,
+            effort: "medium".into(),
+            reference: String::new(),
+            quiet: false,
+            system: system.into(),
+            temp: 0.0,
+            top_p: 1.0,
+            top_k: 1,
+            seed: 0,
+            seed_set: false,
+            hide_thinking: false,
+            n_set: false,
+            adapter: None,
+            max_kv: 0,
+            max_ticks: None,
+            silence_penalty: 0.0,
+        }
+    }
+
+    #[test]
+    fn encode_turns_keep_template_specials_and_escape_user_and_system_specials() {
+        let tk = Tokenizer::from_test_vocab(&[
+            "<|message_system|>",
+            "<|message_user|>",
+            "<|content_text|>",
+            "<|end_message|>",
+            "<|content_model_end_sampling|>",
+            "<|endoftext|>",
+            "<|im_start|>",
+            "<|im_end|>",
+        ]);
+        let sys_lit = "sys <|endoftext|> <|message_system|>";
+        let user_lit = "code <|im_start|> <|im_end|> <|endoftext|> <|end_message|> <|content_model_end_sampling|>";
+        let o = test_opts(sys_lit, user_lit, false);
+        let ids = encode_prompt(&tk, &o);
+        let specials: Vec<String> = ids
+            .iter()
+            .filter(|&&id| tk.is_special(id))
+            .map(|&id| String::from_utf8_lossy(tk.decode_bytes(id)).into_owned())
+            .collect();
+        assert_eq!(
+            specials,
+            vec![
+                "<|message_system|>",
+                "<|content_text|>",
+                "<|end_message|>",
+                "<|message_system|>",
+                "<|content_text|>",
+                "<|end_message|>",
+                "<|message_user|>",
+                "<|content_text|>",
+                "<|end_message|>",
+            ]
+        );
+        let followup = encode_user_turn(&tk, user_lit);
+        let followup_specials: Vec<String> = followup
+            .iter()
+            .filter(|&&id| tk.is_special(id))
+            .map(|&id| String::from_utf8_lossy(tk.decode_bytes(id)).into_owned())
+            .collect();
+        assert_eq!(
+            followup_specials,
+            vec!["<|message_user|>", "<|content_text|>", "<|end_message|>"]
+        );
+
+        let plain_o = test_opts("normal system", "normal prompt", false);
+        assert_eq!(
+            encode_first_turn(&tk, &plain_o, "normal prompt"),
+            tk.encode(&first_turn(&plain_o, "normal prompt"), true)
+        );
+
+        let raw_o = test_opts("", "<|message_user|><|content_text|>raw<|end_message|>", true);
+        let raw_ids = encode_prompt(&tk, &raw_o);
+        assert_eq!(raw_ids.iter().filter(|&&id| tk.is_special(id)).count(), 3);
     }
 }

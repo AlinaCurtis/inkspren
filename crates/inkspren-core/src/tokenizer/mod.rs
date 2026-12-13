@@ -47,22 +47,26 @@ struct Scratch {
     mapped: String,
 }
 
+fn byte_unicode_maps() -> ([char; 256], [u16; 324]) {
+    let mut byte_char = ['\0'; 256];
+    let mut uni_to_byte = [u16::MAX; 324];
+    let mut n = 0u32;
+    for b in 0..256u32 {
+        let keep = (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b);
+        let cp = if keep { b } else { n += 1; 255 + n };
+        byte_char[b as usize] = char::from_u32(cp).unwrap();
+        uni_to_byte[cp as usize] = b as u16;
+    }
+    (byte_char, uni_to_byte)
+}
+
 impl Tokenizer {
     pub fn load(g: &Gguf) -> Tokenizer {
         let tokens = match &g.kv["tokenizer.ggml.tokens"] { Value::AS(v) => v, _ => panic!("no tokens") };
         let tok_type = match &g.kv["tokenizer.ggml.token_type"] { Value::AI(v) => v, _ => panic!("no token types") };
         let merges_s = match &g.kv["tokenizer.ggml.merges"] { Value::AS(v) => v, _ => panic!("no merges") };
 
-        // GPT-2 byte <-> unicode mapping
-        let mut byte_char = ['\0'; 256];
-        let mut uni_to_byte = [u16::MAX; 324];
-        let mut n = 0u32;
-        for b in 0..256u32 {
-            let keep = (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b);
-            let cp = if keep { b } else { n += 1; 255 + n };
-            byte_char[b as usize] = char::from_u32(cp).unwrap();
-            uni_to_byte[cp as usize] = b as u16;
-        }
+        let (byte_char, uni_to_byte) = byte_unicode_maps();
 
         let mut tok_to_id = FxHashMap::with_capacity_and_hasher(tokens.len(), Default::default());
         let mut special = Vec::with_capacity(tokens.len());
@@ -70,12 +74,12 @@ impl Tokenizer {
         let mut bytes = Vec::with_capacity(tokens.len() * 6);
         offsets.push(0u32);
         for (i, t) in tokens.iter().enumerate() {
-            tok_to_id.insert(t.clone(), i as u32);
             let is_special = tok_type[i] == 3;
             special.push(is_special);
             if is_special {
                 bytes.extend_from_slice(t.as_bytes());
             } else {
+                tok_to_id.insert(t.clone(), i as u32);
                 for ch in t.chars() {
                     match uni_to_byte.get(ch as usize).copied().filter(|&b| b != u16::MAX) {
                         Some(b) => bytes.push(b as u8),
@@ -271,5 +275,89 @@ impl Tokenizer {
         }
         self.encode_plain(&text[plain_start..], &mut scratch, &mut out);
         out
+    }
+
+    /// Build a minimal byte-level tokenizer for CPU unit tests without a GGUF file.
+    #[doc(hidden)]
+    pub fn from_test_vocab(special_tokens: &[&str]) -> Tokenizer {
+        let (byte_char, _) = byte_unicode_maps();
+        let mut tok_to_id = FxHashMap::with_capacity_and_hasher(256, Default::default());
+        let mut special = Vec::with_capacity(256 + special_tokens.len());
+        let mut offsets = Vec::with_capacity(256 + special_tokens.len() + 1);
+        let mut bytes = Vec::with_capacity(256 + special_tokens.len() * 24);
+        let mut byte_to_id = [0u32; 256];
+        offsets.push(0u32);
+        for b in 0..256u32 {
+            let mut buf = [0u8; 4];
+            let s = byte_char[b as usize].encode_utf8(&mut buf);
+            tok_to_id.insert(SmolStr::new(s), b);
+            byte_to_id[b as usize] = b;
+            special.push(false);
+            bytes.push(b as u8);
+            offsets.push(bytes.len() as u32);
+        }
+        let mut specials = Vec::with_capacity(special_tokens.len());
+        let mut eos = 256u32;
+        for (idx, &t) in special_tokens.iter().enumerate() {
+            let id = 256 + idx as u32;
+            special.push(true);
+            bytes.extend_from_slice(t.as_bytes());
+            offsets.push(bytes.len() as u32);
+            specials.push((SmolStr::new(t), id));
+            if t == "<|content_model_end_sampling|>" {
+                eos = id;
+            }
+        }
+        specials.sort_by_key(|s| std::cmp::Reverse(s.0.len()));
+        let specials_pipe = specials.iter().all(|(s, _)| s.starts_with("<|"));
+        let ascii_flags = std::array::from_fn(|c| uflags(c as u32));
+        Tokenizer {
+            bytes,
+            offsets,
+            special,
+            tok_to_id,
+            merges: FxHashMap::default(),
+            specials,
+            specials_pipe,
+            byte_to_id,
+            byte_char,
+            ascii_flags,
+            eos,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_plain_never_emits_special_tokens_and_round_trips_bytes() {
+        let tk = Tokenizer::from_test_vocab(&[
+            "<||>",
+            "<|endoftext|>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|message_user|>",
+            "<|end_message|>",
+            "<|content_model_end_sampling|>",
+        ]);
+        let samples = [
+            "<|endoftext|>",
+            "<|im_start|>user\nhi<|im_end|>",
+            "before <|message_user|> middle <|end_message|> after <|content_model_end_sampling|>",
+            "<||>",
+        ];
+        for text in samples {
+            let plain = tk.encode(text, false);
+            assert!(plain.iter().all(|&id| !tk.is_special(id)), "plain emitted special for {text:?}");
+            let decoded: Vec<u8> = plain.iter().flat_map(|&id| tk.decode_bytes(id)).copied().collect();
+            assert_eq!(decoded, text.as_bytes());
+
+            let parsed = tk.encode(text, true);
+            assert!(parsed.iter().any(|&id| tk.is_special(id)), "parsed missed special for {text:?}");
+        }
+        let normal = "hello world! 123\nfoo_bar()";
+        assert_eq!(tk.encode(normal, false), tk.encode(normal, true));
     }
 }
