@@ -11,7 +11,15 @@ use std::{
 
 pub(super) trait Payload {
     fn bytes(&self) -> u64;
+    /// Bytes [`Self::write_disk`] writes; a format header may add to [`Self::bytes`].
+    fn disk_bytes(&self) -> u64 {
+        self.bytes()
+    }
     fn write_disk(&self, target: &mut PageBacking) -> io::Result<()>;
+}
+
+fn log_event(event: &str, reason: &str, bytes: u64, tier: &str, ram: u64, disk: u64, entries: usize) {
+    eprintln!("[parking] event={event} reason={reason} bytes={bytes} tier={tier} entries={entries} ram_bytes={ram} disk_bytes={disk}");
 }
 
 pub(super) enum Residence<R> {
@@ -84,6 +92,8 @@ struct Entry<K, M, R: Payload> {
     fence: Option<Rc<Cell<u64>>>,
     anchor: bool,
     completed: Duration,
+    /// Written to the checkpoint store (`--parking-store`), or read from it.
+    persisted: bool,
 }
 
 pub(super) struct Parking<K, M, R: Payload> {
@@ -93,6 +103,24 @@ pub(super) struct Parking<K, M, R: Payload> {
     usage: Rc<Usage>,
     revision: u64,
     fences: Vec<(K, Weak<Cell<u64>>)>,
+    /// Claims alive now: requests in flight that use parking.
+    live: Rc<Cell<usize>>,
+}
+
+/// Counts a claim in [`Parking::live_claims`] until it is dropped.
+struct LiveClaim(Rc<Cell<usize>>);
+
+impl LiveClaim {
+    fn new(live: &Rc<Cell<usize>>) -> Self {
+        live.set(live.get() + 1);
+        Self(live.clone())
+    }
+}
+
+impl Drop for LiveClaim {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
 }
 
 impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
@@ -103,7 +131,139 @@ impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
             usage: Rc::default(),
             revision: 0,
             fences: Vec::new(),
+            live: Rc::default(),
         }
+    }
+
+    /// Requests in flight that hold a claim.
+    pub(super) fn live_claims(&self) -> usize {
+        self.live.get()
+    }
+
+    /// The best score any entry gets, without claiming it.
+    pub(super) fn best<S: Ord>(&self, mut score: impl FnMut(&K, &M) -> Option<S>) -> Option<S> {
+        self.entries
+            .iter()
+            .filter_map(|e| score(&e.key, &e.image.metadata))
+            .max()
+    }
+
+    /// Adds a completed checkpoint that already lives on disk (one read from the checkpoint
+    /// store), as the newest entry. Makes room under the session cap like a publication;
+    /// returns whether it was added.
+    pub(super) fn insert_disk(
+        &mut self,
+        key: K,
+        metadata: M,
+        metadata_bytes: u64,
+        payload: PageBacking,
+        at: Duration,
+    ) -> bool {
+        if self.limits.sessions == 0 {
+            return false;
+        }
+        if self.entries.len() >= self.limits.sessions {
+            let Some(i) = self.entries.iter().position(evictable) else {
+                return false;
+            };
+            self.remove_logged(i, "session_cap");
+        }
+        let bytes = payload.len_bytes();
+        self.usage.ram.set(self.ram_bytes() + metadata_bytes);
+        self.usage.disk.set(self.disk_bytes() + bytes);
+        let image = Rc::new(Image {
+            metadata,
+            metadata_bytes,
+            payload: Residence::Disk(payload),
+            usage: self.usage.clone(),
+        });
+        self.entries.push(Entry {
+            key,
+            image,
+            revision: 0,
+            fence: None,
+            anchor: false,
+            completed: at,
+            persisted: true,
+        });
+        log_event("import", "store", bytes, "disk", self.ram_bytes(), self.disk_bytes(), self.entries.len());
+        true
+    }
+
+    /// Calls `persist` for each RAM entry not yet written to the store whose completion is at
+    /// least `after` old (oldest first) and marks the ones it wrote. Stops at the first error.
+    pub(super) fn persist_pending<E>(
+        &mut self,
+        now: Duration,
+        after: Duration,
+        mut persist: impl FnMut(&K, &M, bool, &R) -> Result<bool, E>,
+    ) -> Result<(), E> {
+        for entry in &mut self.entries {
+            if entry.persisted || now < entry.completed.saturating_add(after) {
+                continue;
+            }
+            let Residence::Ram(payload) = &entry.image.payload else {
+                continue;
+            };
+            if persist(&entry.key, &entry.image.metadata, entry.anchor, payload)? {
+                entry.persisted = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Visits every RAM entry not yet written to the store (oldest first), ignoring age.
+    pub(super) fn pending_ram(&self, mut visit: impl FnMut(&K, &M, bool, &R)) {
+        for entry in &self.entries {
+            if entry.persisted {
+                continue;
+            }
+            if let Residence::Ram(payload) = &entry.image.payload {
+                visit(&entry.key, &entry.image.metadata, entry.anchor, payload);
+            }
+        }
+    }
+
+    /// Calls `persist` for each RAM entry not yet written to the store (oldest first), ignoring
+    /// age, and marks the ones it handled.
+    pub(super) fn flush_pending<E>(
+        &mut self,
+        mut persist: impl FnMut(&K, &M, bool, &R) -> Result<bool, E>,
+    ) -> Result<(), E> {
+        for entry in &mut self.entries {
+            if entry.persisted {
+                continue;
+            }
+            let Residence::Ram(payload) = &entry.image.payload else {
+                continue;
+            };
+            if persist(&entry.key, &entry.image.metadata, entry.anchor, payload)? {
+                entry.persisted = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// When the store holds an entry: the time its pending write is due.
+    pub(super) fn next_persist(&self, after: Duration) -> Option<Duration> {
+        self.entries
+            .iter()
+            .filter(|e| !e.persisted && e.image.payload.tier() == Tier::Ram)
+            .map(|e| e.completed.saturating_add(after))
+            .min()
+    }
+
+    fn remove_logged(&mut self, i: usize, reason: &str) -> Entry<K, M, R> {
+        let entry = self.entries.remove(i);
+        let tier = match entry.image.payload.tier() {
+            Tier::Ram => "ram",
+            Tier::Disk => "disk",
+        };
+        let bytes = entry.image.payload.bytes();
+        let held = if evictable(&entry) { "" } else { "_held" };
+        // A claim may still hold the image: its storage is released when the claim ends.
+        log_event(&format!("drop{held}"), reason, bytes, tier, self.ram_bytes(), self.disk_bytes(), self.entries.len());
+        entry
     }
 
     pub(super) fn any(&self, mut predicate: impl FnMut(&M) -> bool) -> bool {
@@ -175,6 +335,7 @@ impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
             candidate: None,
             used: false,
             discard: false,
+            _live: LiveClaim::new(&self.live),
         }
     }
 
@@ -187,9 +348,11 @@ impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
 
     pub(super) fn expire(&mut self, now: Duration, ttl: impl Fn(&M) -> Option<Duration>) {
         // Active claims keep their immutable storage charged, even if expiry removes their entry.
-        self.entries.retain(|entry| {
-            ttl(&entry.image.metadata).is_none_or(|ttl| now < entry.completed.saturating_add(ttl))
-        });
+        while let Some(i) = self.entries.iter().position(|entry| {
+            ttl(&entry.image.metadata).is_some_and(|ttl| now >= entry.completed.saturating_add(ttl))
+        }) {
+            self.remove_logged(i, "ttl");
+        }
     }
 
     /// The worker can sleep until this deadline; pinned entries cannot demote.
@@ -235,10 +398,16 @@ impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
             unreachable!()
         };
         let len = source.bytes();
+        let disk_len = source.disk_bytes();
+        let dropped = |parking: &Self, why: &str| {
+            log_event("drop", why, len, "ram", parking.ram_bytes() - len, parking.disk_bytes(), parking.entries.len());
+        };
         let Some(disk) = &self.limits.disk else {
+            dropped(self, "ram_full_no_disk_tier");
             return;
         };
-        let Some(available) = disk.bytes.checked_sub(len) else {
+        let Some(available) = disk.bytes.checked_sub(disk_len) else {
+            dropped(self, "larger_than_disk_tier");
             return;
         };
         let reclaimable = self.entries[..i]
@@ -247,6 +416,7 @@ impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
             .map(|e| e.image.payload.bytes())
             .sum::<u64>();
         if self.disk_bytes() - reclaimable > available {
+            dropped(self, "disk_tier_full");
             return;
         }
         while self.disk_bytes() > available {
@@ -254,20 +424,28 @@ impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
                 .iter()
                 .position(|e| evictable(e) && e.image.payload.tier() == Tier::Disk)
                 .unwrap();
-            self.entries.remove(older);
+            self.remove_logged(older, "disk_full");
             i -= 1;
         }
+        let Some(disk) = &self.limits.disk else { unreachable!() };
         let demote = || -> io::Result<PageBacking> {
-            let mut target = PageBacking::temporary(&disk.dir, len)?;
+            let mut target = PageBacking::temporary(&disk.dir, disk_len)?;
             source.write_disk(&mut target)?;
-            assert_eq!(target.len_bytes(), len);
+            assert_eq!(target.len_bytes(), disk_len);
             Ok(target)
         };
-        if let Ok(file) = demote() {
-            image.payload = Residence::Disk(file);
-            self.usage.ram.set(self.ram_bytes() - len);
-            self.usage.disk.set(self.disk_bytes() + len);
-            self.entries.insert(i, entry);
+        match demote() {
+            Ok(file) => {
+                image.payload = Residence::Disk(file);
+                self.usage.ram.set(self.ram_bytes() - len);
+                self.usage.disk.set(self.disk_bytes() + disk_len);
+                log_event("demote", "ram_full_or_idle", disk_len, "disk", self.ram_bytes(), self.disk_bytes(), self.entries.len() + 1);
+                self.entries.insert(i, entry);
+            }
+            Err(error) => {
+                eprintln!("[parking] event=demote_failed bytes={disk_len} error={error}");
+                dropped(self, "demote_failed");
+            }
         }
     }
 
@@ -282,7 +460,7 @@ impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
                 self.demote_or_evict(i);
             } else {
                 let i = self.entries.iter().position(evictable).unwrap();
-                self.entries.remove(i);
+                self.remove_logged(i, "ram_full");
             }
         }
     }
@@ -302,6 +480,7 @@ pub(super) struct Claim<K, M, R: Payload> {
     candidate: Option<Rc<Image<M, R>>>,
     used: bool,
     discard: bool,
+    _live: LiveClaim,
 }
 
 impl<K: Eq + Clone, M, R: Payload> Claim<K, M, R> {
@@ -317,6 +496,10 @@ impl<K: Eq + Clone, M, R: Payload> Claim<K, M, R> {
         self.source
             .as_ref()
             .map(|(_, image)| (&image.metadata, &image.payload))
+    }
+
+    pub(super) fn has_candidate(&self) -> bool {
+        self.candidate.is_some()
     }
 
     fn may_publish(&self) -> bool {
@@ -419,15 +602,23 @@ impl<K: Eq + Clone, M, R: Payload> Claim<K, M, R> {
         });
         self.prior = [None, None];
         if let Some(i) = source.filter(|_| self.used || self.discard) {
-            let mut entry = parking.entries.remove(i);
-            if !self.discard {
+            if self.discard {
+                parking.remove_logged(i, "unreadable");
+            } else {
+                let mut entry = parking.entries.remove(i);
                 entry.completed = at;
                 parking.entries.push(entry);
             }
         }
-        let Some(image) = self.candidate.take().filter(|_| self.may_publish()) else {
+        let Some(image) = self.candidate.take() else {
             return false;
         };
+        if !self.may_publish() {
+            let bytes = image.payload.bytes();
+            drop(image);
+            log_event("skip_publish", "newer_revision", bytes, "ram", parking.ram_bytes(), parking.disk_bytes(), parking.entries.len());
+            return false;
+        }
         if let Some(fence) = &self.fence {
             let belongs = |entry: &Entry<K, M, R>| {
                 entry
@@ -456,19 +647,23 @@ impl<K: Eq + Clone, M, R: Payload> Claim<K, M, R> {
                 {
                     parking.entries[i].anchor = true;
                 } else {
-                    parking.entries.remove(i);
+                    parking.remove_logged(i, "superseded");
                 }
             }
         }
         if parking.entries.len() >= parking.limits.sessions {
             let Some(i) = parking.entries.iter().position(evictable) else {
+                let bytes = image.payload.bytes();
+                drop(image);
+                log_event("skip_publish", "session_cap_held", bytes, "ram", parking.ram_bytes(), parking.disk_bytes(), parking.entries.len());
                 return false;
             };
-            parking.entries.remove(i);
+            parking.remove_logged(i, "session_cap");
         }
         if let Some(fence) = &self.fence {
             fence.set(self.revision);
         }
+        let bytes = image.payload.bytes();
         parking.entries.push(Entry {
             key: self.key,
             image,
@@ -476,7 +671,9 @@ impl<K: Eq + Clone, M, R: Payload> Claim<K, M, R> {
             fence: self.fence,
             anchor: false,
             completed: at,
+            persisted: false,
         });
+        log_event("publish", "complete", bytes, "ram", parking.ram_bytes(), parking.disk_bytes(), parking.entries.len());
         true
     }
 }
@@ -527,6 +724,8 @@ mod tests {
                 bytes,
                 after: secs(10),
             }),
+            store: None,
+            min_free_bytes: 0,
         })
     }
 
@@ -946,6 +1145,8 @@ mod tests {
             ram_bytes: 1024,
             sessions: 8,
             disk: None,
+            store: None,
+            min_free_bytes: 0,
         });
         let a = Some("A");
         let b = Some("B");
@@ -1048,6 +1249,8 @@ mod tests {
             sessions: 4,
             ram_bytes: 128,
             disk: None,
+            store: None,
+            min_free_bytes: 0,
         });
         let mut root = branch_claim(&mut p, "parent", &[1, 2]);
         assert!(branch_seed(&mut p, &mut root, &[1, 2]));
@@ -1117,6 +1320,8 @@ mod tests {
                 sessions,
                 ram_bytes: ram,
                 disk: None,
+                store: None,
+                min_free_bytes: 0,
             });
             let mut root = branch_claim(&mut p, "a", &[1, 2]);
             assert!(branch_seed(&mut p, &mut root, &[1, 2]));
@@ -1161,5 +1366,48 @@ mod tests {
         assert_eq!(p.ram_bytes(), 24);
         drop(held);
         assert_eq!(p.ram_bytes(), 8);
+    }
+
+    #[test]
+    fn flush_pending_ignores_delay_and_marks_persisted() {
+        let mut p = cache(64, 4, Some(128));
+        save(&mut p, "A", &[1, 2], 10);
+        save(&mut p, "B", &[3, 4], 12);
+        // Simulate an entry that already lives on disk (e.g. imported from store).
+        let backing = PageBacking::temporary(&std::env::temp_dir(), 4).unwrap();
+        assert!(p.insert_disk("D", 999, 4, backing, secs(13)));
+
+        let mut pending = Vec::new();
+        p.pending_ram(|k, _, _, w| pending.push((*k, w.bytes())));
+        assert_eq!(pending, [("A", 4), ("B", 4)]);
+
+        // persist_pending with a 300s delay skips both at t=20s.
+        let mut seen = Vec::new();
+        p.persist_pending(secs(20), secs(300), |k, _, _, _| {
+            seen.push(*k);
+            Ok::<_, ()>(true)
+        }).unwrap();
+        assert!(seen.is_empty());
+
+        // flush_pending writes both immediately and skips the disk entry.
+        p.flush_pending(|k, _, _, _| {
+            seen.push(*k);
+            Ok::<_, ()>(true)
+        }).unwrap();
+        assert_eq!(seen, ["A", "B"]);
+
+        // Second flush is a no-op because both are marked persisted.
+        seen.clear();
+        p.flush_pending(|k, _, _, _| {
+            seen.push(*k);
+            Ok::<_, ()>(true)
+        }).unwrap();
+        assert!(seen.is_empty());
+
+        // Claim::has_candidate reflects captured state.
+        let mut c = turn(&mut p, "C", 0);
+        assert!(!c.has_candidate());
+        assert!(c.capture(&mut p, 4, 2, || Ok::<_, io::Error>(Some((7, Words(vec![5]))))).unwrap());
+        assert!(c.has_candidate());
     }
 }

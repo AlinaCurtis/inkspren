@@ -193,6 +193,7 @@ impl Active {
         active: usize,
         solo: bool,
         log_tokens: bool,
+        stop: &inkspren_serve::Stop,
         #[cfg(feature = "cartridge")] cartridges: &cartridge_store::CartridgeStore,
     ) -> std::result::Result<bool, Failure> {
         let tool_request = self.waiting.pack.is_some();
@@ -206,7 +207,7 @@ impl Active {
             completion,
             ..
         } = &mut self.waiting;
-        let cancel = || output.cancelled();
+        let cancel = || output.cancelled() || stop.requested();
         match self.phase {
             Phase::Setup => {
                 let plan = engine
@@ -390,7 +391,7 @@ impl Active {
                         |token| {
                             self.token_digest =
                                 (self.token_digest ^ u64::from(token)).wrapping_mul(0x100000001b3);
-                            if output.cancelled() {
+                            if output.cancelled() || stop.requested() {
                                 return Err(Failure::Cancelled);
                             }
                             if log_tokens {
@@ -453,6 +454,7 @@ impl Active {
         now: Duration,
         active: usize,
         charged: usize,
+        keep_captured: bool,
         result: std::result::Result<(), Failure>,
     ) -> Option<tool_prefix::Plan> {
         let Self {
@@ -490,7 +492,8 @@ impl Active {
         });
         if let Some(claim) = claim {
             let revision = claim.revision();
-            let published = result.is_ok() && prefix::complete_claim(claim, cache, now);
+            let published = (result.is_ok() || (keep_captured && claim.has_candidate()))
+                && prefix::complete_claim(claim, cache, now);
             let event = if published { "cache-put" } else { "cache-skip" };
             eprintln!(
                 "[concurrency] event={event} request={} active={active} revision={revision}",
@@ -546,6 +549,7 @@ struct Scheduler<'a> {
     /// Stream decoded thinking + output tokens live to stderr (`--serve-log-tokens` / `INKSPREN__SERVE_LOG_TOKENS`).
     log_tokens: bool,
     vision: vision::Vision,
+    stop: inkspren_serve::Stop,
 }
 
 impl Scheduler<'_> {
@@ -711,6 +715,7 @@ impl Scheduler<'_> {
                             self.budget.active,
                             solo,
                             self.log_tokens,
+                            &self.stop,
                             #[cfg(feature = "cartridge")]
                             &self.cartridges,
                         )
@@ -898,12 +903,14 @@ impl Scheduler<'_> {
                 self.engine.device.reset()?;
             }
             self.budget.release(request.waiting.charge);
+            let keep_captured = self.stop.requested() && matches!(terminal, Err(Failure::Cancelled));
             let pack = request.finish(
                 self.protocol,
                 &mut self.cache,
                 self.origin.elapsed(),
                 self.budget.active,
                 self.budget.bytes,
+                keep_captured,
                 terminal,
             );
             if let Some(plan) = pack {
@@ -959,11 +966,57 @@ impl Scheduler<'_> {
         Ok(true)
     }
 
+    fn shutdown(&mut self, worker: &mut Worker) -> Result<()> {
+        worker.close();
+        self.packing = None;
+        self.packs.clear();
+        if let Some(waiting) = self.waiting.take() {
+            waiting
+                .completion
+                .finish(waiting.output, Err(Failure::Capacity("server shutting down")));
+        }
+        while let Ok(job) = worker.try_recv() {
+            let (_, output, completion) = job.start_parts();
+            completion.finish(output, Err(Failure::Capacity("server shutting down")));
+        }
+        if !self.requests.is_empty() {
+            if self.engine.device.has_wide_prefill() {
+                self.engine
+                    .device
+                    .finish_wide_prefill(self.engine.arena, false)?;
+            }
+            self.engine.device.stream.synchronize()?;
+            while let Some(request) = self.requests.pop_front() {
+                if request.solo_decode_started {
+                    self.engine.device.finish_hot_turn(false);
+                }
+                self.budget.release(request.waiting.charge);
+                request.finish(
+                    self.protocol,
+                    &mut self.cache,
+                    self.origin.elapsed(),
+                    self.budget.active,
+                    self.budget.bytes,
+                    true,
+                    Err(Failure::Cancelled),
+                );
+            }
+        }
+        prefix::flush(&mut self.cache, self.engine);
+        Ok(())
+    }
+
     fn drive(&mut self, mut worker: Worker) -> Result<()> {
         loop {
+            if worker.stopping() {
+                return self.shutdown(&mut worker);
+            }
             prefix::maintain(&mut self.cache, self.origin.elapsed());
             let (admitted, closed) = self.admit(&mut worker)?;
             let (advanced, blocked_until) = self.advance()?;
+            if worker.stopping() {
+                return self.shutdown(&mut worker);
+            }
             if closed && self.requests.is_empty() {
                 return Ok(());
             }
@@ -1005,13 +1058,19 @@ pub(super) fn run(
     engine.cache.release_dense(&mut engine.device)?;
     let (_, resident, staging, embedding) = engine.device.weight_report();
     eprintln!("[concurrency] event=start weight_owners=1 weight_bytes={resident} weight_staging_bytes={staging} embedding_bytes={embedding} max_active={} kv_budget_bytes={bytes} device_kv_cap_bytes={}", cfg.active_requests, device_cap.unwrap_or(0));
+    let parking_limits = opts.parking.limits()?;
+    let with_store = parking_limits.store.is_some();
+    let stop = inkspren_serve::Stop::new();
+    let _signals = with_store
+        .then(|| super::signal::StopGuard::install(stop.clone()))
+        .transpose()?;
     let mut scheduler = Scheduler {
         engine,
         opts,
         tk,
         protocol,
         effort,
-        cache: prefix::cache(opts.parking.limits()?),
+        cache: prefix::cache(parking_limits),
         budget: ActiveBudget::new(cfg.active_requests, bytes),
         device_cap,
         origin: Instant::now(),
@@ -1027,11 +1086,13 @@ pub(super) fn run(
             .then(|| Duration::from_secs(cfg.serve_progress_secs)),
         log_tokens: cfg.serve_log_tokens,
         vision: vision::Vision::with_trace(cfg.serve_trace),
+        stop: stop.clone(),
     };
-    Ok(inkspren_serve::run_worker_on(
+    Ok(inkspren_serve::run_worker_on_stoppable(
         std::net::SocketAddr::from((opts.host, opts.port)),
         limits,
         inkspren_serve::Sampling::of(opts),
+        stop,
         |worker| {
             scheduler.drive(worker).map_err(Into::into)
         },

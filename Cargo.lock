@@ -1185,6 +1185,7 @@ name = "inkspren-gpu"
 version = "0.1.0"
 dependencies = [
  "arrayvec",
+ "crc32fast",
  "criterion",
  "cudarc",
  "facet",

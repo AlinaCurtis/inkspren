@@ -451,6 +451,11 @@ fn summary_prefix(rows: usize) -> std::ops::Range<usize> {
     0..rows / PAGE_ROWS * SUMMARY_WORDS
 }
 
+/// Summary words of one visit at `rows` rows, as a checkpoint saves them.
+pub(crate) fn summary_words(rows: usize) -> usize {
+    summary_prefix(rows).len()
+}
+
 struct ScratchLayout {
     work: usize,
     pins: usize,
@@ -888,6 +893,8 @@ pub(crate) struct Pool {
     pub(crate) v2: u32,
     /// `V2_CENTER`: the rotated mean keys on the device, `[visit][NKV][HD]` FP32.
     mean_keys: Option<Buffer<f32>>,
+    /// VRAM a snapshot restore leaves free for the next prefill's arena (lever 26); 0 = none.
+    restore_keep_free: usize,
 }
 
 impl Pool {
@@ -917,7 +924,12 @@ impl Pool {
             trial: None,
             v2: kv4_v2(),
             mean_keys: None,
+            restore_keep_free: 0,
         })
+    }
+
+    pub(crate) fn set_restore_keep_free(&mut self, bytes: usize) {
+        self.restore_keep_free = bytes;
     }
 
     /// The device address of the rotated mean keys (`V2_CENTER`), uploaded on first use; 0
@@ -1542,7 +1554,137 @@ pub(crate) struct WhtSnapshot {
     pub(crate) visits: Vec<VisitSnapshot>,
 }
 
+/// On-disk WHT checkpoint header (lever 26, `KV_DISK.md`): `WHTS`, then the version.
+const DISK_MAGIC: u32 = 0x5354_4857;
+const DISK_VERSION: u32 = 1;
+const DISK_HEADER_WORDS: usize = 8;
+const DISK_VISIT_WORDS: usize = 5;
+const NO_SUMMARIES: u32 = u32::MAX;
+
+fn u32_words(src: &[u32]) -> &[u16] {
+    // u32 has no padding; on this little-endian target each value is two u16 words, low first.
+    unsafe { std::slice::from_raw_parts(src.as_ptr().cast(), src.len() * 2) }
+}
+
+fn u32_words_mut(dst: &mut [u32]) -> &mut [u16] {
+    unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), dst.len() * 2) }
+}
+
+/// One visit of a WHT checkpoint on disk: where its pages and summaries are.
+pub(crate) struct DiskVisit {
+    pub(crate) slot: usize,
+    pub(crate) rows: usize,
+    pub(crate) pages: usize,
+    pub(crate) summaries: Option<usize>,
+    /// Byte offset of the first page in the backing.
+    page_offset: u64,
+}
+
+/// The header of a WHT checkpoint written by [`WhtSnapshot::write_disk`].
+pub(crate) struct DiskLayout {
+    pub(crate) mode: Mode,
+    pub(crate) v2: u32,
+    pub(crate) has_recent: bool,
+    pub(crate) has_selection: bool,
+    pub(crate) visits: Vec<DiskVisit>,
+    /// Byte offset just past the last visit's data.
+    pub(crate) end: u64,
+}
+
+impl DiskLayout {
+    /// Reads and checks the header at `offset`; `None` if it is not a consistent WHT header.
+    pub(crate) fn read(file: &crate::cache::backing::PageBacking, offset: u64) -> std::io::Result<Option<Self>> {
+        let mut head = [0u32; DISK_HEADER_WORDS];
+        file.read(offset, u32_words_mut(&mut head))?;
+        let [magic, version, mode, v2, recent, selection, _top, count] = head;
+        if magic != DISK_MAGIC || version != DISK_VERSION || mode != Mode::Kv4 as u32
+            || recent > 1 || selection > 1 || count as usize > N_SLOT
+        {
+            return Ok(None);
+        }
+        let mut words = vec![0u32; count as usize * DISK_VISIT_WORDS];
+        file.read(offset + (DISK_HEADER_WORDS * 4) as u64, u32_words_mut(&mut words))?;
+        let page_bytes = Mode::Kv4.page_bytes() as u64;
+        let mut at = offset + ((DISK_HEADER_WORDS + words.len()) * 4) as u64;
+        let mut visits = Vec::with_capacity(count as usize);
+        for w in words.chunks_exact(DISK_VISIT_WORDS) {
+            let [slot, lo, hi, pages, summaries] = [w[0], w[1], w[2], w[3], w[4]];
+            let rows = (u64::from(hi) << 32 | u64::from(lo)) as usize;
+            let summaries = (summaries != NO_SUMMARIES).then_some(summaries as usize);
+            if slot as usize >= N_SLOT
+                || pages as usize > rows.div_ceil(PAGE_ROWS)
+                || summaries.is_some_and(|n| n != summary_prefix(rows).len())
+            {
+                return Ok(None);
+            }
+            visits.push(DiskVisit {
+                slot: slot as usize,
+                rows,
+                pages: pages as usize,
+                summaries,
+                page_offset: at,
+            });
+            at += pages as u64 * page_bytes + summaries.map_or(0, |n| n as u64 * 4);
+        }
+        Ok(Some(Self {
+            mode: Mode::Kv4,
+            v2,
+            has_recent: recent == 1,
+            has_selection: selection == 1,
+            visits,
+            end: at,
+        }))
+    }
+}
+
+/// Where [`Pool::restore_snapshot`] reads a checkpoint's pages from.
+pub(crate) enum SnapSource<'a> {
+    Ram(&'a WhtSnapshot),
+    Disk(&'a crate::cache::backing::PageBacking, &'a DiskLayout),
+}
+
 impl WhtSnapshot {
+    fn disk_header(&self) -> Vec<u32> {
+        let mut words = vec![
+            DISK_MAGIC,
+            DISK_VERSION,
+            self.mode as u32,
+            self.v2,
+            self.has_recent.into(),
+            self.has_selection.into(),
+            self.top as u32,
+            self.visits.len() as u32,
+        ];
+        for v in &self.visits {
+            words.extend([
+                v.slot as u32,
+                v.rows as u32,
+                (v.rows as u64 >> 32) as u32,
+                v.pages.len() as u32,
+                v.summaries.as_ref().map_or(NO_SUMMARIES, |s| s.len() as u32),
+            ]);
+        }
+        words
+    }
+
+    /// Bytes [`Self::write_disk`] appends: [`Self::bytes`] plus the header.
+    pub(crate) fn disk_bytes(&self) -> usize {
+        (DISK_HEADER_WORDS + DISK_VISIT_WORDS * self.visits.len()) * size_of::<u32>() + self.bytes()
+    }
+
+    pub(crate) fn write_disk(&self, out: &mut crate::cache::backing::PageBacking) -> std::io::Result<()> {
+        out.append(u32_words(&self.disk_header()))?;
+        for v in &self.visits {
+            for page in &v.pages {
+                out.append(page)?;
+            }
+            if let Some(summaries) = &v.summaries {
+                out.append(u32_words(summaries))?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         self.visits
             .iter()
@@ -1638,27 +1780,74 @@ impl Pool {
         overhead: usize,
         snap: &WhtSnapshot,
     ) -> Result<()> {
-        assert_eq!(self.mode, snap.mode);
-        assert_eq!(self.v2, snap.v2, "KV4 snapshot of another format (INK_KV4_V2)");
+        let read = self.restore_snapshot_from(device, overhead, SnapSource::Ram(snap))?;
+        assert!(read, "a RAM snapshot has no read errors");
+        Ok(())
+    }
+
+    /// Restores a checkpoint from RAM or, page by page, from a disk backing. A disk read
+    /// error returns `Ok(false)`; the caller must then reset the pager.
+    pub(crate) fn restore_snapshot_from(
+        &mut self,
+        device: &Device,
+        overhead: usize,
+        source: SnapSource<'_>,
+    ) -> Result<bool> {
+        let (mode, v2, visits) = match &source {
+            SnapSource::Ram(snap) => (snap.mode, snap.v2, snap.visits.len()),
+            SnapSource::Disk(_, layout) => (layout.mode, layout.v2, layout.visits.len()),
+        };
+        assert_eq!(self.mode, mode);
+        assert_eq!(self.v2, v2, "KV4 snapshot of another format (INK_KV4_V2)");
         let page_words = self.mode.page_bytes() / size_of::<u16>();
-        for vs in &snap.visits {
-            if vs.rows == 0 && vs.pages.is_empty() {
+        let mut page_scratch = Vec::new();
+        let mut summary_scratch = Vec::new();
+        for visit in 0..visits {
+            let (slot, rows, count) = match &source {
+                SnapSource::Ram(snap) => {
+                    let vs = &snap.visits[visit];
+                    (vs.slot, vs.rows, vs.pages.len())
+                }
+                SnapSource::Disk(_, layout) => {
+                    let vs = &layout.visits[visit];
+                    (vs.slot, vs.rows, vs.pages)
+                }
+            };
+            if rows == 0 && count == 0 {
                 continue;
             }
-            let slot = vs.slot;
-            let count = vs.pages.len();
+            let summaries: Option<&[u32]> = match &source {
+                SnapSource::Ram(snap) => snap.visits[visit].summaries.as_deref(),
+                SnapSource::Disk(file, layout) => {
+                    let vs = &layout.visits[visit];
+                    match vs.summaries {
+                        None => None,
+                        Some(n) => {
+                            summary_scratch.resize(n, 0);
+                            let at = vs.page_offset + (vs.pages * self.mode.page_bytes()) as u64;
+                            if file.read(at, u32_words_mut(&mut summary_scratch)).is_err() {
+                                return Ok(false);
+                            }
+                            Some(&summary_scratch)
+                        }
+                    }
+                }
+            };
             let occupied = overhead + self.allocation();
             if let Some(sel) = &mut self.selection {
-                sel.grow(device, occupied, slot, 0, vs.rows)?;
-                if let (Some(words), Some(buf)) = (&vs.summaries, &mut sel.summaries[slot]) {
+                sel.grow(device, occupied, slot, 0, rows)?;
+                if let (Some(words), Some(buf)) = (summaries, &mut sel.summaries[slot]) {
                     if !words.is_empty() {
                         device
                             .stream
                             .memcpy_htod(words, &mut buf.buffer_mut().slice_mut(..words.len()))?;
+                        if matches!(source, SnapSource::Disk(..)) {
+                            device.stream.synchronize()?;
+                        }
                     }
                 }
             }
-            let fetch_len = self.fetch_growth(vs.rows)?;
+            let fetch_len = self.fetch_growth(rows)?;
             if fetch_len != 0 {
                 device.check_required_kv(
                     overhead + self.allocation(),
@@ -1666,7 +1855,7 @@ impl Pool {
                 )?;
                 self.fetch = Some(device.stream.alloc_zeros(fetch_len)?);
             }
-            self.reserve_decode_partial(device, overhead, vs.rows)?;
+            self.reserve_decode_partial(device, overhead, rows)?;
             let table_len = if count != 0 { table_capacity(count)? } else { 0 };
             if table_len != 0 {
                 device.check_required_kv(
@@ -1678,9 +1867,9 @@ impl Pool {
             // Keep sealed pages resident on device if VRAM permits; otherwise spill
             // oldest prefix pages to cold backing while keeping any live recent suffix resident.
             let max_spill = if self.recent.is_some() {
-                (vs.rows / PAGE_ROWS).min(count)
+                (rows / PAGE_ROWS).min(count)
             } else {
-                far_pages(vs.rows).min(count)
+                far_pages(rows).min(count)
             };
             let free = device
                 .pager_headroom(
@@ -1688,11 +1877,23 @@ impl Pool {
                     self.headroom_reserve(),
                 )?
                 .available();
-            let can_fit = self.payload_room(free);
+            let can_fit = self.payload_room(free.saturating_sub(self.restore_keep_free));
             let spill_count = count
                 .saturating_sub(can_fit)
                 .min(max_spill);
-            for (index, words) in vs.pages.iter().enumerate() {
+            for index in 0..count {
+                let words: &[u16] = match &source {
+                    SnapSource::Ram(snap) => &snap.visits[visit].pages[index],
+                    SnapSource::Disk(file, layout) => {
+                        page_scratch.resize(page_words, 0);
+                        let at = layout.visits[visit].page_offset
+                            + (index * self.mode.page_bytes()) as u64;
+                        if file.read(at, &mut page_scratch).is_err() {
+                            return Ok(false);
+                        }
+                        &page_scratch
+                    }
+                };
                 assert_eq!(words.len(), page_words);
                 let charge = overhead + self.allocation();
                 let page = if index < spill_count {
@@ -1707,6 +1908,10 @@ impl Pool {
                             buffer: "WHT page while restoring snapshot",
                         })?;
                     device.stream.memcpy_htod(words, owner.buffer_mut())?;
+                    if matches!(source, SnapSource::Disk(..)) {
+                        // The scratch page is reused for the next read.
+                        device.stream.synchronize()?;
+                    }
                     device.publish_page_encoding(
                         owner.buffer(),
                         self.visits[slot].table.as_mut().unwrap(),
@@ -1718,10 +1923,10 @@ impl Pool {
                 };
                 self.visits[slot].pages.push(page);
             }
-            self.visits[slot].rows = vs.rows;
+            self.visits[slot].rows = rows;
         }
         device.stream.synchronize()?;
-        Ok(())
+        Ok(true)
     }
 }
 

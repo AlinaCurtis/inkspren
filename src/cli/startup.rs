@@ -375,6 +375,18 @@ pub(crate) struct Settings {
     /// Move checkpoints to disk after this many idle seconds, or under RAM pressure (Linux serve).
     #[facet(default = 900)]
     pub(crate) parking_disk_after: u64,
+    /// Directory of a checkpoint store that survives restarts; unset keeps none (Linux serve).
+    #[facet(default)]
+    pub(crate) parking_store: Option<PathBuf>,
+    /// Disk budget of the checkpoint store in MiB; least recently used files go first (Linux serve).
+    #[facet(default = 16384)]
+    pub(crate) parking_store_mib: u64,
+    /// Write a checkpoint to the store once it is this many seconds old and serve is idle (Linux serve).
+    #[facet(default)]
+    pub(crate) parking_store_after: u64,
+    /// Skip a checkpoint capture that would leave less than this much RAM available, in MiB; 0 is off (Linux serve).
+    #[facet(default)]
+    pub(crate) parking_min_free_mib: u64,
     /// Maximum concurrent live requests; 1 selects serial mode (Linux serve).
     #[facet(default = 3)]
     pub(crate) active_requests: usize,
@@ -597,7 +609,8 @@ pub(crate) const SETTING_FIELDS: &[&str] = &[
     "seed", "hide_thinking", "raw", "quiet", "reference", "drafter", "kv8", "kv_disk", "loopcd", "profile",
     "kv_v8_on_spill", "kv4", "kv_exact", "local_slots", "reuse_prefix_tokens", "host", "port", "adapter", "max_kv",
     "max_ticks", "silence_penalty", "parking_ram_mib", "parking_sessions",
-    "parking_device_after", "parking_disk", "parking_disk_mib", "parking_disk_after", "active_requests",
+    "parking_device_after", "parking_disk", "parking_disk_mib", "parking_disk_after", "parking_store",
+    "parking_store_mib", "parking_store_after", "parking_min_free_mib", "active_requests",
     "active_kv_mib", "active_device_kv_mib", "admitted_requests", "output_buffer_kib",
     "serve_progress_secs", "serve_log_tokens", "serve_trace", "strict_tool_json", "loop_break", "patches",
     "tool_prefix_files", "cartridge_dirs", "cartridge_min_tokens", "cartridge_warm_tail",
@@ -662,7 +675,8 @@ pub(crate) fn ignored(setting: &str, backend: Backend, command: &str) -> Option<
         (_, "silence_penalty", "serve") if backend != Backend::Metal => Some(Fallback::MessagesSamplesPerRequest),
         (Backend::Metal, "max_tokens" | "max_ticks", "serve") => Some(Fallback::WebuiPaused),
         (Backend::Metal, "host" | "parking_ram_mib" | "parking_sessions" | "parking_device_after" | "parking_disk"
-            | "parking_disk_mib" | "parking_disk_after" | "active_requests" | "active_kv_mib"
+            | "parking_disk_mib" | "parking_disk_after" | "parking_store" | "parking_store_mib"
+            | "parking_store_after" | "parking_min_free_mib" | "active_requests" | "active_kv_mib"
             | "active_device_kv_mib" | "admitted_requests" | "output_buffer_kib"
             | "serve_progress_secs" | "serve_log_tokens" | "serve_trace" | "strict_tool_json" | "tool_prefix_files"
             | "cartridge_dirs" | "cartridge_min_tokens" | "cartridge_warm_tail", "serve") => Some(Fallback::WebuiNoScheduler),

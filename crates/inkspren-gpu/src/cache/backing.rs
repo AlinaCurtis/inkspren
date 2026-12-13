@@ -13,6 +13,8 @@ pub struct PageBacking {
     medium: Medium,
     len_bytes: u64,
     max_bytes: u64,
+    /// Running CRC-32 of every appended byte, for files of the checkpoint store.
+    crc: Option<crc32fast::Hasher>,
 }
 
 enum Medium {
@@ -20,7 +22,8 @@ enum Medium {
         first: usize,
         blocks: VecDeque<Vec<u16>>,
     },
-    Disk(File),
+    /// Byte offset 0 of the backing is byte `base` of the file.
+    Disk { file: File, base: u64 },
 }
 
 impl PageBacking {
@@ -32,6 +35,7 @@ impl PageBacking {
             },
             len_bytes: 0,
             max_bytes,
+            crc: None,
         }
     }
 
@@ -45,10 +49,64 @@ impl PageBacking {
             .custom_flags(libc::O_TMPFILE | libc::O_EXCL | libc::O_CLOEXEC)
             .open(dir)?;
         Ok(Self {
-            medium: Medium::Disk(file),
+            medium: Medium::Disk { file, base: 0 },
             len_bytes: 0,
             max_bytes: max_bytes.min(i64::MAX as u64),
+            crc: None,
         })
+    }
+
+    /// An empty backing that appends to `file` from byte `base` on and keeps a CRC-32 of
+    /// what it appends ([`Self::checksum`]); used to write a checkpoint-store file.
+    pub(crate) fn write_at(file: File, base: u64, max_bytes: u64) -> Self {
+        Self {
+            medium: Medium::Disk { file, base },
+            len_bytes: 0,
+            max_bytes: max_bytes.min(i64::MAX as u64 - base),
+            crc: Some(crc32fast::Hasher::new()),
+        }
+    }
+
+    /// A read-only view of `len` committed bytes of `file`, starting at byte `base`.
+    pub(crate) fn read_at(file: File, base: u64, len: u64) -> Self {
+        Self {
+            medium: Medium::Disk { file, base },
+            len_bytes: len,
+            max_bytes: len,
+            crc: None,
+        }
+    }
+
+    /// CRC-32 of every byte appended since [`Self::write_at`].
+    pub(crate) fn checksum(&self) -> Option<u32> {
+        self.crc.as_ref().map(|crc| crc.clone().finalize())
+    }
+
+    /// The file behind a disk backing, e.g. to flush or rename it.
+    pub(crate) fn file(&self) -> Option<&File> {
+        match &self.medium {
+            Medium::Disk { file, .. } => Some(file),
+            Medium::Ram { .. } => None,
+        }
+    }
+
+    /// CRC-32 of the committed bytes, read back from the medium in 8 MiB chunks.
+    pub(crate) fn read_checksum(&self) -> io::Result<u32> {
+        const CHUNK_WORDS: usize = 4 << 20;
+        let mut crc = crc32fast::Hasher::new();
+        let mut buf = vec![0u16; CHUNK_WORDS.min(word_index(self.len_bytes)?)];
+        let mut offset = 0;
+        while offset < self.len_bytes {
+            let words = (CHUNK_WORDS as u64).min((self.len_bytes - offset) / WORD_BYTES) as usize;
+            let dst = &mut buf[..words];
+            self.read(offset, dst)?;
+            // Any u16 bit pattern is initialized bytes.
+            crc.update(unsafe {
+                std::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), size_of_val(dst))
+            });
+            offset += size_of_val(dst) as u64;
+        }
+        Ok(crc.finalize())
     }
 
     /// Absolute append offset; releasing RAM blocks does not rebase it.
@@ -75,7 +133,7 @@ impl PageBacking {
         let end = checked_end(start, words.len())?;
         let origin = match &self.medium {
             Medium::Ram { first, .. } => *first as u64 * RAM_BLOCK_WORDS as u64 * WORD_BYTES,
-            Medium::Disk(_) => 0,
+            Medium::Disk { .. } => 0,
         };
         if end - origin > self.max_bytes {
             return Err(io::Error::new(
@@ -116,12 +174,15 @@ impl PageBacking {
                     src = &src[count..];
                 }
             }
-            Medium::Disk(file) => {
+            Medium::Disk { file, base } => {
                 // Any u16 bit pattern is valid and all its bytes are initialized.
                 let bytes = unsafe {
                     std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), size_of_val(words))
                 };
-                file.write_all_at(bytes, start)?;
+                file.write_all_at(bytes, start + *base)?;
+                if let Some(crc) = &mut self.crc {
+                    crc.update(bytes);
+                }
             }
         }
         self.len_bytes = end;
@@ -162,12 +223,12 @@ impl PageBacking {
                 }
                 Ok(())
             }
-            Medium::Disk(file) => {
+            Medium::Disk { file, base } => {
                 // A byte overwrite cannot make a u16 invalid.
                 let bytes = unsafe {
                     std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), size_of_val(dst))
                 };
-                file.read_exact_at(bytes, byte_offset)
+                file.read_exact_at(bytes, byte_offset + *base)
             }
         }
     }
@@ -191,7 +252,15 @@ impl PageBacking {
                 }
                 blocks.truncate(words.div_ceil(RAM_BLOCK_WORDS) - *first);
             }
-            Medium::Disk(file) => file.set_len(offset)?,
+            Medium::Disk { file, base } => {
+                if self.crc.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "a checksummed backing only appends",
+                    ));
+                }
+                file.set_len(offset + *base)?
+            }
         }
         self.len_bytes = offset;
         Ok(())
@@ -356,7 +425,7 @@ mod tests {
         let high = (1u64 << 34) + 0x1234;
         let mut backing = PageBacking::temporary(&std::env::temp_dir(), high + 8).unwrap();
         let proc_fd = {
-            let Medium::Disk(file) = &backing.medium else {
+            let Medium::Disk { file, .. } = &backing.medium else {
                 unreachable!()
             };
             assert_eq!(file.metadata().unwrap().nlink(), 0);

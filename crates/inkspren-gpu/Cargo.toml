@@ -25,6 +25,7 @@ arrayvec = "0.7"
 facet = { version = "0.46", features = ["smol_str"] }
 facet-error = "0.46"
 libc = "0.2"
+crc32fast = "1"
 memchr = "2"
 ring = "0.17"
 rustc-hash = "2"

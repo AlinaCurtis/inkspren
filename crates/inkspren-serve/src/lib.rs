@@ -27,7 +27,7 @@ use std::future::IntoFuture;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::{pin, Pin};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll};
 use std::thread;
@@ -333,7 +333,30 @@ struct App {
     sampling: Sampling,
     admission: Arc<Semaphore>,
     wake: Arc<Wake>,
+    stopping: Arc<AtomicBool>,
     output_bytes: usize,
+}
+
+/// Shared stop flag that wakes the worker when triggered.
+#[derive(Clone, Default)]
+pub struct Stop {
+    stopping: Arc<AtomicBool>,
+    wake: Arc<Wake>,
+}
+
+impl Stop {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn trigger(&self) {
+        self.stopping.store(true, Ordering::Release);
+        self.wake.notify();
+    }
+
+    pub fn requested(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
 }
 
 /// Wake flag for the inference worker's idle wait. HTTP threads only set it and signal.
@@ -378,6 +401,7 @@ impl Wake {
 pub struct Worker {
     jobs: mpsc::Receiver<Job>,
     wake: Arc<Wake>,
+    stopping: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -387,6 +411,14 @@ impl Worker {
 
     pub fn wait(&self, deadline: Option<Instant>) {
         self.wake.wait(deadline);
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
+    pub fn close(&mut self) {
+        self.jobs.close();
     }
 }
 
@@ -421,12 +453,22 @@ pub fn run_worker_on(
     sampling: Sampling,
     drive: impl FnOnce(Worker) -> inkspren_core::Result<()>,
 ) -> inkspren_core::Result<()> {
+    run_worker_on_stoppable(bind, limits, sampling, Stop::new(), drive)
+}
+
+pub fn run_worker_on_stoppable(
+    bind: SocketAddr,
+    limits: QueueLimits,
+    sampling: Sampling,
+    stop: Stop,
+    drive: impl FnOnce(Worker) -> inkspren_core::Result<()>,
+) -> inkspren_core::Result<()> {
     // Binding is startup, not a worker failure (for example, a configured port in use).
     let listener = std::net::TcpListener::bind(bind)?;
     listener.set_nonblocking(true)?;
-    let (sender, worker, wake) = channel(limits);
+    let (sender, worker, wake) = channel(limits, &stop);
     let (shutdown, stopped) = oneshot::channel::<()>();
-    let http = spawn_http(listener, bind.ip(), limits, sender, wake, stopped, sampling)?;
+    let http = spawn_http(listener, bind.ip(), limits, sender, wake, stop.stopping, stopped, sampling)?;
     let previous = DRIVING_WORKER.replace(true);
     let result = drive(worker);
     DRIVING_WORKER.set(previous);
@@ -442,14 +484,15 @@ pub fn run_worker_on(
 }
 
 /// The queue halves of one worker: the router side and the inference side.
-fn channel(limits: QueueLimits) -> (mpsc::Sender<Job>, Worker, Arc<Wake>) {
+fn channel(limits: QueueLimits, stop: &Stop) -> (mpsc::Sender<Job>, Worker, Arc<Wake>) {
     let (sender, jobs) = mpsc::channel(limits.admitted);
-    let wake = Arc::new(Wake::default());
+    let wake = stop.wake.clone();
     (
         sender,
         Worker {
             jobs,
             wake: wake.clone(),
+            stopping: stop.stopping.clone(),
         },
         wake,
     )
@@ -462,6 +505,7 @@ fn spawn_http(
     limits: QueueLimits,
     sender: mpsc::Sender<Job>,
     wake: Arc<Wake>,
+    stopping: Arc<AtomicBool>,
     stopped: oneshot::Receiver<()>,
     sampling: Sampling,
 ) -> io::Result<thread::JoinHandle<io::Result<()>>> {
@@ -476,7 +520,7 @@ fn spawn_http(
                 runtime.block_on(async move {
                     let listener = tokio::net::TcpListener::from_std(listener)?;
                     let addr = listener.local_addr()?;
-                    let app = router_with_bind(sender, bind_ip, limits, wake, sampling);
+                    let app = router_with_bind(sender, bind_ip, limits, wake, stopping, sampling);
                     eprintln!("[inkspren] Messages ready at http://{addr}/v1/messages");
                     let serve = axum::serve(listener, app).into_future();
                     match select(pin!(serve), stopped).await {
@@ -512,8 +556,20 @@ pub fn run_on<T>(
     infer: impl FnMut(&mut T, Request, &mut Output, &str) -> Outcome,
     idle: impl FnMut(&mut T) -> inkspren_core::Result<Option<Instant>>,
 ) -> inkspren_core::Result<()> {
-    run_worker_on(bind, serial_limits()?, sampling, |worker| {
-        drive_serial(worker, state, infer, idle)
+    run_on_stoppable(bind, sampling, Stop::new(), state, infer, idle, |_| Ok(()))
+}
+
+pub fn run_on_stoppable<T>(
+    bind: SocketAddr,
+    sampling: Sampling,
+    stop: Stop,
+    state: T,
+    infer: impl FnMut(&mut T, Request, &mut Output, &str) -> Outcome,
+    idle: impl FnMut(&mut T) -> inkspren_core::Result<Option<Instant>>,
+    on_stop: impl FnOnce(&mut T) -> inkspren_core::Result<()>,
+) -> inkspren_core::Result<()> {
+    run_worker_on_stoppable(bind, serial_limits()?, sampling, stop, |worker| {
+        drive_serial_stoppable(worker, state, infer, idle, on_stop)
     })
 }
 
@@ -531,13 +587,32 @@ pub fn run_serial<T>(
 /// The single-active job loop: execute one job at a time, and when none is queued,
 /// sleep on the wake flag bounded by the state's idle deadline.
 fn drive_serial<T>(
+    worker: Worker,
+    state: T,
+    infer: impl FnMut(&mut T, Request, &mut Output, &str) -> Outcome,
+    idle: impl FnMut(&mut T) -> inkspren_core::Result<Option<Instant>>,
+) -> inkspren_core::Result<()> {
+    drive_serial_stoppable(worker, state, infer, idle, |_| Ok(()))
+}
+
+fn drive_serial_stoppable<T>(
     mut worker: Worker,
     mut state: T,
     mut infer: impl FnMut(&mut T, Request, &mut Output, &str) -> Outcome,
     mut idle: impl FnMut(&mut T) -> inkspren_core::Result<Option<Instant>>,
+    on_stop: impl FnOnce(&mut T) -> inkspren_core::Result<()>,
 ) -> inkspren_core::Result<()> {
     loop {
         use mpsc::error::TryRecvError;
+        if worker.stopping() {
+            worker.close();
+            while let Ok(job) = worker.try_recv() {
+                let (_, output, completion) = job.start_parts();
+                completion.finish(output, Err(Failure::Capacity("server shutting down")));
+            }
+            on_stop(&mut state)?;
+            return Ok(());
+        }
         match worker.try_recv() {
             Ok(mut job) => {
                 job.output.serial = true;
@@ -564,8 +639,9 @@ where
     D: FnMut(&mut T) -> inkspren_core::Result<Option<Instant>>,
 {
     let limits = serial_limits()?;
-    let (sender, worker, wake) = channel(limits);
-    let router = router_with_limits(sender, limits, wake.clone(), Sampling::default());
+    let stop = Stop::new();
+    let (sender, worker, wake) = channel(limits, &stop);
+    let router = router_with_limits(sender, limits, wake.clone(), stop.stopping, Sampling::default());
     Ok((router, OfflineSerial { worker, state, infer, idle }, wake))
 }
 
@@ -595,6 +671,7 @@ fn router(jobs: mpsc::Sender<Job>) -> Router {
         jobs,
         QueueLimits::new(1, 64 * 1024).unwrap(),
         Arc::new(Wake::default()),
+        Arc::new(AtomicBool::new(false)),
         Sampling::default(),
     )
 }
@@ -604,9 +681,10 @@ fn router_with_limits(
     jobs: mpsc::Sender<Job>,
     limits: QueueLimits,
     wake: Arc<Wake>,
+    stopping: Arc<AtomicBool>,
     sampling: Sampling,
 ) -> Router {
-    router_with_bind(jobs, IpAddr::V4(Ipv4Addr::LOCALHOST), limits, wake, sampling)
+    router_with_bind(jobs, IpAddr::V4(Ipv4Addr::LOCALHOST), limits, wake, stopping, sampling)
 }
 
 fn router_with_bind(
@@ -614,6 +692,7 @@ fn router_with_bind(
     bind_ip: IpAddr,
     limits: QueueLimits,
     wake: Arc<Wake>,
+    stopping: Arc<AtomicBool>,
     sampling: Sampling,
 ) -> Router {
     Router::new()
@@ -635,13 +714,14 @@ fn router_with_bind(
             jobs,
             admission: Arc::new(Semaphore::new(limits.admitted)),
             wake,
+            stopping,
             output_bytes: limits.output_bytes,
             sampling,
         })
 }
 
 async fn models(State(app): State<App>) -> Result<Json<Value>, ApiError> {
-    if app.jobs.is_closed() {
+    if app.jobs.is_closed() || app.stopping.load(Ordering::Acquire) {
         return Err(ApiError::unavailable());
     }
     Ok(Json(json!({
@@ -771,7 +851,7 @@ async fn native_host_check(
 }
 
 async fn messages(State(app): State<App>, req: HttpRequest) -> Result<Response, ApiError> {
-    if app.jobs.is_closed() {
+    if app.jobs.is_closed() || app.stopping.load(Ordering::Acquire) {
         return Err(ApiError::unavailable());
     }
     // Standard Anthropic SDK clients (pi, LiteLLM, Claude Code) routinely send
@@ -830,6 +910,9 @@ async fn messages(State(app): State<App>, req: HttpRequest) -> Result<Response, 
     } else {
         (None, None)
     };
+    if app.stopping.load(Ordering::Acquire) {
+        return Err(ApiError::unavailable());
+    }
     app.jobs
         .try_send(Job {
             request,
@@ -1874,6 +1957,7 @@ mod tests {
             bridge,
             QueueLimits::new(1, 64 * 1024).unwrap(),
             Arc::new(Wake::default()),
+            Arc::new(AtomicBool::new(false)),
             Sampling::default(),
         );
         let ok_req = HttpRequest::builder()
@@ -1910,6 +1994,7 @@ mod tests {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             QueueLimits::new(1, 64 * 1024).unwrap(),
             Arc::new(Wake::default()),
+            Arc::new(AtomicBool::new(false)),
             Sampling::default(),
         );
         let any_req = HttpRequest::builder()
@@ -2710,6 +2795,7 @@ mod tests {
             sender,
             QueueLimits::new(3, 4096).unwrap(),
             Arc::new(Wake::default()),
+            Arc::new(AtomicBool::new(false)),
             Sampling::default(),
         );
         let a = tokio::spawn(app.clone().oneshot(post_request(valid_body())));
@@ -2762,6 +2848,7 @@ mod tests {
             sender,
             QueueLimits::new(2, 24).unwrap(),
             Arc::new(Wake::default()),
+            Arc::new(AtomicBool::new(false)),
             Sampling::default(),
         );
         let a = tokio::spawn(app.clone().oneshot(stream_request()));
@@ -2824,6 +2911,7 @@ mod tests {
             sender,
             QueueLimits::new(1, 20).unwrap(),
             Arc::new(Wake::default()),
+            Arc::new(AtomicBool::new(false)),
             Sampling::default(),
         );
         let response = tokio::spawn(app.oneshot(stream_request()));
@@ -3029,4 +3117,52 @@ fn offline_serial_drains_when_router_closes() {
     });
     worker.drive().unwrap();
     client.join().unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn stop_trigger_returns_503_and_wakes_idle_worker() {
+    let stop = Stop::new();
+    let limits = serial_limits().unwrap();
+    let (sender, worker, wake) = channel(limits, &stop);
+    let app = router_with_limits(sender, limits, wake, stop.stopping.clone(), Sampling::default());
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker_thread = thread::spawn(move || {
+        drive_serial_stoppable(
+            worker,
+            0usize,
+            |_, _, _, _| unreachable!(),
+            |_| {
+                let _ = ready_tx.send(());
+                Ok(Some(Instant::now() + Duration::from_secs(30)))
+            },
+            |flushed| {
+                *flushed += 1;
+                let _ = done_tx.send(*flushed);
+                Ok(())
+            },
+        )
+    });
+
+    ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    stop.trigger();
+    assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+    worker_thread.join().unwrap().unwrap();
+
+    let models_req = axum::http::Request::get("/v1/models")
+        .header(HOST, "localhost:43127")
+        .body(Body::empty())
+        .unwrap();
+    let models_resp = tower::ServiceExt::oneshot(app.clone(), models_req).await.unwrap();
+    assert_eq!(models_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let msg_req = axum::http::Request::post("/v1/messages")
+        .header(HOST, "localhost:43127")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"model":"inkling-2-mini","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}"#))
+        .unwrap();
+    let msg_resp = tower::ServiceExt::oneshot(app, msg_req).await.unwrap();
+    assert_eq!(msg_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 }

@@ -160,6 +160,17 @@ pub mod parking {
         pub ram_bytes: u64,
         pub sessions: usize,
         pub disk: Option<Disk>,
+        /// A checkpoint store that survives restarts (`--parking-store`).
+        pub store: Option<Store>,
+        /// Skip a capture that would leave less than this many bytes of RAM available; 0 is off.
+        pub min_free_bytes: u64,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct Store {
+        pub dir: PathBuf,
+        pub bytes: u64,
+        pub after: Duration,
     }
 
     #[derive(Clone, Debug)]
@@ -177,6 +188,10 @@ pub mod parking {
         pub disk_dir: Option<PathBuf>,
         pub disk_mib: u64,
         pub disk_after_s: u64,
+        pub store_dir: Option<PathBuf>,
+        pub store_mib: u64,
+        pub store_after_s: u64,
+        pub min_free_mib: u64,
     }
 
     impl Default for Options {
@@ -188,6 +203,10 @@ pub mod parking {
                 disk_dir: None,
                 disk_mib: 2048,
                 disk_after_s: 900,
+                store_dir: None,
+                store_mib: 16384,
+                store_after_s: 0,
+                min_free_mib: 0,
             }
         }
     }
@@ -222,10 +241,33 @@ pub mod parking {
                     })
                 }
             };
+            let store = match &self.store_dir {
+                None => None,
+                Some(dir) => {
+                    if self.store_after_s > 365 * 24 * 60 * 60 {
+                        return Err(crate::ConfigError::ParkingDiskIdleTooLarge.into());
+                    }
+                    let bytes = self
+                        .store_mib
+                        .checked_mul(MIB)
+                        .ok_or(crate::ConfigError::ParkingDiskOverflow)?;
+                    Some(Store {
+                        dir: dir.clone(),
+                        bytes,
+                        after: Duration::from_secs(self.store_after_s),
+                    })
+                }
+            };
+            let min_free_bytes = self
+                .min_free_mib
+                .checked_mul(MIB)
+                .ok_or(crate::ConfigError::ParkingRamOverflow)?;
             Ok(Limits {
                 ram_bytes,
                 sessions: self.sessions,
                 disk,
+                store,
+                min_free_bytes,
             })
         }
     }

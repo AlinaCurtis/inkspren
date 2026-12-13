@@ -1,4 +1,5 @@
 use super::parking::{Parking, Payload, Residence};
+use super::store::{Record, Store, WriteOutcome};
 use inkspren_core::guidance::Guidance;
 use inkspren_serve::cache_control::Ttl;
 use inkspren_serve::parking::Limits;
@@ -42,6 +43,7 @@ enum Outcome {
     ShapeMismatch,
     Ram,
     Disk,
+    Store,
     Unreadable,
 }
 
@@ -53,9 +55,17 @@ impl Outcome {
             Self::ShapeMismatch => "shape_mismatch",
             Self::Ram => "ram",
             Self::Disk => "disk",
+            Self::Store => "store",
             Self::Unreadable => "unreadable",
         }
     }
+}
+
+/// A checkpoint read from the store (`--parking-store`): its payload CRC and file.
+pub(super) struct StoredRef {
+    crc: u32,
+    path: std::path::PathBuf,
+    name: String,
 }
 
 pub(super) struct Metadata {
@@ -67,6 +77,7 @@ pub(super) struct Metadata {
     ttl: Option<Ttl>,
     anchor: bool,
     tool_start: Option<usize>,
+    stored: Option<StoredRef>,
     #[cfg(all(feature = "rocm", feature = "iq3"))]
     draft: Option<(super::super::native_draft::Checkpoint, u64)>,
 }
@@ -75,28 +86,290 @@ impl Payload for Checkpoint {
     fn bytes(&self) -> u64 {
         self.bytes() as u64
     }
+    fn disk_bytes(&self) -> u64 {
+        self.disk_bytes() as u64
+    }
     fn write_disk(&self, out: &mut PageBacking) -> std::io::Result<()> {
         self.write_parked(out)
     }
 }
 
-pub(super) type Cache = Parking<Option<PrefixScope>, Metadata, Checkpoint>;
+type Parked = Parking<Option<PrefixScope>, Metadata, Checkpoint>;
+
+/// Parked checkpoints, plus the opt-in store that keeps them across restarts (lever 26).
+pub(super) struct Cache {
+    parking: Parked,
+    store: Option<Store>,
+    min_free: u64,
+    origin: Instant,
+}
+
+impl std::ops::Deref for Cache {
+    type Target = Parked;
+    fn deref(&self) -> &Parked {
+        &self.parking
+    }
+}
+
+impl std::ops::DerefMut for Cache {
+    fn deref_mut(&mut self) -> &mut Parked {
+        &mut self.parking
+    }
+}
+
+impl Cache {
+    /// Capture planning: with the store on, a KV4 run is sized with the KV4 estimate
+    /// (`planned_checkpoint_size`, lever 26 fix (a)); otherwise as before.
+    fn planned_size(&self, engine: &Engine, pos: usize) -> usize {
+        if self.store.is_some() {
+            engine.planned_checkpoint_size(pos)
+        } else {
+            engine.checkpoint_size(pos)
+        }
+    }
+}
 
 pub(super) fn cache(limits: Limits) -> Cache {
-    Parking::new(limits)
+    let store = limits.store.as_ref().map(Store::new);
+    let min_free = limits.min_free_bytes;
+    Cache {
+        parking: Parking::new(limits),
+        store,
+        min_free,
+        origin: Instant::now(),
+    }
 }
 
 pub(super) fn maintain(cache: &mut Cache, now: Duration) {
     cache.expire(now, |m| m.ttl.map(|ttl| ttl.duration()));
-    cache.maintain(now);
+    cache.parking.maintain(now);
+    persist(cache, now);
 }
 
 pub(super) fn next_deadline(cache: &Cache) -> Option<Duration> {
+    let persist = cache
+        .store
+        .as_ref()
+        .filter(|store| store.loaded() && cache.live_claims() == 0)
+        .and_then(|store| cache.next_persist(store.after()));
     cache
         .next_deadline()
         .into_iter()
         .chain(cache.next_expiry(|m| m.ttl.map(|ttl| ttl.duration())))
+        .chain(persist)
         .min()
+}
+
+fn mem_available() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = info.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    Some(line.split_whitespace().nth(1)?.parse::<u64>().ok()? * 1024)
+}
+
+fn scope_id(scope: &Option<PrefixScope>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    scope.as_ref().map_or(0, |scope| {
+        let mut h = rustc_hash::FxHasher::default();
+        scope.hash(&mut h);
+        h.finish().max(1)
+    })
+}
+
+fn store_record(key: &Option<PrefixScope>, meta: &Metadata, anchor: bool) -> Option<Record> {
+    if meta.tool_start.is_some() || meta.stored.is_some() {
+        return None;
+    }
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    if meta.draft.is_some() {
+        return None;
+    }
+    let (pos, dense_rows, packed, has_wht) = meta.shape.parts();
+    if pos != meta.tokens.len() {
+        return None;
+    }
+    Some(Record {
+        tokens: meta.tokens.clone(),
+        images: meta.images.iter().map(|i| (i.start as u64, i.digest)).collect(),
+        pos: pos as u64,
+        dense_rows: dense_rows as u64,
+        has_wht,
+        packed_pages: packed.to_vec(),
+        ttl: match meta.ttl {
+            None => 0,
+            Some(Ttl::FiveMinutes) => 1,
+            Some(Ttl::OneHour) => 2,
+        },
+        // Parking's own anchor (a kept branch point), not `meta.anchor` (eligible to be one).
+        anchor,
+        scope: scope_id(key),
+    })
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.0} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.0} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Writes parked checkpoints to the store while no request is in flight (lever 26).
+fn persist(cache: &mut Cache, now: Duration) {
+    let Cache { parking, store: Some(store), .. } = cache else {
+        return;
+    };
+    if !store.loaded() || parking.live_claims() != 0 {
+        return;
+    }
+    let after = store.after();
+    let _ = parking.persist_pending(now, after, |key, meta, anchor, payload| {
+        let Some(record) = store_record(key, meta, anchor) else {
+            return Ok::<_, ()>(true);
+        };
+        // A failed write is logged by the store and not retried.
+        let _ = store.write(&record, Payload::disk_bytes(payload), |out| payload.write_parked(out));
+        Ok(true)
+    });
+}
+
+/// Flushes every pending published checkpoint to the store on stop, ignoring `--parking-store-after`.
+pub(super) fn flush(cache: &mut Cache, engine: &Engine) {
+    let Cache { parking, store: Some(store), .. } = cache else {
+        return;
+    };
+    let mut pending = 0usize;
+    let mut pending_bytes = 0u64;
+    parking.pending_ram(|key, meta, anchor, payload| {
+        if store_record(key, meta, anchor).is_some() {
+            pending += 1;
+            pending_bytes += Payload::disk_bytes(payload);
+        }
+    });
+    if pending > 0 {
+        let noun = if pending == 1 { "conversation" } else { "conversations" };
+        eprintln!(
+            "saving {pending} {noun} ({}) to the store; press Ctrl+C again to quit without saving",
+            human_bytes(pending_bytes)
+        );
+    } else {
+        eprintln!("stopping; no pending conversations to save to the store");
+    }
+    eprintln!("[store] event=flush_start pending={pending} bytes={pending_bytes}");
+    let started = Instant::now();
+    let mut written = 0usize;
+    let mut written_bytes = 0u64;
+    if pending > 0 {
+        if !store.loaded() {
+            store.load(|| engine.store_compat());
+        }
+        let _ = parking.flush_pending(|key, meta, anchor, payload| {
+            let Some(record) = store_record(key, meta, anchor) else {
+                return Ok::<_, ()>(true);
+            };
+            if let Ok(WriteOutcome::Written(bytes)) =
+                store.write_entry(&record, Payload::disk_bytes(payload), |out| payload.write_parked(out))
+            {
+                written += 1;
+                written_bytes += bytes;
+            }
+            Ok(true)
+        });
+    }
+    eprintln!(
+        "[store] event=flush_done written={written} bytes={written_bytes} elapsed_ms={:.1}",
+        started.elapsed().as_secs_f64() * 1000.
+    );
+}
+
+/// Puts the store's longest usable prefix of `tokens` into parking when nothing parked
+/// matches as far (lever 26).
+fn import(cache: &mut Cache, tokens: &[u32], bounds: &Boundaries, engine: &Engine, cap: usize) {
+    let Some(store) = cache.store.as_mut() else {
+        return;
+    };
+    if !engine.can_capture_checkpoint() {
+        return;
+    }
+    store.load(|| engine.store_compat());
+    let mode = engine.guidance();
+    let patch_cache_key = engine.device.patch_cache_key();
+    let parked = cache
+        .parking
+        .best(|_, meta| {
+            (mode == meta.mode
+                && patch_cache_key == meta.patch_cache_key
+                && meta.tokens.len() <= cap
+                && meta.tool_start.is_none()
+                && *meta.images == *image_prefix(&bounds.images, meta.tokens.len())
+                && engine.checkpoint_compatible(&meta.shape)
+                && strict_match(&meta.tokens, tokens))
+            .then_some(meta.tokens.len())
+        })
+        .unwrap_or(0);
+    let Some(i) = store.best(tokens, |saved| saved.len() <= cap && saved.len() > parked) else {
+        return;
+    };
+    let Some(opened) = store.open(i) else {
+        return;
+    };
+    let record = &opened.record;
+    let images: Vec<ImageIdentity> = record
+        .images
+        .iter()
+        .map(|&(start, digest)| ImageIdentity { start: start as usize, digest })
+        .collect();
+    let shape = engine.stored_shape(
+        record.pos as usize,
+        record.dense_rows as usize,
+        &record.packed_pages,
+        record.has_wht,
+    );
+    let usable = *images == *image_prefix(&bounds.images, record.tokens.len());
+    let Some(shape) = shape.filter(|shape| usable && engine.checkpoint_compatible(shape)) else {
+        eprintln!("[store] event=refuse reason=shape file={} tokens={}", opened.name, record.tokens.len());
+        return;
+    };
+    let metadata_bytes = (size_of_val(&*record.tokens) + size_of_val(images.as_slice())) as u64;
+    let path = cache.store.as_ref().map(|s| s.path(&opened.name)).unwrap();
+    let metadata = Metadata {
+        tokens: record.tokens.clone(),
+        images: images.into(),
+        mode,
+        patch_cache_key,
+        shape,
+        ttl: match record.ttl {
+            1 => Some(Ttl::FiveMinutes),
+            2 => Some(Ttl::OneHour),
+            _ => None,
+        },
+        anchor: record.anchor,
+        tool_start: None,
+        stored: Some(StoredRef { crc: opened.crc, path, name: opened.name }),
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        draft: None,
+    };
+    let at = cache.origin.elapsed();
+    cache.parking.insert_disk(None, metadata, metadata_bytes, opened.payload, at);
+}
+
+/// The RAM guard (`--parking-min-free-mib`): whether a capture of `bytes` leaves enough RAM.
+fn ram_allows(cache: &Cache, bytes: u64, request_id: &str) -> bool {
+    if cache.min_free == 0 {
+        return true;
+    }
+    let available = mem_available().unwrap_or(u64::MAX);
+    let allowed = available.saturating_sub(bytes) >= cache.min_free;
+    if !allowed {
+        eprintln!("[parking] event=capture_skipped reason=ram request={request_id} bytes={bytes} mem_available={available} min_free={}", cache.min_free);
+    }
+    allowed
 }
 
 fn capture_boundary(
@@ -222,6 +495,7 @@ pub(super) fn turn(
         PrefixAccess::Scoped(hint) => Some(hint),
         PrefixAccess::Cold => return None,
     };
+    import(cache, tokens, bounds, engine, cap);
     let mode = engine.guidance();
     let patch_cache_key = engine.device.patch_cache_key();
     let hint_bytes = hint.as_ref().map_or(0, PrefixScope::bytes);
@@ -281,7 +555,7 @@ pub(super) fn prefill(
     let time = Instant::now();
     let Some((outcome, reused, bytes, restored_page_rows)) = (match claim.as_deref_mut() {
         None => Some((Outcome::Disabled, 0, 0, 0)),
-        Some(claim) => restore(session, claim, &cancelled)?,
+        Some(claim) => restore(session, claim, cache.store.is_some().then_some(tokens.len()), &cancelled)?,
     }) else {
         return Ok(());
     };
@@ -326,15 +600,17 @@ pub(super) fn prefill(
         .filter(|_| reused != 0)
         .unwrap_or(0);
     if let Some(claim) = claim.as_mut().filter(|_| session.engine.can_capture_checkpoint()) {
+        let budget = claim.payload_budget(cache);
         let plan = plan_capture_after(
             reused,
             tokens.len(),
             bounds,
             session.engine.prefill_width,
-            claim.payload_budget(cache),
-            |pos| session.engine.checkpoint_size(pos),
+            budget,
+            |pos| cache.planned_size(session.engine, pos),
         );
         let end = plan.at;
+        log_plan(request_id, reused, tokens.len(), end, budget, cache.planned_size(session.engine, end));
         if end > pos {
             if !advance(session, pos, end, end == tokens.len())? || cancelled()
             {
@@ -345,6 +621,7 @@ pub(super) fn prefill(
             let token_bytes = (size_of_val(&tokens[..end]) + size_of_val(saved_images)) as u64;
             let payload = session.engine.checkpoint_size(end) as u64;
             if session.engine.can_capture_checkpoint()
+                && ram_allows(cache, payload, request_id)
                 && claim.capture(cache, token_bytes, payload, || -> Result<_> {
                 let Some((shape, state)) = session.engine.capture_checkpoint(end, &cancelled)?
                 else {
@@ -360,6 +637,7 @@ pub(super) fn prefill(
                     ttl: plan.ttl,
                     anchor: plan.anchor,
                     tool_start: None,
+                    stored: None,
                     #[cfg(all(feature = "rocm", feature = "iq3"))]
                     draft: None,
                 };
@@ -368,6 +646,7 @@ pub(super) fn prefill(
                 captured = end;
                 captured_bytes = payload;
                 bytes = token_bytes + payload;
+                log_capture(request_id, end, payload, time.elapsed());
                 #[cfg(all(feature = "rocm", feature = "iq3"))]
                 if !cancelled() {
                     if let Some(charged) =
@@ -485,12 +764,13 @@ fn resume_draft(
 fn restore(
     session: &mut Session<'_>,
     claim: &mut RequestClaim,
+    keep_arena: Option<usize>,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Option<(Outcome, usize, u64, usize)>> {
     let Some((meta, snapshot)) = claim.checkpoint() else {
         return Ok(Some((Outcome::Miss, 0, 0, 0)));
     };
-    let (read, status) = read_snapshot(session, meta, snapshot, cancelled)?;
+    let (read, status) = read_snapshot(session, meta, snapshot, keep_arena, cancelled)?;
     match status {
         Restored::Ready => claim.used(),
         Restored::Unreadable => claim.discard(),
@@ -505,8 +785,10 @@ fn read_snapshot(
     session: &mut Session<'_>,
     meta: &Metadata,
     snapshot: &Residence<Checkpoint>,
+    request_tokens: Option<usize>,
     cancelled: &impl Fn() -> bool,
 ) -> Result<(Readout, Restored)> {
+    let keep_arena = request_tokens.map(|n| n.saturating_sub(meta.tokens.len()));
     #[cfg(all(feature = "rocm", feature = "iq3"))]
     if session.engine.device.draft_capacity().is_some()
         && meta.draft.is_none()
@@ -516,11 +798,24 @@ fn read_snapshot(
     }
     let (source, outcome, bytes) = match snapshot {
         Residence::Ram(state) => (Restore::Ram(state), Outcome::Ram, state.bytes() as u64),
+        Residence::Disk(file) if meta.stored.is_some() => (Restore::Disk(file), Outcome::Store, file.len_bytes()),
         Residence::Disk(file) => (Restore::Disk(file), Outcome::Disk, file.len_bytes()),
     };
+    let started = Instant::now();
+    if let (Some(stored), Residence::Disk(file)) = (&meta.stored, snapshot) {
+        // A store file is checked whole before anything reaches the device.
+        let crc = file.read_checksum();
+        if crc.as_ref().ok() != Some(&stored.crc) {
+            eprintln!("[store] event=refuse reason=payload_crc file={} error={:?}", stored.name, crc.err());
+            let _ = std::fs::remove_file(&stored.path);
+            return Ok((Some((Outcome::Unreadable, 0, 0, 0)), Restored::Unreadable));
+        }
+    }
     let restored = session
         .engine
-        .restore_checkpoint(&meta.shape, source, cancelled)?;
+        .restore_checkpoint(&meta.shape, source, keep_arena, cancelled)?;
+    eprintln!("[parking] event=restore source={} rows={} bytes={bytes} result={restored:?} elapsed_ms={:.1}",
+        outcome.label(), meta.tokens.len(), started.elapsed().as_secs_f64() * 1000.);
     let read = match restored {
         Restored::Ready => Some((
             outcome,
@@ -575,7 +870,7 @@ pub(super) fn prepare_claim(
     if let Some(claim) = claim.as_deref_mut() {
         if let Some((meta, snapshot)) = claim.checkpoint() {
             let tool_start = meta.tool_start;
-            let (read, status) = read_snapshot(session, meta, snapshot, cancelled)?;
+            let (read, status) = read_snapshot(session, meta, snapshot, parking.store.is_some().then_some(tokens.len()), cancelled)?;
             let Some((_, n, bytes, _)) = read else {
                 return Ok(None);
             };
@@ -605,20 +900,20 @@ pub(super) fn prepare_claim(
             restored_bytes = 0;
         }
     }
-    #[cfg(not(all(feature = "rocm", feature = "iq3")))]
-    let _ = request_id;
     session.engine.reserve(tokens.len())?;
     let capture = claim.filter(|_| {
         !tool_request && tool_reused == 0 && session.engine.can_capture_checkpoint()
     }).and_then(|claim| {
+        let budget = claim.payload_budget(parking);
         let plan = plan_capture_after(
             reused,
             tokens.len(),
             bounds,
             session.engine.prefill_width,
-            claim.payload_budget(parking),
-            |pos| session.engine.checkpoint_size(pos),
+            budget,
+            |pos| parking.planned_size(session.engine, pos),
         );
+        log_plan(request_id, reused, tokens.len(), plan.at, budget, parking.planned_size(session.engine, plan.at));
         (plan.at > reused).then_some(plan)
     });
     session.pos = reused;
@@ -649,6 +944,10 @@ pub(super) fn capture_claim(
     let payload = session.engine.checkpoint_size(end) as u64;
     let mode = session.engine.guidance();
     let patch_cache_key = session.engine.device.patch_cache_key();
+    if !ram_allows(parking, payload, request_id) {
+        return Ok(false);
+    }
+    let started = Instant::now();
     let captured = claim.capture(parking, token_bytes, payload, || -> Result<_> {
         let Some((shape, state)) = session.engine.capture_checkpoint(end, cancelled)? else {
             return Ok(None);
@@ -663,12 +962,18 @@ pub(super) fn capture_claim(
                 ttl: capture.ttl,
                 anchor: capture.anchor,
                 tool_start: capture.tool_start,
+                stored: None,
                 #[cfg(all(feature = "rocm", feature = "iq3"))]
                 draft: None,
             },
             state,
         )))
     })?;
+    if captured {
+        log_capture(request_id, end, payload, started.elapsed());
+    } else {
+        eprintln!("[parking] event=capture_skipped reason=budget request={request_id} at={end} bytes={payload} budget={}", claim.payload_budget(parking));
+    }
     #[cfg(all(feature = "rocm", feature = "iq3"))]
     if captured && !cancelled() {
         let with_draft = session.engine.device.draft_capacity().is_some();
@@ -677,9 +982,16 @@ pub(super) fn capture_claim(
             return Ok(false);
         }
     }
-    #[cfg(not(all(feature = "rocm", feature = "iq3")))]
-    let _ = request_id;
     Ok(captured)
+}
+
+fn log_plan(request_id: &str, reused: usize, tokens: usize, at: usize, budget: u64, bytes: usize) {
+    eprintln!("[parking] event=plan request={request_id} reused={reused} tokens={tokens} at={at} estimate_bytes={bytes} budget={budget}");
+}
+
+fn log_capture(request_id: &str, at: usize, bytes: u64, elapsed: Duration) {
+    eprintln!("[parking] event=capture request={request_id} at={at} bytes={bytes} elapsed_ms={:.1} mem_available={}",
+        elapsed.as_secs_f64() * 1000., mem_available().unwrap_or(0));
 }
 
 pub(super) fn claim(
@@ -699,6 +1011,7 @@ pub(super) fn claim(
     let mode = engine.guidance();
     let patch_cache_key = engine.device.patch_cache_key();
     let cap = bounds.marks.last().map_or(tokens.len(), |b| b.tokens);
+    import(cache, tokens, bounds, engine, cap);
     let score = |saved_hint: &Option<PrefixScope>, meta: &Metadata| {
         match_score(
             &meta.tokens,

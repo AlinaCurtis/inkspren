@@ -12,10 +12,12 @@ mod cartridge_store;
 mod concurrent;
 pub(crate) mod concurrent_state;
 mod parking;
+mod store;
 mod prefix;
 mod quantum;
 #[cfg(all(feature = "rocm", feature = "iq3"))]
 pub(crate) mod sharing;
+mod signal;
 mod tool_codec;
 mod tool_prefix;
 mod vision;
@@ -537,17 +539,28 @@ pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> 
     if !options.tool_prefix_files.is_empty() {
         return Err(crate::ServeGpuError::ToolPrefixRequiresConcurrent.into());
     }
-    let serial = Serial::new(options, tk, &protocol, &effort);
-    Ok(inkspren_serve::run_on(
+    let parking_limits = options.parking.limits()?;
+    let with_store = parking_limits.store.is_some();
+    let stop = inkspren_serve::Stop::new();
+    let _signals = with_store
+        .then(|| signal::StopGuard::install(stop.clone()))
+        .transpose()?;
+    let serial = Serial::new(options, tk, &protocol, &effort, stop.clone());
+    Ok(inkspren_serve::run_on_stoppable(
         std::net::SocketAddr::from((options.host, options.port)),
         inkspren_serve::Sampling::of(options),
+        stop,
         (
             &mut *session,
-            prefix::cache(options.parking.limits()?),
+            prefix::cache(parking_limits),
             DeviceIdle::new(options.parking.device_idle_after()?),
         ),
         |state, request, output, request_id| serial.infer(state, request, output, request_id),
         |state| serial.idle(state).map_err(Into::into),
+        |state| {
+            prefix::flush(&mut state.1, state.0.engine);
+            Ok(())
+        },
     )?)
 }
 
@@ -562,10 +575,17 @@ struct Serial<'a> {
     effort: &'a str,
     origin: std::time::Instant,
     vision: std::cell::RefCell<vision::Vision>,
+    stop: inkspren_serve::Stop,
 }
 
 impl<'a> Serial<'a> {
-    fn new(options: &'a Opts, tk: &'a Tokenizer, protocol: &'a Protocol, effort: &'a str) -> Self {
+    fn new(
+        options: &'a Opts,
+        tk: &'a Tokenizer,
+        protocol: &'a Protocol,
+        effort: &'a str,
+        stop: inkspren_serve::Stop,
+    ) -> Self {
         Self {
             options,
             tk,
@@ -573,6 +593,7 @@ impl<'a> Serial<'a> {
             effort,
             origin: std::time::Instant::now(),
             vision: Default::default(),
+            stop,
         }
     }
 
@@ -631,16 +652,23 @@ impl<'a> Serial<'a> {
                 &bounds,
                 request_id,
                 &mut sampler,
-                || output.cancelled(),
+                || output.cancelled() || self.stop.requested(),
             )
             .map_err(internal)?;
-            let first = session.pending.take().ok_or(Failure::Cancelled)?;
+            let Some(first) = session.pending.take() else {
+                if self.stop.requested() {
+                    if let Some(parked) = parked.take().filter(|c| c.has_candidate()) {
+                        prefix::complete_claim(parked, cache, self.origin.elapsed());
+                    }
+                }
+                return Err(Failure::Cancelled);
+            };
             let mut decoder =
                 tool_codec::Decoder::new(&request.tools, self.options.concurrency.strict_tool_json);
             let mut status = Ok(());
             session
                 .generate(Some(first), request.max_tokens, &mut sampler, |token| {
-                    status = if output.cancelled() {
+                    status = if output.cancelled() || self.stop.requested() {
                         Err(Failure::Cancelled)
                     } else {
                         decoder
@@ -661,8 +689,20 @@ impl<'a> Serial<'a> {
                     status.is_ok()
                 })
                 .map_err(quantum::internal)?;
-            status?;
-            if output.cancelled() {
+            if let Err(err) = status {
+                if self.stop.requested() {
+                    if let Some(parked) = parked.take().filter(|c| c.has_candidate()) {
+                        prefix::complete_claim(parked, cache, self.origin.elapsed());
+                    }
+                }
+                return Err(err);
+            }
+            if output.cancelled() || self.stop.requested() {
+                if self.stop.requested() {
+                    if let Some(parked) = parked.take().filter(|c| c.has_candidate()) {
+                        prefix::complete_claim(parked, cache, self.origin.elapsed());
+                    }
+                }
                 return Err(Failure::Cancelled);
             }
             let reply = self.protocol.reply(
@@ -674,7 +714,12 @@ impl<'a> Serial<'a> {
                     tool_codec::EmitKind::Thinking => output.thinking_delta(delta),
                 },
             )?;
-            if output.cancelled() {
+            if output.cancelled() || self.stop.requested() {
+                if self.stop.requested() {
+                    if let Some(parked) = parked.take().filter(|c| c.has_candidate()) {
+                        prefix::complete_claim(parked, cache, self.origin.elapsed());
+                    }
+                }
                 return Err(Failure::Cancelled);
             }
             if let Some(parked) = parked {

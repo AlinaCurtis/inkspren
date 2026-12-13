@@ -823,6 +823,27 @@ impl Engine {
         self.pager_policy.kv4.is_some() || self.pager.as_ref().is_some_and(|p| p.wht.is_some())
     }
 
+    /// VRAM a restore leaves free for the next prefill (lever 26 fix (c)). Before a long prefill
+    /// (`new` >= 4096 rows) all far pages go to host, as a fresh prefill would have spilled them
+    /// by then; otherwise the arena of the pinned width, or of the width `new` rows can use (up
+    /// to 1024), at one split.
+    pub(crate) fn restore_arena_bytes(&self, new: usize) -> usize {
+        let unit = prefill::ATTENTION_PREFILL_WIDTH;
+        let pinned = pin::prefill_width().ok().flatten();
+        if pinned.is_none() && new >= 4096 {
+            return usize::MAX;
+        }
+        let width = pinned.unwrap_or_else(|| new.div_ceil(unit).clamp(1, 1024 / unit) * unit);
+        let arena = Arena::new(1, self.model.output.rows as usize, width, self.guidance());
+        Device::wide_prefill_bytes(
+            arena,
+            width,
+            self.model.tok_embd.row_bytes as usize,
+            self.model.uses_packed_iq(),
+            self.device.q4_integer_prefill(),
+        )
+    }
+
     fn try_wide_prefill(&mut self, end: usize, new_ids: usize, _text_only: bool) -> Result<bool> {
         let iq3 = self.model.uses_packed_iq();
         if !prefill::wide_prefill_eligible(self.prefill, new_ids)
