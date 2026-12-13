@@ -4,6 +4,7 @@ use super::{
     check_budget, prefix, quantum, tool_codec, tool_prefix, vision, Failure, Opts, Protocol,
     Result, Sampler, Tokenizer,
 };
+use super::runaway;
 use crate::serve::concurrent_state::{ActiveBudget, Capacity, Live};
 use crate::Engine;
 use inkspren_serve::prefix::PrefixAccess;
@@ -28,6 +29,7 @@ struct Waiting {
     charge: usize,
     pack: Option<tool_prefix::Plan>,
     tool_lookup: bool,
+    user_turns: usize,
 }
 
 impl Waiting {
@@ -51,11 +53,14 @@ impl Waiting {
             completion.finish(output, Err(Failure::Cancelled));
             return None;
         }
+        let user_turns = super::user_turn_count(&request.messages);
+        let max_tokens = request.max_tokens;
+        let sampling = request.sampling;
         let mut prepare = || {
             let prompt = vision.prompt(protocol, tk, &request, effort)?;
             check_budget(
                 prompt.tokens.len(),
-                request.max_tokens,
+                max_tokens,
                 opts.n_set.then_some(opts.n),
                 engine.position_limit(),
             )?;
@@ -86,11 +91,12 @@ impl Waiting {
             tokens,
             images,
             bounds,
-            max_tokens: request.max_tokens,
-            sampling: request.sampling,
+            max_tokens,
+            sampling,
             charge,
             pack,
             tool_lookup,
+            user_turns,
         })
     }
 
@@ -116,6 +122,7 @@ impl Waiting {
             engine.model.softcap,
             super::request_seed(opts, self.completion.request_id()),
         );
+        let effective_max = self.max_tokens;
         Some(Active {
             waiting: self,
             claim,
@@ -133,6 +140,14 @@ impl Waiting {
             progress_gen: 0,
             progress_pos: 0,
             log_section: 0,
+            runaway_stop: super::runaway_version(opts.concurrency.runaway_stop),
+            runaway_armed: false,
+            runaway: None,
+            answer_forcing: opts.concurrency.answer_forcing,
+            answer_budget: opts.concurrency.answer_budget,
+            answer_forcing_cue: opts.concurrency.answer_forcing_cue,
+            forcer: None,
+            effective_max,
             #[cfg(feature = "cartridge")]
             splices: VecDeque::new(),
         })
@@ -175,6 +190,15 @@ struct Active {
     progress_gen: usize,
     progress_pos: usize,
     log_section: u8,
+    /// `--runaway-stop`: the detector, lazily indexing the prompt only once generation grows.
+    runaway_stop: Option<runaway::Version>,
+    runaway_armed: bool,
+    runaway: Option<runaway::LazyDetector>,
+    answer_forcing: bool,
+    answer_budget: usize,
+    answer_forcing_cue: bool,
+    forcer: Option<runaway::AnswerForcer>,
+    effective_max: usize,
     #[cfg(feature = "cartridge")]
     splices: VecDeque<cartridge_store::Splice>,
 }
@@ -205,6 +229,7 @@ impl Active {
             max_tokens,
             decoder,
             completion,
+            user_turns,
             ..
         } = &mut self.waiting;
         let cancel = || output.cancelled() || stop.requested();
@@ -381,11 +406,49 @@ impl Active {
                 self.width = 1;
                 let mut trace_buf = Vec::new();
                 let req_id = completion.request_id();
+                if let Some(version) = self.runaway_stop {
+                    if !self.runaway_armed {
+                        self.runaway_armed = true;
+                        self.runaway = Some(runaway::LazyDetector::new(version));
+                        eprintln!(
+                            "[runaway] event=armed request={req_id} rules={} prompt_tokens={} user_turns={}",
+                            version.as_str(), tokens.len(), *user_turns
+                        );
+                    }
+                }
+                let forcer = self.forcer.get_or_insert_with(|| {
+                    let cue_tokens = if self.answer_forcing && self.answer_forcing_cue {
+                        tk.encode(runaway::FORCING_CUE, false)
+                    } else {
+                        Vec::new()
+                    };
+                    runaway::AnswerForcer::new(
+                        self.answer_forcing,
+                        self.answer_budget,
+                        decoder.has_tools(),
+                        *max_tokens,
+                        cue_tokens,
+                        runaway::ProtocolTokens {
+                            end_message: protocol.end_message,
+                            model: protocol.model,
+                            text: protocol.text,
+                            thinking: protocol.thinking,
+                            eos: tk.eos,
+                        },
+                    )
+                });
+                let mut runaway = self.runaway.as_mut();
+                let effective_max = self.effective_max;
+                let mut stopped = None;
+                let mut indexed_info = None;
+                let mut forced_info = None;
                 let log_section = &mut self.log_section;
                 let outcome = engine.with_live(&mut self.live, tk.eos, |session| {
-                    quantum::decode(
+                    let mut force_reason: Option<&'static str> = None;
+                    session.engine.next_ban = forcer.take_next_ban();
+                    let decode_res = quantum::decode(
                         session,
-                        *max_tokens,
+                        effective_max,
                         begin_solo,
                         &mut self.sampler,
                         |token| {
@@ -415,31 +478,123 @@ impl Active {
                                 }
                             }
                             if token == tk.eos {
-                                return Ok(());
+                                return Ok(true);
                             }
-                            decoder
-                                .push(
-                                    protocol,
-                                    token,
-                                    tk.is_special(token),
-                                    || tk.decode_bytes(token),
-                                    |kind, text| match kind {
-                                        tool_codec::EmitKind::Text => output.delta(text),
-                                        tool_codec::EmitKind::Thinking => {
-                                            output.thinking_delta(text)
+                            let keep_going = decoder.push(
+                                protocol,
+                                token,
+                                tk.is_special(token),
+                                || tk.decode_bytes(token),
+                                |kind, text| match kind {
+                                    tool_codec::EmitKind::Text => output.delta(text),
+                                    tool_codec::EmitKind::Thinking => output.thinking_delta(text),
+                                },
+                            )?;
+                            if !keep_going {
+                                return Err(Failure::Cancelled);
+                            }
+                            if !tk.is_special(token)
+                                && matches!(
+                                    decoder.section(),
+                                    tool_codec::Section::Thinking | tool_codec::Section::Text
+                                )
+                            {
+                                if let Some(detector) = runaway.as_deref_mut() {
+                                    detector.on_section(
+                                        decoder.section() == tool_codec::Section::Thinking,
+                                    );
+                                    let (hit, timing) = detector.feed_bytes(tk.decode_bytes(token), || {
+                                        let prompt = super::prompt_text_from_tokens(
+                                            tokens,
+                                            tk,
+                                            protocol.end_message,
+                                        );
+                                        runaway::PromptIndex::new(&prompt, *user_turns)
+                                    });
+                                    if let Some(timing) = timing {
+                                        indexed_info = Some(timing);
+                                    }
+                                    if let Some(hit) = hit {
+                                        stopped = Some(hit.clone());
+                                        if forcer.can_trigger(
+                                            decoder.section() == tool_codec::Section::Thinking,
+                                            decoder.has_calls(),
+                                        ) {
+                                            force_reason = Some("stop");
+                                            return Ok(true);
                                         }
-                                    },
-                                )?
-                                .then_some(())
-                                .ok_or(Failure::Cancelled)
+                                        // Ends the turn like max_tokens: the client gets a capped reply.
+                                        return Ok(false);
+                                    }
+                                }
+                            }
+                            Ok(true)
                         },
-                    )
+                    );
+                    session.engine.next_ban = None;
+                    let mut done = decode_res?;
+                    if !done && !output.cancelled() && !stop.requested() {
+                        if let Some(next) = forcer.pop_pending() {
+                            session.pending = Some(next);
+                            session
+                                .engine
+                                .set_tokens(session.pos, &[next])
+                                .map_err(quantum::internal)?;
+                        } else {
+                            if force_reason.is_none()
+                                && forcer.should_cap(
+                                    session.stats.gen_tokens,
+                                    decoder.section() == tool_codec::Section::Thinking,
+                                    decoder.has_calls(),
+                                    session.pending,
+                                )
+                            {
+                                force_reason = Some("cap");
+                            }
+                            if let Some(reason) = force_reason {
+                                let gen = session.stats.gen_tokens;
+                                if let Some(plan) = forcer.trigger(
+                                    gen,
+                                    session.pos,
+                                    session.engine.position_limit(),
+                                    *max_tokens,
+                                    session.pending,
+                                ) {
+                                    if let Some(next) = plan.next_pending {
+                                        session.pending = Some(next);
+                                        session
+                                            .engine
+                                            .set_tokens(session.pos, &[next])
+                                            .map_err(quantum::internal)?;
+                                    }
+                                    forced_info = Some((reason, gen, plan.budget, plan.new_max));
+                                } else if reason == "stop" && session.pending != Some(tk.eos) {
+                                    done = true;
+                                }
+                            }
+                        }
+                    }
+                    Ok(done)
                 });
                 if !trace_buf.is_empty() {
                     use std::io::Write as _;
                     let mut err = std::io::stderr().lock();
                     let _ = err.write_all(&trace_buf);
                     let _ = err.flush();
+                }
+                // After this quantum's token log, so the line never lands inside the logged text.
+                if let Some(timing) = indexed_info {
+                    eprintln!("\n[runaway] event=indexed request={req_id} units={} index_ms={:.1}",
+                        timing.units, timing.index_ms);
+                }
+                if let Some(hit) = stopped {
+                    eprintln!("\n[runaway] event=stop request={req_id} rule={} gen={} pos={} chars={} words={} detail={:?}",
+                        hit.rule, self.live.stats.gen_tokens, self.live.pos, hit.chars, hit.words, hit.detail);
+                }
+                if let Some((reason, gen, budget, new_max)) = forced_info {
+                    self.runaway = None;
+                    self.effective_max = new_max;
+                    eprintln!("\n[runaway] event=answer_forced request={req_id} reason={reason} gen={gen} budget={budget}");
                 }
                 return outcome;
             }
@@ -647,7 +802,7 @@ impl Scheduler<'_> {
         let live = &request.live;
         let forwards = matches!(request.phase, Phase::Decode)
             && live.pending != Some(self.tk.eos)
-            && request.waiting.max_tokens.saturating_sub(live.stats.gen_tokens) > 1
+            && request.effective_max.saturating_sub(live.stats.gen_tokens) > 1
             && live.pos + 1 < self.engine.position_limit();
         if !forwards {
             return Ok(());

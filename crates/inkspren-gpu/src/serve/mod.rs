@@ -15,6 +15,7 @@ mod parking;
 mod store;
 mod prefix;
 mod quantum;
+mod runaway;
 #[cfg(all(feature = "rocm", feature = "iq3"))]
 pub(crate) mod sharing;
 mod signal;
@@ -530,6 +531,34 @@ fn request_seed_from(seed: u64, seed_set: bool, request_id: &str) -> u64 {
     h
 }
 
+pub(super) fn runaway_version(stop: inkspren_core::RunawayStop) -> Option<runaway::Version> {
+    match stop {
+        inkspren_core::RunawayStop::Off => None,
+        inkspren_core::RunawayStop::V2 => Some(runaway::Version::V2),
+        inkspren_core::RunawayStop::V3 => Some(runaway::Version::V3),
+        inkspren_core::RunawayStop::V4 => Some(runaway::Version::V4),
+    }
+}
+
+pub(super) fn user_turn_count(messages: &[Turn]) -> usize {
+    messages
+        .iter()
+        .filter(|t| matches!(t, Turn::User(_) | Turn::UserMedia(_)))
+        .count()
+}
+
+pub(super) fn prompt_text_from_tokens(tokens: &[u32], tk: &Tokenizer, end_message: u32) -> String {
+    let mut prompt = Vec::with_capacity(tokens.len() * 4);
+    for &t in tokens {
+        if t == end_message {
+            prompt.push(b'\n');
+        } else if !tk.is_special(t) {
+            prompt.extend_from_slice(tk.decode_bytes(t));
+        }
+    }
+    String::from_utf8_lossy(&prompt).into_owned()
+}
+
 pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> Result<()> {
     let protocol = Protocol::load(tk)?;
     let effort = effort_str(&options.effort);
@@ -666,29 +695,186 @@ impl<'a> Serial<'a> {
             let mut decoder =
                 tool_codec::Decoder::new(&request.tools, self.options.concurrency.strict_tool_json);
             let mut status = Ok(());
-            session
-                .generate(Some(first), request.max_tokens, &mut sampler, |token| {
-                    status = if output.cancelled() || self.stop.requested() {
-                        Err(Failure::Cancelled)
+            let user_turns = user_turn_count(&request.messages);
+            let mut detector = runaway_version(self.options.concurrency.runaway_stop).map(|version| {
+                eprintln!(
+                    "[runaway] event=armed request={request_id} rules={} prompt_tokens={} user_turns={}",
+                    version.as_str(), tokens.len(), user_turns
+                );
+                runaway::LazyDetector::new(version)
+            });
+            let answer_forcing = self.options.concurrency.answer_forcing;
+            let answer_budget = self.options.concurrency.answer_budget;
+            let answer_forcing_cue = self.options.concurrency.answer_forcing_cue;
+            let cue_tokens = if answer_forcing && answer_forcing_cue {
+                self.tk.encode(runaway::FORCING_CUE, false)
+            } else {
+                Vec::new()
+            };
+            let mut forcer = runaway::AnswerForcer::new(
+                answer_forcing,
+                answer_budget,
+                decoder.has_tools(),
+                request.max_tokens,
+                cue_tokens,
+                runaway::ProtocolTokens {
+                    end_message: self.protocol.end_message,
+                    model: self.protocol.model,
+                    text: self.protocol.text,
+                    thinking: self.protocol.thinking,
+                    eos: self.tk.eos,
+                },
+            );
+            let mut stopped = None;
+            if request.max_tokens > 0 && session.pos < session.engine.position_limit() {
+                session.pending = Some(first);
+                let mut effective_max = request.max_tokens;
+                let mut is_first = true;
+                loop {
+                    let mut force_reason: Option<&'static str> = None;
+                    let mut indexed_info = None;
+                    session.engine.next_ban = forcer.take_next_ban();
+                    let decode_res = session.advance_decode(
+                        effective_max,
+                        is_first,
+                        true,
+                        &mut sampler,
+                        &mut |token| {
+                            status = if output.cancelled() || self.stop.requested() {
+                                Err(Failure::Cancelled)
+                            } else {
+                                decoder
+                                    .push(
+                                        self.protocol,
+                                        token,
+                                        self.tk.is_special(token),
+                                        || self.tk.decode_bytes(token),
+                                        |kind, delta| match kind {
+                                            tool_codec::EmitKind::Text => output.delta(delta),
+                                            tool_codec::EmitKind::Thinking => {
+                                                output.thinking_delta(delta)
+                                            }
+                                        },
+                                    )
+                                    .and_then(|keep_going| {
+                                        keep_going.then_some(()).ok_or(Failure::Cancelled)
+                                    })
+                            };
+                            if status.is_ok()
+                                && !self.tk.is_special(token)
+                                && matches!(
+                                    decoder.section(),
+                                    tool_codec::Section::Thinking | tool_codec::Section::Text
+                                )
+                            {
+                                if let Some(det) = detector.as_mut() {
+                                    det.on_section(
+                                        decoder.section() == tool_codec::Section::Thinking,
+                                    );
+                                    let (hit, timing) = det.feed_bytes(
+                                        self.tk.decode_bytes(token),
+                                        || {
+                                            let prompt = prompt_text_from_tokens(
+                                                &tokens,
+                                                self.tk,
+                                                self.protocol.end_message,
+                                            );
+                                            runaway::PromptIndex::new(&prompt, user_turns)
+                                        },
+                                    );
+                                    if let Some(timing) = timing {
+                                        indexed_info = Some(timing);
+                                    }
+                                    if let Some(hit) = hit {
+                                        stopped = Some(hit.clone());
+                                        if forcer.can_trigger(
+                                            decoder.section() == tool_codec::Section::Thinking,
+                                            decoder.has_calls(),
+                                        ) {
+                                            force_reason = Some("stop");
+                                            return true;
+                                        }
+                                        return false;
+                                    }
+                                }
+                            }
+                            status.is_ok()
+                        },
+                    );
+                    session.engine.next_ban = None;
+                    let done = decode_res.map_err(internal)?;
+                    if let Some(timing) = indexed_info {
+                        eprintln!(
+                            "[runaway] event=indexed request={request_id} units={} index_ms={:.1}",
+                            timing.units, timing.index_ms
+                        );
+                    }
+                    if done || status.is_err() {
+                        break;
+                    }
+                    if output.cancelled() || self.stop.requested() {
+                        status = Err(Failure::Cancelled);
+                        break;
+                    }
+                    if let Some(next) = forcer.pop_pending() {
+                        session.pending = Some(next);
+                        session
+                            .engine
+                            .set_tokens(session.pos, &[next])
+                            .map_err(internal)?;
                     } else {
-                        decoder
-                            .push(
-                                self.protocol,
-                                token,
-                                self.tk.is_special(token),
-                                || self.tk.decode_bytes(token),
-                                |kind, delta| match kind {
-                                    tool_codec::EmitKind::Text => output.delta(delta),
-                                    tool_codec::EmitKind::Thinking => output.thinking_delta(delta),
-                                },
+                        if force_reason.is_none()
+                            && forcer.should_cap(
+                                session.stats.gen_tokens,
+                                decoder.section() == tool_codec::Section::Thinking,
+                                decoder.has_calls(),
+                                session.pending,
                             )
-                            .and_then(|keep_going| {
-                                keep_going.then_some(()).ok_or(Failure::Cancelled)
-                            })
-                    };
-                    status.is_ok()
-                })
-                .map_err(quantum::internal)?;
+                        {
+                            force_reason = Some("cap");
+                        }
+                        if let Some(reason) = force_reason {
+                            let gen = session.stats.gen_tokens;
+                            if let Some(plan) = forcer.trigger(
+                                gen,
+                                session.pos,
+                                session.engine.position_limit(),
+                                request.max_tokens,
+                                session.pending,
+                            ) {
+                                if let Some(next) = plan.next_pending {
+                                    session.pending = Some(next);
+                                    session
+                                        .engine
+                                        .set_tokens(session.pos, &[next])
+                                        .map_err(internal)?;
+                                }
+                                detector = None;
+                                effective_max = plan.new_max;
+                                if let Some(hit) = stopped.take() {
+                                    eprintln!(
+                                        "[runaway] event=stop request={request_id} rule={} gen={} pos={} chars={} words={} detail={:?}",
+                                        hit.rule, gen, session.pos, hit.chars, hit.words, hit.detail
+                                    );
+                                }
+                                eprintln!(
+                                    "[runaway] event=answer_forced request={request_id} reason={reason} gen={gen} budget={}",
+                                    plan.budget
+                                );
+                            } else if reason == "stop" && session.pending != Some(self.tk.eos) {
+                                break;
+                            }
+                        }
+                    }
+                    is_first = false;
+                }
+            }
+            if let Some(hit) = stopped {
+                eprintln!(
+                    "[runaway] event=stop request={request_id} rule={} gen={} pos={} chars={} words={} detail={:?}",
+                    hit.rule, session.stats().gen_tokens, session.pos, hit.chars, hit.words, hit.detail
+                );
+            }
             if let Err(err) = status {
                 if self.stop.requested() {
                     if let Some(parked) = parked.take().filter(|c| c.has_candidate()) {

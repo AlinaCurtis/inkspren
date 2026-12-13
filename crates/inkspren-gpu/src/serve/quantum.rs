@@ -77,12 +77,14 @@ pub(super) fn prefill(
     Ok(width)
 }
 
+/// `emit` returns whether to go on: `Ok(false)` ends the turn cleanly after that token, the way
+/// `max_tokens` does (the reply is capped), which the runaway stop uses.
 pub(super) fn decode(
     session: &mut Session<'_>,
     maximum: usize,
     begin_solo: bool,
     sampler: &mut Sampler,
-    mut emit: impl FnMut(u32) -> Result<(), Failure>,
+    mut emit: impl FnMut(u32) -> Result<bool, Failure>,
 ) -> Result<bool, Failure> {
     if begin_solo {
         session.engine.device.begin_hot_turn();
@@ -91,7 +93,7 @@ pub(super) fn decode(
     let first = session.stats.gen_tokens == 0;
     let done = session.advance_decode(maximum, first, begin_solo, sampler, &mut |token| {
         match emit(token) {
-            Ok(()) => true,
+            Ok(go) => go,
             Err(error) => { failure = Some(error); false }
         }
     }).map_err(internal)?;

@@ -121,6 +121,16 @@ pub struct ForkExactConfig {
     pub kv_exact: bool,
 }
 
+/// Serve-side runaway stop rule set (`--runaway-stop off|v2|v3|v4`, off by default).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RunawayStop {
+    #[default]
+    Off,
+    V2,
+    V3,
+    V4,
+}
+
 #[derive(Clone, Debug)]
 pub struct ConcurrencyOptions {
     pub active_requests: usize,
@@ -132,6 +142,16 @@ pub struct ConcurrencyOptions {
     pub serve_log_tokens: bool,
     pub serve_trace: bool,
     pub strict_tool_json: bool,
+    /// Stop a request whose output runs away (template lines, counting, long copies of the prompt);
+    /// the reply ends as if `max_tokens` were reached (unless `--answer-forcing` is on). Off by default.
+    pub runaway_stop: RunawayStop,
+    /// When a runaway stop fires or thinking approaches `max_tokens - answer_budget`,
+    /// close thinking and let the model write its answer. Off by default.
+    pub answer_forcing: bool,
+    /// Tokens reserved for the answer when `--answer-forcing` is enabled (default 1024).
+    pub answer_budget: usize,
+    /// Prepend a short wrap-up sentence before switching out of thinking when `--answer-forcing` fires. Off by default.
+    pub answer_forcing_cue: bool,
 }
 
 impl Default for ConcurrencyOptions {
@@ -146,6 +166,10 @@ impl Default for ConcurrencyOptions {
             serve_log_tokens: false,
             serve_trace: false,
             strict_tool_json: false,
+            runaway_stop: RunawayStop::Off,
+            answer_forcing: false,
+            answer_budget: 1024,
+            answer_forcing_cue: false,
         }
     }
 }

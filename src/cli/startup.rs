@@ -254,6 +254,29 @@ impl From<Kv4> for inkspren_core::Kv4Selection {
     }
 }
 
+/// Serve-side runaway stop rule set (`off`, `v2`, `v3`, or `v4`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Facet)]
+#[repr(u8)]
+#[facet(rename_all = "kebab-case")]
+pub(crate) enum RunawayStopArg {
+    #[default]
+    Off,
+    V2,
+    V3,
+    V4,
+}
+
+impl From<RunawayStopArg> for inkspren_core::RunawayStop {
+    fn from(value: RunawayStopArg) -> Self {
+        match value {
+            RunawayStopArg::Off => Self::Off,
+            RunawayStopArg::V2 => Self::V2,
+            RunawayStopArg::V3 => Self::V3,
+            RunawayStopArg::V4 => Self::V4,
+        }
+    }
+}
+
 /// Every setting shared by the inference commands. Doc comments are the help text; the defaults
 /// are the lowest layer. Backend-specific meaning is decided by [`policy`], never by omission.
 #[derive(Debug, Facet)]
@@ -414,6 +437,20 @@ pub(crate) struct Settings {
     /// Fail with HTTP 500 on malformed tool-call JSON instead of repairing or falling back to text (Linux serve).
     #[facet(default)]
     pub(crate) strict_tool_json: bool,
+    /// Stop a request whose output runs away (`off`, `v2`, `v3`, or `v4`, default `off`; Linux serve).
+    /// Ends the turn like max_tokens (or forces an answer if `--answer-forcing` is set) and logs `[runaway] event=stop`.
+    #[facet(default)]
+    pub(crate) runaway_stop: RunawayStopArg,
+    /// When a runaway stop fires or thinking reaches `max_tokens - answer_budget`, close thinking
+    /// and let the model write its answer (Linux serve).
+    #[facet(default)]
+    pub(crate) answer_forcing: bool,
+    /// Tokens reserved for the answer when `--answer-forcing` is enabled (Linux serve, default 1024).
+    #[facet(default = 1024)]
+    pub(crate) answer_budget: usize,
+    /// Prepend a short wrap-up sentence before switching out of thinking when `--answer-forcing` fires (Linux serve).
+    #[facet(default)]
+    pub(crate) answer_forcing_cue: bool,
     /// Closed-loop loop-break strength: 0=off, 1=L17 sensor only, 2=default (+CycleEscape-512->TOP16), 3=opt-in (+2nd-trigger cycle-token ban).
     #[facet(default = 2)]
     pub(crate) loop_break: u8,
@@ -612,7 +649,7 @@ pub(crate) const SETTING_FIELDS: &[&str] = &[
     "parking_device_after", "parking_disk", "parking_disk_mib", "parking_disk_after", "parking_store",
     "parking_store_mib", "parking_store_after", "parking_min_free_mib", "active_requests",
     "active_kv_mib", "active_device_kv_mib", "admitted_requests", "output_buffer_kib",
-    "serve_progress_secs", "serve_log_tokens", "serve_trace", "strict_tool_json", "loop_break", "patches",
+    "serve_progress_secs", "serve_log_tokens", "serve_trace", "strict_tool_json", "runaway_stop", "answer_forcing", "answer_budget", "answer_forcing_cue", "loop_break", "patches",
     "tool_prefix_files", "cartridge_dirs", "cartridge_min_tokens", "cartridge_warm_tail",
 ];
 
@@ -678,7 +715,7 @@ pub(crate) fn ignored(setting: &str, backend: Backend, command: &str) -> Option<
             | "parking_disk_mib" | "parking_disk_after" | "parking_store" | "parking_store_mib"
             | "parking_store_after" | "parking_min_free_mib" | "active_requests" | "active_kv_mib"
             | "active_device_kv_mib" | "admitted_requests" | "output_buffer_kib"
-            | "serve_progress_secs" | "serve_log_tokens" | "serve_trace" | "strict_tool_json" | "tool_prefix_files"
+            | "serve_progress_secs" | "serve_log_tokens" | "serve_trace" | "strict_tool_json" | "runaway_stop" | "answer_forcing" | "answer_budget" | "answer_forcing_cue" | "tool_prefix_files"
             | "cartridge_dirs" | "cartridge_min_tokens" | "cartridge_warm_tail", "serve") => Some(Fallback::WebuiNoScheduler),
         (Backend::Metal, "tick_script", "multistream") => Some(Fallback::PromptDrivenTicks),
         (Backend::Metal, "layout" | "scheduling", "multistream") => Some(Fallback::AdapterLayout),

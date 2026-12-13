@@ -99,6 +99,13 @@ pub(super) enum EmitKind {
     Thinking,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Section {
+    Thinking,
+    Text,
+    Other,
+}
+
 #[derive(Default)]
 enum Frame {
     #[default]
@@ -142,6 +149,22 @@ impl<'a> Decoder<'a> {
             calls: Vec::new(),
             strict,
         }
+    }
+
+    pub(super) fn section(&self) -> Section {
+        match self.frame {
+            Frame::Thinking => Section::Thinking,
+            Frame::Text => Section::Text,
+            Frame::Between | Frame::Header { .. } | Frame::Call { .. } => Section::Other,
+        }
+    }
+
+    pub(super) fn has_calls(&self) -> bool {
+        !self.calls.is_empty()
+    }
+
+    pub(super) fn has_tools(&self) -> bool {
+        !self.tools.is_empty()
     }
 
     pub(super) fn push<'t>(
@@ -788,5 +811,91 @@ mod tests {
         assert!(calls.is_empty());
         assert_eq!(text, std::str::from_utf8(unclosed).unwrap());
         assert_eq!(streamed, text);
+    }
+
+    #[test]
+    fn forced_text_token_switches_directly_from_thinking_to_text() {
+        let mut text = String::new();
+        let mut thinking = String::new();
+        let events = [
+            Id(MODEL),
+            Id(THINKING),
+            Bytes(b"looping thought"),
+            Id(TEXT),
+            Bytes(b"final answer"),
+            Id(EOS),
+        ];
+        let (final_text, calls) = generated_with_thinking(&events, &mut text, &mut thinking)
+            .expect("direct thinking -> text transition should succeed");
+        assert_eq!(thinking, "looping thought");
+        assert_eq!(text, "final answer");
+        assert_eq!(final_text, "final answer");
+        assert!(calls.is_empty());
+    }
+
+    #[test]
+    fn protocol_boundary_and_tool_aware_forcing_decode_cleanly() {
+        let mut text = String::new();
+        let mut thinking = String::new();
+        let events = [
+            Id(MODEL),
+            Id(THINKING),
+            Bytes(b"looping thought"),
+            Id(END),
+            Id(MODEL),
+            Id(TEXT),
+            Bytes(b"final answer"),
+            Id(END),
+            Id(EOS),
+        ];
+        let (final_text, calls) = generated_with_thinking(&events, &mut text, &mut thinking)
+            .expect("3-token thinking -> text transition should succeed");
+        assert_eq!(thinking, "looping thought");
+        assert_eq!(text, "final answer");
+        assert_eq!(final_text, "final answer");
+        assert!(calls.is_empty());
+
+        let mut text = String::new();
+        let mut thinking = String::new();
+        let tool_events = [
+            Id(MODEL),
+            Id(THINKING),
+            Bytes(b"thinking before tool"),
+            Id(END),
+            Id(MODEL),
+            Bytes(b"lookup"),
+            Id(INVOKE),
+            Bytes(br#"{"name":"lookup","args":{"q":1}}"#),
+            Id(END),
+            Id(EOS),
+        ];
+        let (final_text, calls) = generated_with_thinking(&tool_events, &mut text, &mut thinking)
+            .expect("tool-aware forcing transition should parse tool call");
+        assert_eq!(thinking, "thinking before tool");
+        assert!(final_text.is_empty());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "lookup");
+
+        // After a tool call, injecting TEXT is forbidden by protocol and rejected by Decoder.
+        let mut text = String::new();
+        let mut thinking = String::new();
+        let bad_after_call = [
+            Id(MODEL),
+            Bytes(b"lookup"),
+            Id(INVOKE),
+            Bytes(br#"{"name":"lookup","args":{"q":1}}"#),
+            Id(END),
+            Id(MODEL),
+            Id(THINKING),
+            Bytes(b"second thought"),
+            Id(END),
+            Id(MODEL),
+            Id(TEXT),
+            Id(EOS),
+        ];
+        assert!(matches!(
+            generated_with_thinking(&bad_after_call, &mut text, &mut thinking),
+            Err(Failure::Internal(_))
+        ));
     }
 }

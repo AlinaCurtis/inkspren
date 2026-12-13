@@ -21,6 +21,7 @@ pub use error::{BackendError, ConfigError, CoreError, CoreErrorKind, Error, IkvE
 pub use multistream::{imsa as multistream_imsa, tick as multistream_tick, webui};
 pub use runtime::{
     effort_str, first_turn, softcap, ChatExit, ConcurrencyOptions, DrafterChoice, ForkExactConfig,
-    GpuProfile, InferenceSession, Kv4Selection, MultistreamRun, Opts, Scheduling, Stats,
+    GpuProfile, InferenceSession, Kv4Selection, MultistreamRun, Opts, RunawayStop, Scheduling,
+    Stats,
 };
 pub use tokenizer::Tokenizer;

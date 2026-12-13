@@ -211,6 +211,9 @@ struct Engine {
     context_cap: Option<usize>,
     prefill_width: usize,
     prefill: PrefillPolicy,
+    /// Optional one-shot token ban for the next `Session::choose` (used by tool-aware answer forcing).
+    #[cfg(feature = "serve")]
+    next_ban: Option<u32>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -393,6 +396,8 @@ impl Engine {
             context_cap,
             prefill_width,
             prefill,
+            #[cfg(feature = "serve")]
+            next_ban: None,
         })
     }
 
@@ -587,6 +592,10 @@ impl Engine {
 
     fn reset_target(&mut self) -> Result<()> {
         // Retire every asynchronous page reader before dropping its allocation owner.
+        #[cfg(feature = "serve")]
+        {
+            self.next_ban = None;
+        }
         if self.pager.is_some() {
             self.device.stream.synchronize()?;
             self.pager = None;
@@ -1487,8 +1496,16 @@ impl Session<'_> {
     /// Draws the id that follows the forward at the current position from what is still
     /// live on the device: one wait either way.
     fn choose(&mut self, sampler: &mut Sampler) -> Result<u32> {
-        if let Some(banned) = self.engine.device.take_cycle_ban_token() {
-            return self.engine.sample_excluding(sampler, banned);
+        #[cfg(feature = "serve")]
+        let explicit_ban = self.engine.next_ban.take();
+        #[cfg(not(feature = "serve"))]
+        let explicit_ban: Option<u32> = None;
+        if let Some(banned) = explicit_ban.or_else(|| self.engine.device.take_cycle_ban_token()) {
+            let tok = self.engine.sample_excluding(sampler, banned)?;
+            if sampler.greedy() {
+                self.engine.set_tokens(self.pos, &[tok])?;
+            }
+            return Ok(tok);
         }
         if sampler.greedy() {
             self.engine.next_token(self.pos)

@@ -340,6 +340,61 @@ fn cli_tool_prefix_files_replace_the_configured_authorization_set() {
 }
 
 #[cfg(all(feature = "serve", target_os = "linux"))]
+#[test]
+fn runaway_stop_and_answer_forcing_flags_parse_and_validate() {
+    use inkspren_core::RunawayStop;
+    let (_, defaults) = options(&["serve"]);
+    assert_eq!(defaults.concurrency.runaway_stop, RunawayStop::Off);
+    assert!(!defaults.concurrency.answer_forcing);
+    assert_eq!(defaults.concurrency.answer_budget, 1024);
+
+    assert_eq!(options(&["serve", "--runaway-stop", "v2"]).1.concurrency.runaway_stop, RunawayStop::V2);
+    assert_eq!(options(&["serve", "--runaway-stop", "v3"]).1.concurrency.runaway_stop, RunawayStop::V3);
+    assert_eq!(options(&["serve", "--runaway-stop", "v4"]).1.concurrency.runaway_stop, RunawayStop::V4);
+    assert_eq!(options(&["serve", "--runaway-stop=v3"]).1.concurrency.runaway_stop, RunawayStop::V3);
+    assert_eq!(options(&["serve", "--runaway-stop", "off"]).1.concurrency.runaway_stop, RunawayStop::Off);
+
+    let (_, forced) = options(&["serve", "--answer-forcing", "--answer-budget", "512", "--answer-forcing-cue"]);
+    assert!(forced.concurrency.answer_forcing);
+    assert_eq!(forced.concurrency.answer_budget, 512);
+    assert!(forced.concurrency.answer_forcing_cue);
+
+    let parsed = layers(
+        &["serve"],
+        &[
+            ("INKSPREN__RUNAWAY_STOP", "v3"),
+            ("INKSPREN__ANSWER_FORCING", "true"),
+            ("INKSPREN__ANSWER_BUDGET", "256"),
+            ("INKSPREN__ANSWER_FORCING_CUE", "true"),
+        ],
+        None,
+    );
+    assert_eq!(validate("serve", &parsed), Ok(()));
+    let env_opts = startup_options("serve", &parsed).unwrap();
+    assert_eq!(env_opts.concurrency.runaway_stop, RunawayStop::V3);
+    assert!(env_opts.concurrency.answer_forcing);
+    assert_eq!(env_opts.concurrency.answer_budget, 256);
+    assert!(env_opts.concurrency.answer_forcing_cue);
+
+    assert_eq!(
+        usage_error(&["run", "--runaway-stop", "v3"]),
+        UsageError::CommandScope { flag: "runaway-stop".into(), commands: "serve" }
+    );
+    assert_eq!(
+        usage_error(&["run", "--answer-forcing"]),
+        UsageError::CommandScope { flag: "answer-forcing".into(), commands: "serve" }
+    );
+    assert_eq!(
+        usage_error(&["run", "--answer-budget", "512"]),
+        UsageError::CommandScope { flag: "answer-budget".into(), commands: "serve" }
+    );
+    assert_eq!(
+        usage_error(&["serve", "--answer-budget", "0"]),
+        UsageError::Range { flag: "--answer-budget", maximum: 1_048_576 }
+    );
+}
+
+#[cfg(all(feature = "serve", target_os = "linux"))]
 fn options_config(args: &[&str], config: Option<&str>) -> (String, Opts) {
     let parsed = layers(args, &[], config);
     let command = parsed.command.as_str().to_string();

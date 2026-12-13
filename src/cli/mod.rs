@@ -62,6 +62,10 @@ const COMMAND_SETTINGS: &[(&str, &[&str], &str)] = &[
     ("serve_log_tokens", &["serve"], "serve"),
     ("serve_trace", &["serve"], "serve"),
     ("strict_tool_json", &["serve"], "serve"),
+    ("runaway_stop", &["serve"], "serve"),
+    ("answer_forcing", &["serve"], "serve"),
+    ("answer_budget", &["serve"], "serve"),
+    ("answer_forcing_cue", &["serve"], "serve"),
     ("adapter", &["serve", "multistream"], "serve and multistream"),
     ("max_kv", &["serve", "multistream"], "serve and multistream"),
     ("max_ticks", &["serve", "multistream"], "serve and multistream"),
@@ -184,6 +188,7 @@ pub(crate) fn validate(command: &str, parsed: &startup::Parsed) -> std::result::
             ("--active-kv-mib", c.active_kv_mib, 1_048_576),
             ("--admitted-requests", c.admitted_requests, 256),
             ("--output-buffer-kib", c.output_buffer_kib, 1024),
+            ("--answer-budget", c.answer_budget, 1_048_576),
         ] {
             if !(1..=maximum).contains(&value) {
                 return Err(UsageError::Range { flag, maximum });
@@ -311,6 +316,10 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> std::r
             serve_log_tokens: c.serve_log_tokens,
             serve_trace: c.serve_trace,
             strict_tool_json: c.strict_tool_json,
+            runaway_stop: c.runaway_stop.into(),
+            answer_forcing: c.answer_forcing,
+            answer_budget: c.answer_budget,
+            answer_forcing_cue: c.answer_forcing_cue,
         },
         kv8: c.kv8,
         kv_disk: c.kv_disk,
