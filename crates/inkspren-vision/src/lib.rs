@@ -222,6 +222,22 @@ pub fn validate_input(compressed: &[u8], media_type: &str) -> Result<()> {
     Image::parse(compressed, media_type).map(|_| ())
 }
 
+/// The number of rows [`Projector::project`] returns for this image, read from its header
+/// without decoding the pixels, with the same position-budget check. Lets a caller lay out
+/// the prompt and start prefill while the projection runs on another thread.
+pub fn planned_rows(compressed: &[u8], media_type: &str, remaining: usize) -> Result<usize> {
+    let image = Image::parse(compressed, media_type)?;
+    let rows = preprocess::planned_rows(image.width as usize, image.height as usize);
+    if rows > remaining {
+        return Err(VisionErrorKind::PositionBudgetExceeded {
+            rows,
+            limit: remaining,
+        }
+        .into());
+    }
+    Ok(rows)
+}
+
 pub struct Projector {
     weights: weights::Weights,
     pool: rayon::ThreadPool,
@@ -237,7 +253,12 @@ pub struct Projection {
 
 impl Projector {
     pub fn open(projector: &Path) -> Result<Self> {
-        let threads = std::thread::available_parallelism()?.get().min(12);
+        // INK_VISION_THREADS sets the encoder's thread count (default: one per core, at most
+        // 12), e.g. to leave a core to the prefill thread while an image encodes beside it.
+        let threads = match std::env::var("INK_VISION_THREADS").ok().and_then(|v| v.parse().ok()) {
+            Some(threads) if threads > 0 => threads,
+            _ => std::thread::available_parallelism()?.get().min(12),
+        };
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()?;

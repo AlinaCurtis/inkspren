@@ -231,26 +231,79 @@ struct PagerPolicy {
     migration_file_cap: Option<u64>,
 }
 
+/// Projected image rows, `E` f32 per row, row-major. A projection can still be running on a
+/// vision worker thread: the prompt is laid out from the image header alone, and prefill
+/// waits for the values only when it reaches the image's first row.
+pub(crate) struct ImageValues {
+    rows: usize,
+    values: std::sync::OnceLock<std::result::Result<std::sync::Arc<Vec<f32>>, smol_str::SmolStr>>,
+}
+
+impl ImageValues {
+    /// Values already at hand.
+    #[cfg(test)]
+    pub(crate) fn ready(values: Vec<f32>) -> std::sync::Arc<Self> {
+        assert!(values.len().is_multiple_of(E));
+        let image = Self::pending(values.len() / E);
+        image.fill(Ok(values));
+        image
+    }
+
+    /// `rows` rows that a later [`Self::fill`] provides.
+    pub(crate) fn pending(rows: usize) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self { rows, values: std::sync::OnceLock::new() })
+    }
+
+    /// Provide the values, or why there are none. A second call is ignored.
+    pub(crate) fn fill(&self, values: std::result::Result<Vec<f32>, smol_str::SmolStr>) {
+        let values = values.and_then(|values| {
+            if values.len() == self.rows * E {
+                Ok(std::sync::Arc::new(values))
+            } else {
+                Err(smol_str::format_smolstr!(
+                    "projector returned {} values for {} rows",
+                    values.len(),
+                    self.rows
+                ))
+            }
+        });
+        let _ = self.values.set(values);
+    }
+
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Whether a projection finished with an error, without waiting.
+    pub(crate) fn failed(&self) -> bool {
+        matches!(self.values.get(), Some(Err(_)))
+    }
+
+    /// The values, waiting for a projection that is still running.
+    pub(crate) fn wait(&self) -> std::result::Result<&std::sync::Arc<Vec<f32>>, &smol_str::SmolStr> {
+        self.values.wait().as_ref()
+    }
+}
+
 /// Prompt rows whose first-layer residual comes from a vision projector instead of the
-/// token-embedding table. `values` holds `E` f32 per row, row-major, and `start` is the
-/// absolute prompt index of the first row.
+/// token-embedding table. `start` is the absolute prompt index of the first row.
 pub(crate) struct ImageRows {
     pub start: usize,
-    values: std::sync::Arc<Vec<f32>>,
+    values: std::sync::Arc<ImageValues>,
     uploaded: std::cell::OnceCell<(usize, driver::Buffer<f32>)>,
 }
 
 impl ImageRows {
-    fn new(start: usize, values: std::sync::Arc<Vec<f32>>) -> Self {
+    fn new(start: usize, values: std::sync::Arc<ImageValues>) -> Self {
         Self { start, values, uploaded: std::cell::OnceCell::new() }
     }
 
     fn bytes(&self) -> usize {
-        size_of_val(self.values.as_slice())
+        self.values.rows * E * size_of::<f32>()
     }
 
     fn rows(&self) -> usize {
-        self.values.len() / E
+        self.values.rows
     }
 
     /// Whether any row of this entry falls in `start..stop`.
@@ -266,7 +319,7 @@ impl ImageRows {
     #[cfg(test)]
     fn at(&self, pos: usize) -> Option<&[f32]> {
         let at = self.row(pos)? * E;
-        Some(&self.values[at..at + E])
+        Some(&self.values.wait().unwrap()[at..at + E])
     }
 }
 
@@ -276,7 +329,20 @@ mod media_rows {
 
     fn rows(start: usize, count: usize) -> ImageRows {
         let values = (0..count * E).map(|value| value as f32).collect();
-        ImageRows::new(start, std::sync::Arc::new(values))
+        ImageRows::new(start, super::ImageValues::ready(values))
+    }
+
+    #[test]
+    fn pending_rows_count_before_their_values_arrive() {
+        let values = super::ImageValues::pending(2);
+        let image = ImageRows::new(3, values.clone());
+        assert_eq!((image.rows(), image.bytes()), (2, 2 * E * 4));
+        let filler = std::thread::spawn(move || values.fill(Ok(vec![1.0; 2 * E])));
+        assert_eq!(image.at(4).map(|row| row[0]), Some(1.0));
+        filler.join().unwrap();
+        let short = super::ImageValues::pending(2);
+        short.fill(Ok(vec![0.0; E]));
+        assert!(short.failed() && short.wait().is_err());
     }
 
     #[test]
@@ -1175,14 +1241,7 @@ impl Engine {
         readout: Option<LogitReadout<'_>>,
         images: &[ImageRows],
     ) -> Result<bool> {
-        if let Some(rows) = images.iter().find(|rows| !rows.values.len().is_multiple_of(E)) {
-            return Err(ScheduleError::ImageRowsMisaligned {
-                start: rows.start,
-                len: rows.values.len(),
-                embed_dim: E,
-            }
-            .into());
-        }
+        // `ImageValues` holds whole rows by construction (`fill` refuses anything else).
         self.prefill_span(pos, tokens, emit_last, cancelled, readout, images)
     }
 

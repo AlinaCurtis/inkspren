@@ -468,6 +468,25 @@ fn plan_capture_after(
     plan_capture(tokens, bounds, width, budget, state_bytes)
 }
 
+/// Whether `reused` sits exactly at one of the request's inner cache marks (any mark but
+/// the last). See [`super::parking::Claim::keep_source_as_level`].
+fn restored_inner_level(
+    reused: usize,
+    tokens: usize,
+    bounds: &Boundaries,
+    width: usize,
+    budget: u64,
+    state_bytes: impl Fn(usize) -> usize,
+) -> bool {
+    let Some((_, inner)) = bounds.marks.split_last() else {
+        return false;
+    };
+    reused != 0
+        && inner.iter().any(|mark| {
+            capture_boundary(tokens, std::slice::from_ref(mark), width, budget, &state_bytes).0 == reused
+        })
+}
+
 fn matches_anchor(saved: &Metadata, tip: &Metadata) -> bool {
     saved.anchor
         && saved.mode == tip.mode
@@ -609,6 +628,11 @@ pub(super) fn prefill(
             budget,
             |pos| cache.planned_size(session.engine, pos),
         );
+        if restored_inner_level(reused, tokens.len(), bounds, session.engine.prefill_width, budget, |pos| {
+            cache.planned_size(session.engine, pos)
+        }) {
+            claim.keep_source_as_level();
+        }
         let end = plan.at;
         log_plan(request_id, reused, tokens.len(), end, budget, cache.planned_size(session.engine, end));
         if end > pos {
@@ -913,6 +937,11 @@ pub(super) fn prepare_claim(
             budget,
             |pos| parking.planned_size(session.engine, pos),
         );
+        if restored_inner_level(reused, tokens.len(), bounds, session.engine.prefill_width, budget, |pos| {
+            parking.planned_size(session.engine, pos)
+        }) {
+            claim.keep_source_as_level();
+        }
         log_plan(request_id, reused, tokens.len(), plan.at, budget, parking.planned_size(session.engine, plan.at));
         (plan.at > reused).then_some(plan)
     });
@@ -1186,9 +1215,14 @@ mod tests {
         assert_eq!(plan(1792), (1920, true, Some(Ttl::OneHour)));
         // History already restored (a continuation, or no new history): follow to the end.
         assert_eq!(plan(1920), (2944, true, Some(Ttl::FiveMinutes)));
+        // Restores at an inner marker are levels; the conversation end and other points are not.
+        let level = |reused| restored_inner_level(reused, 3100, &bounds, 128, 1 << 20, |_| 0);
+        assert!(level(640) && level(1920));
+        assert!(!level(0) && !level(1792) && !level(2944));
         // A single marker behaves exactly like plan_capture.
         let single = Boundaries { marks: bounds.marks[..1].to_vec(), ..bounds };
         assert_eq!(plan_capture_after(0, 3100, &single, 128, 1 << 20, |_| 0).at, 640);
+        assert!(!restored_inner_level(640, 3100, &single, 128, 1 << 20, |_| 0));
     }
 
     #[test]

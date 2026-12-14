@@ -1620,11 +1620,20 @@ impl Device {
     ) -> Result<()> {
         if image.uploaded.get().is_none() {
             let started = std::time::Instant::now();
-            let source = &image.values[image_row * E..];
+            // The projection may still be running on a vision worker: wait for it here, at
+            // the image's first row, so prefill of the text in front of it overlaps it.
+            let values = image.values.wait().map_err(|detail| {
+                crate::error::ScheduleError::ImageProjectionFailed {
+                    start: image.start,
+                    detail: detail.clone(),
+                }
+            })?;
+            let waited = started.elapsed();
+            let source = &values[image_row * E..];
             let values = self.stream.clone_htod(source)?;
             assert!(image.uploaded.set((image_row, values)).is_ok());
             if std::env::var_os("INK_CONCURRENCY_TRACE").is_some() {
-                eprintln!("[inkspren] vision upload_bytes={} enqueue_us={}", size_of_val(source), started.elapsed().as_micros());
+                eprintln!("[inkspren] vision upload_bytes={} wait_us={} enqueue_us={}", size_of_val(source), waited.as_micros(), started.elapsed().as_micros());
             }
         }
         let (first, values) = image.uploaded.get().unwrap();

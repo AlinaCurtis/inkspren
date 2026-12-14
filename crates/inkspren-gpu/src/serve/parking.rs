@@ -335,6 +335,7 @@ impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
             candidate: None,
             used: false,
             discard: false,
+            keep_level: false,
             _live: LiveClaim::new(&self.live),
         }
     }
@@ -382,6 +383,44 @@ impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
         }
         eprintln!("[inkspren] Messages idle parking: processed={processed} ram_before={ram_before} ram_after={} disk_before={disk_before} disk_after={} elapsed_ms={:.3}",
             self.ram_bytes(), self.disk_bytes(), started.elapsed().as_secs_f64() * 1000.);
+    }
+
+    /// After `level` became an anchor, keep at most one other anchor in its conversation:
+    /// the root, which is a prefix of every other anchor there (system and tools, say).
+    /// Older levels between the root and `level` are dropped.
+    fn keep_root_and_level(
+        &mut self,
+        belongs: &impl Fn(&Entry<K, M, R>) -> bool,
+        level: usize,
+        matches_anchor: &impl Fn(&M, &M) -> bool,
+    ) {
+        let level = self.entries[level].image.clone();
+        let others: Vec<Rc<Image<M, R>>> = self
+            .entries
+            .iter()
+            .filter(|entry| belongs(entry) && entry.anchor && !Rc::ptr_eq(&entry.image, &level))
+            .map(|entry| entry.image.clone())
+            .collect();
+        if others.len() < 2 {
+            return;
+        }
+        let root = others
+            .iter()
+            .find(|root| {
+                others
+                    .iter()
+                    .all(|other| Rc::ptr_eq(root, other) || matches_anchor(&root.metadata, &other.metadata))
+            })
+            .cloned();
+        drop(others);
+        while let Some(i) = self.entries.iter().position(|entry| {
+            belongs(entry)
+                && entry.anchor
+                && !Rc::ptr_eq(&entry.image, &level)
+                && root.as_ref().is_none_or(|root| !Rc::ptr_eq(&entry.image, root))
+        }) {
+            self.remove_logged(i, "older_level");
+        }
     }
 
     pub(super) fn ram_bytes(&self) -> u64 {
@@ -480,6 +519,8 @@ pub(super) struct Claim<K, M, R: Payload> {
     candidate: Option<Rc<Image<M, R>>>,
     used: bool,
     discard: bool,
+    /// The restored checkpoint sits at one of this request's inner cache marks.
+    keep_level: bool,
     _live: LiveClaim,
 }
 
@@ -583,6 +624,17 @@ impl<K: Eq + Clone, M, R: Payload> Claim<K, M, R> {
         self.discard = true;
     }
 
+    /// Keep the restored checkpoint as an anchor when this request publishes a longer one.
+    ///
+    /// For a restore at one of the request's own inner cache marks: the client marks that
+    /// prefix as a level its requests share (an agent's memory before its per-step text).
+    /// Without this, the request's longer capture (its prompt end) supersedes that level,
+    /// and the next request that shares the level but not the end falls back to an older,
+    /// shorter anchor.
+    pub(super) fn keep_source_as_level(&mut self) {
+        self.keep_level = true;
+    }
+
     /// Returns whether this completed request published a new checkpoint.
     pub(super) fn complete(self, parking: &mut Parking<K, M, R>, at: Duration) -> bool {
         self.complete_with_anchor(parking, at, |_, _| false)
@@ -594,6 +646,11 @@ impl<K: Eq + Clone, M, R: Payload> Claim<K, M, R> {
         at: Duration,
         matches_anchor: impl Fn(&M, &M) -> bool,
     ) -> bool {
+        let level = self
+            .source
+            .as_ref()
+            .filter(|_| self.keep_level && self.used)
+            .map(|(_, image)| image.clone());
         let source = self.source.take().and_then(|(_, image)| {
             parking
                 .entries
@@ -633,19 +690,27 @@ impl<K: Eq + Clone, M, R: Payload> Claim<K, M, R> {
                 if !belongs(entry) || !entry.anchor {
                     return true;
                 }
-                anchored = matches_anchor(&entry.image.metadata, &image.metadata);
-                anchored
+                let keep = matches_anchor(&entry.image.metadata, &image.metadata);
+                anchored |= keep;
+                keep
             });
             if let Some(i) = parking
                 .entries
                 .iter()
                 .position(|entry| belongs(entry) && !entry.anchor)
             {
-                if !anchored
-                    && parking.entries.len() < parking.limits.sessions
+                let is_level = level
+                    .as_ref()
+                    .is_some_and(|level| Rc::ptr_eq(&parking.entries[i].image, level));
+                let room = parking.entries.len() < parking.limits.sessions;
+                if room
+                    && (!anchored || is_level)
                     && matches_anchor(&parking.entries[i].image.metadata, &image.metadata)
                 {
                     parking.entries[i].anchor = true;
+                    if is_level {
+                        parking.keep_root_and_level(&belongs, i, &matches_anchor);
+                    }
                 } else {
                     parking.remove_logged(i, "superseded");
                 }
@@ -1311,6 +1376,52 @@ mod tests {
         );
         assert_eq!(p.entries.len(), 3);
         assert_eq!(p.ram_bytes(), 56);
+    }
+
+    #[test]
+    fn a_restored_inner_level_stays_an_anchor_beside_the_root() {
+        let mut p = BranchParking::new(Limits {
+            sessions: 8,
+            ram_bytes: 1024,
+            disk: None,
+            store: None,
+            min_free_bytes: 0,
+        });
+        let step = |p: &mut BranchParking, prompt: &[u32], capture: &[u32], level: bool, at: u64| {
+            let mut claim = branch_claim(p, "agent", prompt);
+            if claim.checkpoint().is_some() {
+                claim.used();
+            }
+            if level {
+                claim.keep_source_as_level();
+            }
+            assert!(branch_seed(p, &mut claim, capture));
+            assert!(branch_publish(p, claim, at));
+        };
+        let restores = |p: &mut BranchParking, prompt: &[u32]| {
+            branch_claim(p, "agent", prompt).checkpoint().map(|(tokens, _)| tokens.clone())
+        };
+        // [1, 2] is system and tools; [1, 2, 3] the memory; anything after it one step's text.
+        step(&mut p, &[1, 2, 3, 4], &[1, 2], false, 1);
+        step(&mut p, &[1, 2, 3, 4], &[1, 2, 3], false, 2);
+        // A step that restores the memory level captures its own prompt end...
+        step(&mut p, &[1, 2, 3, 4], &[1, 2, 3, 4], true, 3);
+        // ...and the next step, with new text after the memory, still restores the memory.
+        assert_eq!(restores(&mut p, &[1, 2, 3, 5]), Some(vec![1, 2, 3]));
+        step(&mut p, &[1, 2, 3, 6], &[1, 2, 3, 6], true, 4);
+        assert_eq!(restores(&mut p, &[1, 2, 3, 5]), Some(vec![1, 2, 3]));
+        assert_eq!(p.entries.len(), 3);
+        // The memory grows: the new level replaces the old one, and the root stays.
+        step(&mut p, &[1, 2, 3, 7, 8], &[1, 2, 3, 7], false, 5);
+        step(&mut p, &[1, 2, 3, 7, 9], &[1, 2, 3, 7, 9], true, 6);
+        assert_eq!(restores(&mut p, &[1, 2, 3, 7, 5]), Some(vec![1, 2, 3, 7]));
+        assert_eq!(restores(&mut p, &[1, 2, 4]), Some(vec![1, 2]));
+        assert_eq!(p.entries.len(), 3);
+        // Without the flag (a continuation, or a client without inner marks) nothing changes:
+        // the older anchors stay and the previous tip is superseded.
+        step(&mut p, &[1, 2, 3, 7, 9, 10], &[1, 2, 3, 7, 9, 10], false, 7);
+        assert_eq!(restores(&mut p, &[1, 2, 3, 7, 9, 11]), Some(vec![1, 2, 3, 7]));
+        assert_eq!(p.entries.len(), 3);
     }
 
     #[test]

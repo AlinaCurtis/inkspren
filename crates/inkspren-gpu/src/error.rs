@@ -693,6 +693,9 @@ pub enum ScheduleError {
     /// {backend} position encoding limit reached ({max} tokens)
     PositionLimitExceeded { backend: &'static str, max: usize },
 
+    /// image rows from {start} could not be projected: {detail}
+    ImageProjectionFailed { start: usize, detail: SmolStr },
+
     /// image rows from {start} hold {len} f32 values (not a multiple of {embed_dim})
     ImageRowsMisaligned {
         start: usize,

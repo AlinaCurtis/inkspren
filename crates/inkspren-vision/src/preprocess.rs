@@ -355,6 +355,13 @@ fn target_size(width: usize, height: usize) -> (usize, usize) {
     (fit_width, fit_height)
 }
 
+/// The rows [`prepare`] makes for an image of this decoded size: the target size padded
+/// to the token grid, one row per 40x40 cell. Needs only the header dimensions.
+pub(super) fn planned_rows(width: usize, height: usize) -> usize {
+    let (width, height) = target_size(width, height);
+    (align_up(width) / TOKEN_PX) * (align_up(height) / TOKEN_PX)
+}
+
 /// The smallest whole token-grid side that holds `size`: the projector's
 /// `MTMD_ALIGN`, a right and bottom pad only.
 fn align_up(size: usize) -> usize {
@@ -388,6 +395,20 @@ mod tests {
 
     fn normalized(value: f32, channel: usize, mean: [f32; 3], std: [f32; 3]) -> f32 {
         (value - mean[channel] * 255.0) / (std[channel] * 255.0)
+    }
+
+    #[test]
+    fn planned_rows_match_the_prepared_grid() {
+        // Game Boy screens at 1x, 2.5x and 4x, odd sides, and one over the 4096-row budget.
+        for (width, height) in [(160, 144), (400, 360), (640, 576), (61, 43), (4000, 2600)] {
+            let prepared =
+                prepare(&gradient_png(width, height), width, height, ImageFormat::Png, HALF, HALF)
+                    .unwrap();
+            let rows = (prepared.width / TOKEN_PX) * (prepared.height / TOKEN_PX);
+            assert_eq!(planned_rows(width as usize, height as usize), rows, "{width}x{height}");
+        }
+        assert_eq!(planned_rows(400, 360), 90);
+        assert_eq!(planned_rows(640, 576), 240);
     }
 
     #[test]
