@@ -509,6 +509,10 @@ fn evictable<K, M, R: Payload>(entry: &Entry<K, M, R>) -> bool {
     Rc::strong_count(&entry.image) == 1
 }
 
+fn same_fence(a: &Option<Rc<Cell<u64>>>, b: &Option<Rc<Cell<u64>>>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if Rc::ptr_eq(a, b))
+}
+
 pub(super) struct Claim<K, M, R: Payload> {
     key: K,
     key_bytes: u64,
@@ -662,9 +666,27 @@ impl<K: Eq + Clone, M, R: Payload> Claim<K, M, R> {
             if self.discard {
                 parking.remove_logged(i, "unreadable");
             } else {
-                let mut entry = parking.entries.remove(i);
-                entry.completed = at;
-                parking.entries.push(entry);
+                let source = parking.entries.remove(i);
+                // The anchors this checkpoint extends (its conversation's root, say) were used
+                // through it, so they move up too. Otherwise a root that serves every restart of
+                // its conversation ages behind the tips and is the first to go when RAM is full.
+                let mut used = Vec::new();
+                let mut j = 0;
+                while j < parking.entries.len() {
+                    let entry = &parking.entries[j];
+                    let extended = entry.anchor
+                        && same_fence(&entry.fence, &source.fence)
+                        && matches_anchor(&entry.image.metadata, &source.image.metadata);
+                    if extended {
+                        used.push(parking.entries.remove(j));
+                    } else {
+                        j += 1;
+                    }
+                }
+                for mut entry in used.into_iter().chain(std::iter::once(source)) {
+                    entry.completed = at;
+                    parking.entries.push(entry);
+                }
             }
         }
         let Some(image) = self.candidate.take() else {
@@ -1422,6 +1444,41 @@ mod tests {
         step(&mut p, &[1, 2, 3, 7, 9, 10], &[1, 2, 3, 7, 9, 10], false, 7);
         assert_eq!(restores(&mut p, &[1, 2, 3, 7, 9, 11]), Some(vec![1, 2, 3, 7]));
         assert_eq!(p.entries.len(), 3);
+    }
+
+    #[test]
+    fn a_root_used_through_its_tip_outlives_an_idle_conversation_when_ram_is_full() {
+        let mut p = BranchParking::new(Limits {
+            sessions: 8,
+            ram_bytes: 80,
+            disk: None,
+            store: None,
+            min_free_bytes: 0,
+        });
+        let step = |p: &mut BranchParking, scope: &'static str, prompt: &[u32], capture: &[u32], at: u64| {
+            let mut claim = branch_claim(p, scope, prompt);
+            if claim.checkpoint().is_some() {
+                claim.used();
+            }
+            assert!(branch_seed(p, &mut claim, capture));
+            assert!(branch_publish(p, claim, at));
+        };
+        // Conversation a: the root [1, 2] becomes an anchor beside the tip [1, 2, 3].
+        step(&mut p, "a", &[1, 2, 3], &[1, 2], 1);
+        step(&mut p, "a", &[1, 2, 3], &[1, 2, 3], 2);
+        // Conversation b parks once and goes idle.
+        step(&mut p, "b", &[8, 9], &[8, 9], 3);
+        // a continues from its tip: the root is used through it.
+        step(&mut p, "a", &[1, 2, 3, 4], &[1, 2, 3, 4], 4);
+        assert_eq!(p.entries.len(), 3);
+        // A new conversation needs room: b's idle checkpoint goes, not a's root.
+        step(&mut p, "c", &[5, 6, 7, 8, 9, 10], &[5, 6, 7, 8, 9, 10], 5);
+        assert!(p.ram_bytes() <= 80);
+        let restores = |p: &mut BranchParking, scope: &'static str, prompt: &[u32]| {
+            branch_claim(p, scope, prompt).checkpoint().map(|(tokens, _)| tokens.clone())
+        };
+        assert_eq!(restores(&mut p, "a", &[1, 2, 7]), Some(vec![1, 2]));
+        assert_eq!(restores(&mut p, "b", &[8, 9, 1]), None);
     }
 
     #[test]
