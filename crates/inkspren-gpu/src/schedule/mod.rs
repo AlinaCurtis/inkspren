@@ -214,18 +214,37 @@ fn q8_tile16() -> bool {
     *ON.get_or_init(|| std::env::var_os("INK_Q8_TILE16").is_none_or(|v| v != "0"))
 }
 
+/// CUDA Q8_0 prefill v2 (`k_quant_x_q8_split` + `k_mv_q8_wmma_split{128,64,32,16}`, lever 4 v2):
+/// on unless `INK_Q8_V2=0`. Bit-identical to `k_mv_q8_wmma`.
+fn q8_v2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("INK_Q8_V2").is_none_or(|v| v != "0"))
+}
+
+/// CUDA pre-quantization of small-row Q8_0 prefill launches (`total_nrows < 512`, i.e. the loop
+/// controllers' down projections and the MoE router): on unless `INK_Q8_CTRL_PREQ=0` or
+/// `INK_Q8_V2=0`. Bit-identical to `k_mv_q8_wmma`.
+fn q8_ctrl_preq() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        q8_v2() && std::env::var_os("INK_Q8_CTRL_PREQ").is_none_or(|v| v != "0")
+    })
+}
+
+fn q8_staged_geom_fits(s: &Seg, stride: u32) -> bool {
+    let offset = (u64::from(s.w_hi) << 32) | u64::from(s.w_lo);
+    stride.is_multiple_of(4)
+        && s.k.is_multiple_of(256)
+        && s.row_bytes.is_multiple_of(16)
+        && s.nrows.is_multiple_of(64)
+        && offset.is_multiple_of(8)
+}
+
 /// Whether `k_mv_q8_wmma_staged` can run segment `s`: pre-quantized activations in a 4-word
 /// aligned slot and stride (uint4 copies), K a multiple of 256 so rows are 16-byte multiples and
 /// 4-block weight segments 8-byte aligned (uint2 copies), and whole 64-row tiles.
 fn q8_staged_fits(s: &Seg, stride: u32) -> bool {
-    let offset = (u64::from(s.w_hi) << 32) | u64::from(s.w_lo);
-    s.in2_off >= 0
-        && s.in2_off % 4 == 0
-        && stride % 4 == 0
-        && s.k % 256 == 0
-        && s.row_bytes % 16 == 0
-        && s.nrows % 64 == 0
-        && offset % 8 == 0
+    s.in2_off >= 0 && s.in2_off % 4 == 0 && q8_staged_geom_fits(s, stride)
 }
 
 /// Key blocks per q load in the KV4 page fold: `INK_FOLD_KB=1|2|4` (default 4). Every setting
@@ -2584,15 +2603,21 @@ impl<'a> Step<'a> {
         let act_end = self.ar.act + act_limit;
         let disjoint_act = |off: u32, len: u32| off + len <= self.ar.act || off >= act_end;
         let total_nrows: u32 = segs.iter().map(|s| s.nrows).sum();
+        let act0 = self.ar.act.next_multiple_of(4);
+        let small_staged = cfg!(feature = "cuda")
+            && q8_staged()
+            && q8_ctrl_preq()
+            && covered >= 16
+            && total_nrows >= 64
+            && segs.iter().all(|s| q8_staged_geom_fits(s, stride));
         let can_prequant = cfg!(any(feature = "rocm", feature = "cuda"))
-            && covered >= 64
-            && total_nrows >= 512
+            && ((covered >= 64 && total_nrows >= 512) || small_staged)
             && segs.iter().all(|s| {
                 s.k >= 256 && disjoint_act(s.in_off, s.k) && disjoint_act(s.out_off, s.nrows)
             });
         let mut q_segs: ArrayVec<Seg, 8> = ArrayVec::new();
         let mut unique_q: ArrayVec<Seg, 8> = ArrayVec::new();
-        let mut q_cursor = 0u32;
+        let mut q_cursor = act0 - self.ar.act;
         if can_prequant {
             let mut ok = true;
             for &s in segs {
@@ -2603,7 +2628,7 @@ impl<'a> Step<'a> {
                 let slot = if let Some(off) = found {
                     off
                 } else {
-                    let words = (s.k / 32) * 9;
+                    let words = ((s.k / 32) * 9).next_multiple_of(4);
                     if q_cursor + words > act_limit {
                         ok = false;
                         break;
@@ -2622,15 +2647,23 @@ impl<'a> Step<'a> {
                     mv,
                     tokens: covered as u32,
                 };
+                let use_split = cfg!(feature = "cuda")
+                    && q8_staged()
+                    && q8_v2()
+                    && q_segs.iter().all(|s| q8_staged_fits(s, stride));
                 self.go_in(
-                    KernelId::QuantX8,
+                    if use_split { KernelId::QuantX8Split } else { KernelId::QuantX8 },
                     &qargs,
                     (max_groups.div_ceil(64), covered, unique_q.len()),
                     256,
                     arenas.start..split,
                     0,
                 )?;
-                self.mv_matrix_in(KernelId::MvQ8Wmma, &q_segs, covered, arenas.start..split, stride)?;
+                if use_split {
+                    self.mv_q8_split_in(&q_segs, covered, arenas.start..split, stride)?;
+                } else {
+                    self.mv_matrix_in(KernelId::MvQ8Wmma, &q_segs, covered, arenas.start..split, stride)?;
+                }
             } else {
                 self.mv_matrix_in(KernelId::MvQ8Wmma, segs, covered, arenas.start..split, stride)?;
             }
@@ -2655,6 +2688,61 @@ impl<'a> Step<'a> {
             )?;
         }
         Ok(())
+    }
+
+    fn mv_q8_split_in(
+        &mut self,
+        segs: &[Seg],
+        tokens: usize,
+        arenas: Range<usize>,
+        stride: u32,
+    ) -> Result<()> {
+        if tokens >= 64 && segs.iter().all(|s| s.nrows.is_multiple_of(128)) {
+            let (mv128, blocks128) = self.mv_args(segs, stride, 128);
+            if blocks128 * tokens.div_ceil(128) >= 46 {
+                return self.go_in(
+                    KernelId::MvQ8WmmaSplit128,
+                    &MvQ8Args { mv: mv128, tokens: tokens as u32 },
+                    (blocks128, tokens.div_ceil(128), 1),
+                    256,
+                    arenas,
+                    0,
+                );
+            }
+        }
+        let (mv, blocks) = self.mv_args(segs, stride, 64);
+        let args = MvQ8Args {
+            mv,
+            tokens: tokens as u32,
+        };
+        if q8_tile16() && tokens.is_multiple_of(16) && blocks * tokens.div_ceil(64) < 92 {
+            if blocks * tokens.div_ceil(32) >= 32 {
+                return self.go_in(
+                    KernelId::MvQ8WmmaSplit32,
+                    &args,
+                    (blocks, tokens.div_ceil(32), 1),
+                    128,
+                    arenas,
+                    0,
+                );
+            }
+            return self.go_in(
+                KernelId::MvQ8WmmaSplit16,
+                &args,
+                (blocks, tokens / 16, 1),
+                128,
+                arenas,
+                0,
+            );
+        }
+        self.go_in(
+            KernelId::MvQ8WmmaSplit64,
+            &args,
+            (blocks, tokens.div_ceil(64), 1),
+            128,
+            arenas,
+            0,
+        )
     }
 
     fn mv_matrix_in(

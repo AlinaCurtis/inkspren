@@ -206,10 +206,19 @@ const FAST_MODULES: &[(&[u8], &[KernelId])] = &[
     ),
 ];
 
-// The staged Q8_0 kernel exists only in the CUDA build of the module.
+// The staged Q8_0 kernels exist only in the CUDA build of the module.
 #[cfg(feature = "cuda")]
-const Q8_WMMA: &[KernelId] =
-    &[KernelId::MvQ8Wmma, KernelId::QuantX8, KernelId::MvQ8WmmaStaged, KernelId::MvQ8Wmma16];
+const Q8_WMMA: &[KernelId] = &[
+    KernelId::MvQ8Wmma,
+    KernelId::QuantX8,
+    KernelId::QuantX8Split,
+    KernelId::MvQ8WmmaStaged,
+    KernelId::MvQ8Wmma16,
+    KernelId::MvQ8WmmaSplit128,
+    KernelId::MvQ8WmmaSplit64,
+    KernelId::MvQ8WmmaSplit32,
+    KernelId::MvQ8WmmaSplit16,
+];
 #[cfg(not(feature = "cuda"))]
 const Q8_WMMA: &[KernelId] = &[KernelId::MvQ8Wmma, KernelId::QuantX8];
 
@@ -867,10 +876,16 @@ impl Device {
         ));
         #[cfg(not(feature = "iq3"))]
         let mix_b1 = None;
-        // The staged 64-token kernel exists only in the CUDA build of the module.
+        // The staged 64/128-token kernels exist only in the CUDA build of the module.
         #[cfg(all(feature = "iq3", feature = "cuda"))]
-        const PACKED_DENSE: &[KernelId] =
-            &[KernelId::MvQkWmma, KernelId::MvQkWmma64, KernelId::QuantXF16, KernelId::MvQkStaged];
+        const PACKED_DENSE: &[KernelId] = &[
+            KernelId::MvQkWmma,
+            KernelId::MvQkWmma64,
+            KernelId::QuantXF16,
+            KernelId::MvQkStaged,
+            KernelId::MvQkStaged64V2,
+            KernelId::MvQkStaged128,
+        ];
         #[cfg(all(feature = "iq3", not(feature = "cuda")))]
         const PACKED_DENSE: &[KernelId] = &[KernelId::MvQkWmma];
         #[cfg(feature = "iq3")]

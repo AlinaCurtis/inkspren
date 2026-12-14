@@ -34,6 +34,14 @@ fn qk_blocks() -> bool {
     *ON.get_or_init(|| std::env::var_os("INK_QK_BLOCKS").is_none_or(|v| v != "0"))
 }
 
+/// CUDA K-quant dense prefill v2 (`k_mv_qk_staged128` / `k_mv_qk_staged64_v2`: hoisted pair-j
+/// scale decoding + XOR-swizzled `ldmatrix.x4` activation loads + 128-token tiles, lever 4 v2):
+/// on unless `INK_QK_V2=0`, which keeps `k_mv_qk_staged` v1. Bit-identical to `k_mv_qk_wmma`.
+fn qk_v2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("INK_QK_V2").is_none_or(|v| v != "0"))
+}
+
 /// Whether `k_mv_qk_staged` can run segment `s` (already `eligible`): Q4_K, Q5_K or Q6_K with an
 /// 8-byte-aligned weight offset (its 8-byte copies keep each row's offset mod 8).
 fn blocks_fit(s: &Seg) -> bool {
@@ -141,10 +149,19 @@ impl Step<'_> {
             0,
         )?;
         let (mv, blocks) = self.mv_args(&q_segs, stride, 64);
+        let (qk_kernel, tok_tile) = if qk_v2() {
+            if covered >= 64 && blocks * covered.div_ceil(128) >= 92 {
+                (KernelId::MvQkStaged128, 128)
+            } else {
+                (KernelId::MvQkStaged64V2, 64)
+            }
+        } else {
+            (KernelId::MvQkStaged, 64)
+        };
         self.go_in(
-            KernelId::MvQkStaged,
+            qk_kernel,
             &super::MvQ8Args { mv, tokens: covered as u32 },
-            (blocks, covered.div_ceil(64), 1),
+            (blocks, covered.div_ceil(tok_tile), 1),
             128,
             arenas.clone(),
             0,
@@ -276,8 +293,8 @@ mod tests {
                 }
             }
             let w = stream.clone_htod(&weights)?;
-            for tokens in [16usize, 32, 48, 64, 80, 112, 640] {
-                let arena: Vec<f32> = (0..tokens.next_multiple_of(64) * STRIDE)
+            for tokens in [16usize, 32, 48, 64, 80, 112, 144, 208, 640] {
+                let arena: Vec<f32> = (0..tokens.next_multiple_of(128) * STRIDE)
                     .map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 4.0)
                     .collect();
                 let mut mv = MvArgs {
@@ -300,12 +317,20 @@ mod tests {
                 }]);
                 let null = 0u64;
                 let mut outs = Vec::new();
-                let launches: [&[(KernelId, (u32, u32, u32), u32)]; 3] = [
+                let launches: [&[(KernelId, (u32, u32, u32), u32)]; 5] = [
                     &[(KernelId::MvQkWmma, ((ROWS / 64) as u32, tokens.div_ceil(32) as u32, 1), 128)],
                     &[(KernelId::MvQkWmma64, ((ROWS / 64) as u32, tokens.div_ceil(64) as u32, 1), 128)],
                     &[
                         (KernelId::QuantXF16, ((K / 4).div_ceil(256) as u32, tokens as u32, 1), 256),
                         (KernelId::MvQkStaged, ((ROWS / 64) as u32, tokens.div_ceil(64) as u32, 1), 128),
+                    ],
+                    &[
+                        (KernelId::QuantXF16, ((K / 4).div_ceil(256) as u32, tokens as u32, 1), 256),
+                        (KernelId::MvQkStaged64V2, ((ROWS / 64) as u32, tokens.div_ceil(64) as u32, 1), 128),
+                    ],
+                    &[
+                        (KernelId::QuantXF16, ((K / 4).div_ceil(256) as u32, tokens as u32, 1), 256),
+                        (KernelId::MvQkStaged128, ((ROWS / 64) as u32, tokens.div_ceil(128) as u32, 1), 128),
                     ],
                 ];
                 for launch in launches {
@@ -334,7 +359,12 @@ mod tests {
                 stream.synchronize()?;
                 let written = outs[0].iter().zip(&arena).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
                 assert!(written >= ROWS * tokens * 9 / 10, "wtype {wtype} tokens {tokens}: wmma wrote {written} words");
-                for (name, out) in [("staged", &outs[1]), ("blocks", &outs[2])] {
+                for (name, out) in [
+                    ("staged", &outs[1]),
+                    ("blocks", &outs[2]),
+                    ("blocks64_v2", &outs[3]),
+                    ("blocks128", &outs[4]),
+                ] {
                     let differs = out
                         .iter()
                         .zip(&outs[0])
@@ -383,14 +413,19 @@ mod tests {
             }
             let w = stream.clone_htod(&weights)?;
             // Input [0, k), output [k, k + rows), pre-quantized input from in2 (k / 32 * 9 words).
-            let in2 = (k + rows + 64) as u32;
+            let in2 = (k + rows + 64).next_multiple_of(4) as u32;
             let stride = (in2 as usize + k / 32 * 9 + 12).next_multiple_of(4);
-            for tokens in [16usize, 48, 112, 640] {
-                let arena: Vec<f32> = (0..tokens.next_multiple_of(64) * stride)
+            for tokens in [16usize, 32, 48, 64, 80, 112, 144, 640] {
+                let arena: Vec<f32> = (0..tokens.next_multiple_of(128) * stride)
                     .map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 4.0)
                     .collect();
                 let mut outs = Vec::new();
-                for (prequant, tile16) in [(false, false), (false, true), (true, false), (true, true)] {
+                // 0: live wmma, 1: live wmma16, 2: preq wmma, 3: preq wmma16,
+                // 4: split16, 5: split32, 6: split64, 7: split128
+                for arm in 0..8usize {
+                    let prequant = arm >= 2;
+                    let split = arm >= 4;
+                    let row_tile = if arm == 7 { 128usize } else { 64usize };
                     let mut mv = MvArgs {
                         nseg: 1,
                         tstride: stride as u32,
@@ -413,12 +448,17 @@ mod tests {
                     let mut a = stream.clone_htod(&arena)?;
                     let mut launches: Vec<(KernelId, (u32, u32, u32), u32)> = Vec::new();
                     if prequant {
-                        launches.push((KernelId::QuantX8, ((k / 32).div_ceil(64) as u32, tokens as u32, 1), 256));
+                        let qk = if split { KernelId::QuantX8Split } else { KernelId::QuantX8 };
+                        launches.push((qk, ((k / 32).div_ceil(64) as u32, tokens as u32, 1), 256));
                     }
-                    launches.push(if tile16 {
-                        (KernelId::MvQ8Wmma16, ((rows / 64) as u32, (tokens / 16) as u32, 1), 128)
-                    } else {
-                        (KernelId::MvQ8Wmma, ((rows / 64) as u32, tokens.div_ceil(64) as u32, 1), 128)
+                    let blocks = rows.div_ceil(row_tile) as u32;
+                    launches.push(match arm {
+                        0 | 2 => (KernelId::MvQ8Wmma, (blocks, tokens.div_ceil(64) as u32, 1), 128),
+                        1 | 3 => (KernelId::MvQ8Wmma16, (blocks, (tokens / 16) as u32, 1), 128),
+                        4 => (KernelId::MvQ8WmmaSplit16, (blocks, (tokens / 16) as u32, 1), 128),
+                        5 => (KernelId::MvQ8WmmaSplit32, (blocks, tokens.div_ceil(32) as u32, 1), 128),
+                        6 => (KernelId::MvQ8WmmaSplit64, (blocks, tokens.div_ceil(64) as u32, 1), 128),
+                        _ => (KernelId::MvQ8WmmaSplit128, (blocks, tokens.div_ceil(128) as u32, 1), 256),
                     });
                     for (kernel, grid_dim, threads) in launches {
                         let fun = module.load_function(kernel.name())?;
@@ -444,7 +484,15 @@ mod tests {
                 stream.synchronize()?;
                 let written = outs[0].iter().zip(&arena).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
                 assert!(written >= rows * tokens * 9 / 10, "rows {rows} tokens {tokens}: wmma wrote {written} words");
-                for (name, i, j) in [("tile16", 0, 1), ("prequant", 0, 2), ("prequant tile16", 2, 3)] {
+                for (name, i, j) in [
+                    ("tile16", 0, 1),
+                    ("prequant", 0, 2),
+                    ("prequant tile16", 2, 3),
+                    ("split16", 0, 4),
+                    ("split32", 0, 5),
+                    ("split64", 0, 6),
+                    ("split128", 0, 7),
+                ] {
                     // Columns from in2 hold the pre-quantized copy in the prequant runs.
                     let differs = outs[i]
                         .iter()
