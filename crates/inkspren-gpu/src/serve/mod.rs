@@ -540,6 +540,14 @@ pub(super) fn runaway_version(stop: inkspren_core::RunawayStop) -> Option<runawa
     }
 }
 
+/// One log line for a request refused before admission (the client gets the reason as a 400
+/// or 500): a refusal leaves no other trace in the log.
+pub(super) fn log_refusal(request_id: &str, error: &Failure) {
+    if !matches!(error, Failure::Cancelled) {
+        eprintln!("[serve] event=refuse request={request_id} reason={:?}", error.to_string());
+    }
+}
+
 pub(super) fn user_turn_count(messages: &[Turn]) -> usize {
     messages
         .iter()
@@ -635,16 +643,21 @@ impl<'a> Serial<'a> {
     ) -> Outcome {
         let internal = quantum::internal;
         let (session, cache, device_idle) = state;
-        let vision::Prompt { tokens, bounds, images } = self.vision.borrow_mut().prompt(
-            self.protocol, self.tk, &request, self.effort,
-        )?;
-        let access = request.prefix_access;
+        let prompt = self
+            .vision
+            .borrow_mut()
+            .prompt(self.protocol, self.tk, &request, self.effort)
+            .inspect_err(|error| log_refusal(request_id, error))?;
         check_budget(
-            tokens.len(),
+            prompt.tokens.len(),
             request.max_tokens,
             self.options.n_set.then_some(self.options.n),
             session.engine.position_limit(),
-        )?;
+        )
+        .inspect_err(|error| log_refusal(request_id, error))?;
+        prompt.start_newest();
+        let vision::Prompt { tokens, bounds, images, .. } = prompt;
+        let access = request.prefix_access;
         if !output.start(tokens.len()) {
             return Err(Failure::Cancelled);
         }

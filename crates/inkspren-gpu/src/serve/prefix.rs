@@ -596,6 +596,7 @@ pub(super) fn prefill(
             (Outcome::Miss, 0, 0, 0)
         }
     };
+    super::super::ImageRows::start_from(images, reused);
     let mut bytes = bytes;
     let restored_bytes = bytes - size_of_val(&tokens[..reused]) as u64;
     let reserve_started = Instant::now();

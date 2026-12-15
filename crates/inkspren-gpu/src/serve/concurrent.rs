@@ -64,11 +64,13 @@ impl Waiting {
                 opts.n_set.then_some(opts.n),
                 engine.position_limit(),
             )?;
+            prompt.start_newest();
             Ok(prompt)
         };
-        let vision::Prompt { tokens, bounds, images } = match prepare() {
+        let vision::Prompt { tokens, bounds, images, .. } = match prepare() {
             Ok(tokens) => tokens,
             Err(error) => {
+                super::log_refusal(completion.request_id(), &error);
                 completion.finish(output, Err(error));
                 return None;
             }
@@ -255,6 +257,7 @@ impl Active {
                     .map_err(quantum::internal)?
                     .ok_or(Failure::Cancelled)?;
                 self.used_tool_cut = plan.tool_reused != 0;
+                crate::ImageRows::start_from(images, plan.reused);
                 if let Some(claim) = &self.claim {
                     eprintln!("[concurrency] event=cache-read request={} active={active} revision={} claim_revision={} reused={} restored_bytes={} tool_reused={}",
                         completion.request_id(), claim.source_revision().unwrap_or(0), claim.revision(), plan.reused, plan.restored_bytes, plan.tool_reused);

@@ -231,12 +231,18 @@ struct PagerPolicy {
     migration_file_cap: Option<u64>,
 }
 
+/// An image projection that has not run yet: see [`ImageValues::deferred`].
+pub(crate) type ProjectionJob =
+    Box<dyn FnOnce() -> std::result::Result<Vec<f32>, smol_str::SmolStr> + Send>;
+
 /// Projected image rows, `E` f32 per row, row-major. A projection can still be running on a
 /// vision worker thread: the prompt is laid out from the image header alone, and prefill
 /// waits for the values only when it reaches the image's first row.
 pub(crate) struct ImageValues {
     rows: usize,
     values: std::sync::OnceLock<std::result::Result<std::sync::Arc<Vec<f32>>, smol_str::SmolStr>>,
+    /// A deferred projection until [`Self::start`] or [`Self::wait`] takes it.
+    job: std::sync::Mutex<Option<ProjectionJob>>,
 }
 
 impl ImageValues {
@@ -251,7 +257,45 @@ impl ImageValues {
 
     /// `rows` rows that a later [`Self::fill`] provides.
     pub(crate) fn pending(rows: usize) -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self { rows, values: std::sync::OnceLock::new() })
+        std::sync::Arc::new(Self {
+            rows,
+            values: std::sync::OnceLock::new(),
+            job: std::sync::Mutex::new(None),
+        })
+    }
+
+    /// `rows` rows that `job` projects once [`Self::start`] or [`Self::wait`] runs it. An image
+    /// inside a restored prefix is never read, so its projection never runs.
+    pub(crate) fn deferred(rows: usize, job: ProjectionJob) -> std::sync::Arc<Self> {
+        let image = Self::pending(rows);
+        *image.job.lock().unwrap() = Some(job);
+        image
+    }
+
+    /// Run a deferred projection on a vision worker thread, unless it has started already.
+    pub(crate) fn start(self: &std::sync::Arc<Self>) {
+        let Some(job) = self.take_job() else {
+            return;
+        };
+        let image = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("inkling-vision".into())
+            .spawn(move || image.run(job));
+        if let Err(error) = spawned {
+            // The job went down with the closure: record why there are no values.
+            self.fill(Err(smol_str::format_smolstr!("vision worker: {error}")));
+        }
+    }
+
+    fn take_job(&self) -> Option<ProjectionJob> {
+        self.job.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    }
+
+    fn run(&self, job: ProjectionJob) {
+        // Prefill waits on these values: give it an error if the projection panics.
+        let values = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+            .unwrap_or_else(|_| Err("vision worker stopped before projecting the image".into()));
+        self.fill(values);
     }
 
     /// Provide the values, or why there are none. A second call is ignored.
@@ -279,8 +323,12 @@ impl ImageValues {
         matches!(self.values.get(), Some(Err(_)))
     }
 
-    /// The values, waiting for a projection that is still running.
+    /// The values, waiting for a projection that is still running. A deferred projection that
+    /// nothing started (an image in a prefix that was not restored after all) runs here.
     pub(crate) fn wait(&self) -> std::result::Result<&std::sync::Arc<Vec<f32>>, &smol_str::SmolStr> {
+        if let Some(job) = self.take_job() {
+            self.run(job);
+        }
         self.values.wait().as_ref()
     }
 }
@@ -304,6 +352,21 @@ impl ImageRows {
 
     fn rows(&self) -> usize {
         self.values.rows
+    }
+
+    /// Start the projections of the images that have rows at or after `pos`, the first prompt
+    /// position prefill computes; the images before it lie in a restored prefix.
+    #[cfg(feature = "vision")]
+    pub(crate) fn start_from(images: &[Self], pos: usize) {
+        for image in images.iter().filter(|image| image.start + image.rows() > pos) {
+            image.start_projection();
+        }
+    }
+
+    /// Start this image's projection on a worker thread, unless it has started already.
+    #[cfg(feature = "vision")]
+    pub(crate) fn start_projection(&self) {
+        self.values.start();
     }
 
     /// Whether any row of this entry falls in `start..stop`.
@@ -343,6 +406,64 @@ mod media_rows {
         let short = super::ImageValues::pending(2);
         short.fill(Ok(vec![0.0; E]));
         assert!(short.failed() && short.wait().is_err());
+    }
+
+    fn counted_job(
+        runs: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        rows: usize,
+    ) -> super::ProjectionJob {
+        let runs = runs.clone();
+        Box::new(move || {
+            runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(vec![2.0; rows * E])
+        })
+    }
+
+    #[test]
+    fn deferred_projections_run_once_and_only_when_needed() {
+        use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+        let runs = Arc::new(AtomicUsize::new(0));
+        // Never started or read (an image inside a restored prefix): never projected, and
+        // dropping it frees the job (no cycle through the values).
+        let skipped = super::ImageValues::deferred(1, counted_job(&runs, 1));
+        let weak = Arc::downgrade(&skipped);
+        drop(skipped);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        // Read without a start: projected in the reader's thread.
+        let read = super::ImageValues::deferred(2, counted_job(&runs, 2));
+        assert_eq!(read.wait().unwrap()[0], 2.0);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        // Started on a worker, then read, then started again: projected once.
+        let started = super::ImageValues::deferred(2, counted_job(&runs, 2));
+        started.start();
+        assert_eq!(started.wait().unwrap().len(), 2 * E);
+        started.start();
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        // A projection that fails or panics leaves an error, not a reader waiting forever.
+        let wrong = super::ImageValues::deferred(2, counted_job(&runs, 1));
+        wrong.start();
+        assert!(wrong.wait().is_err() && wrong.failed());
+        let panics = super::ImageValues::deferred(1, Box::new(|| panic!("projector bug")));
+        assert!(panics.wait().is_err());
+    }
+
+    #[cfg(feature = "vision")]
+    #[test]
+    fn start_from_starts_only_images_past_the_restored_prefix() {
+        use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+        let runs = Arc::new(AtomicUsize::new(0));
+        let images: Vec<ImageRows> = [(10, 4), (20, 4), (30, 4)]
+            .into_iter()
+            .map(|(start, rows)| ImageRows::new(start, super::ImageValues::deferred(rows, counted_job(&runs, rows))))
+            .collect();
+        // Restored up to 22: the first image is inside the prefix, the second straddles it.
+        ImageRows::start_from(&images, 22);
+        for image in &images[1..] {
+            image.values.wait().unwrap();
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert!(images[0].values.job.lock().unwrap().is_some());
     }
 
     #[test]
