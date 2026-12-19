@@ -183,6 +183,12 @@ pub struct ConcurrencyOptions {
     pub answer_budget: usize,
     /// Prepend a short wrap-up sentence before switching out of thinking when `--answer-forcing` fires. Off by default.
     pub answer_forcing_cue: bool,
+    /// For requests with tools, keep agent runs going (off by default): a runaway stop in the
+    /// visible text opens a tool call instead of ending the reply, and a tool call whose JSON
+    /// can't be parsed, or that was cut off at the token limit, goes back to the client as a call
+    /// carrying the error, so the client reports it to the model instead of ending its run on a
+    /// text or `max_tokens` reply.
+    pub tool_recovery: bool,
 }
 
 impl Default for ConcurrencyOptions {
@@ -201,6 +207,7 @@ impl Default for ConcurrencyOptions {
             answer_forcing: false,
             answer_budget: 1024,
             answer_forcing_cue: false,
+            tool_recovery: false,
         }
     }
 }

@@ -89,7 +89,8 @@ impl Waiting {
             completion,
             queued_at,
             access: request.prefix_access,
-            decoder: tool_codec::Decoder::owned(request.tools, opts.concurrency.strict_tool_json),
+            decoder: tool_codec::Decoder::owned(request.tools, opts.concurrency.strict_tool_json)
+                .with_call_recovery(opts.concurrency.tool_recovery),
             tokens,
             images,
             bounds,
@@ -148,6 +149,7 @@ impl Waiting {
             answer_forcing: opts.concurrency.answer_forcing,
             answer_budget: opts.concurrency.answer_budget,
             answer_forcing_cue: opts.concurrency.answer_forcing_cue,
+            tool_recovery: opts.concurrency.tool_recovery,
             forcer: None,
             effective_max,
             #[cfg(feature = "cartridge")]
@@ -199,6 +201,7 @@ struct Active {
     answer_forcing: bool,
     answer_budget: usize,
     answer_forcing_cue: bool,
+    tool_recovery: bool,
     forcer: Option<runaway::AnswerForcer>,
     effective_max: usize,
     #[cfg(feature = "cartridge")]
@@ -437,8 +440,10 @@ impl Active {
                             text: protocol.text,
                             thinking: protocol.thinking,
                             eos: tk.eos,
+                            invoke: protocol.invoke,
                         },
                     )
+                    .with_tool_recovery(self.tool_recovery)
                 });
                 let mut runaway = self.runaway.as_mut();
                 let effective_max = self.effective_max;
@@ -526,6 +531,13 @@ impl Active {
                                             force_reason = Some("stop");
                                             return Ok(true);
                                         }
+                                        if forcer.can_open_call(
+                                            decoder.section() == tool_codec::Section::Text,
+                                            decoder.has_calls(),
+                                        ) {
+                                            force_reason = Some("call");
+                                            return Ok(true);
+                                        }
                                         // Ends the turn like max_tokens: the client gets a capped reply.
                                         return Ok(false);
                                     }
@@ -556,13 +568,24 @@ impl Active {
                             }
                             if let Some(reason) = force_reason {
                                 let gen = session.stats.gen_tokens;
-                                if let Some(plan) = forcer.trigger(
-                                    gen,
-                                    session.pos,
-                                    session.engine.position_limit(),
-                                    *max_tokens,
-                                    session.pending,
-                                ) {
+                                let plan = if reason == "call" {
+                                    forcer.open_call(
+                                        gen,
+                                        session.pos,
+                                        session.engine.position_limit(),
+                                        *max_tokens,
+                                        session.pending,
+                                    )
+                                } else {
+                                    forcer.trigger(
+                                        gen,
+                                        session.pos,
+                                        session.engine.position_limit(),
+                                        *max_tokens,
+                                        session.pending,
+                                    )
+                                };
+                                if let Some(plan) = plan {
                                     if let Some(next) = plan.next_pending {
                                         session.pending = Some(next);
                                         session
@@ -571,7 +594,7 @@ impl Active {
                                             .map_err(quantum::internal)?;
                                     }
                                     forced_info = Some((reason, gen, plan.budget, plan.new_max));
-                                } else if reason == "stop" && session.pending != Some(tk.eos) {
+                                } else if reason != "cap" && session.pending != Some(tk.eos) {
                                     done = true;
                                 }
                             }
@@ -595,7 +618,10 @@ impl Active {
                         hit.rule, self.live.stats.gen_tokens, self.live.pos, hit.chars, hit.words, hit.detail);
                 }
                 if let Some((reason, gen, budget, new_max)) = forced_info {
-                    self.runaway = None;
+                    // With --tool-recovery a forced answer is watched by a fresh detector.
+                    let keep = reason != "call"
+                        && self.forcer.as_ref().is_some_and(runaway::AnswerForcer::keeps_detector);
+                    self.runaway = if keep { self.runaway_stop.map(runaway::LazyDetector::new) } else { None };
                     self.effective_max = new_max;
                     eprintln!("\n[runaway] event=answer_forced request={req_id} reason={reason} gen={gen} budget={budget}");
                 }

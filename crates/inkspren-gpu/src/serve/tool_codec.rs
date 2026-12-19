@@ -129,6 +129,7 @@ pub(super) struct Decoder<'a> {
     thinking: ThinkingStream,
     calls: Vec<Call>,
     strict: bool,
+    recover_calls: bool,
 }
 
 impl<'a> Decoder<'a> {
@@ -148,7 +149,15 @@ impl<'a> Decoder<'a> {
             thinking: ThinkingStream::default(),
             calls: Vec::new(),
             strict,
+            recover_calls: false,
         }
+    }
+
+    /// `--tool-recovery`: a call that can't be parsed goes back as a call (see `error_call`)
+    /// instead of as text. Only when not strict.
+    pub(super) fn with_call_recovery(mut self, on: bool) -> Self {
+        self.recover_calls = on;
+        self
     }
 
     pub(super) fn section(&self) -> Section {
@@ -204,6 +213,15 @@ impl<'a> Decoder<'a> {
                 }
                 match self.parse_call(&header, &json) {
                     Ok(call) => self.calls.push(call),
+                    Err(err) if !self.strict && self.recover_calls && error_call(&header, &json, &err).is_some() => {
+                        let call = error_call(&header, &json, &err).expect("checked above");
+                        eprintln!(
+                            "[tool-codec] returning unparseable tool call as a `{}` call with an error ({} bytes; pass --strict-tool-json to fail): {err:?}",
+                            call.name,
+                            json.len()
+                        );
+                        self.calls.push(call);
+                    }
                     Err(err) if !self.strict => {
                         eprintln!(
                             "[tool-codec] recovering unparseable tool call as text ({} bytes; pass --strict-tool-json to fail): {err:?}",
@@ -319,6 +337,32 @@ impl<'a> Decoder<'a> {
         Ok(Call { name, input })
     }
 
+    /// `--tool-recovery`: when the reply hit its token limit inside a call, close that call as
+    /// a call to the same tool with an error (see `cut_call`), so the reply can end as a tool
+    /// call instead of `max_tokens` (which drops every call and, in Pi, ends the run after one
+    /// compact-and-retry). Calls closed before it stay. Returns whether it did; the caller then
+    /// finishes the reply as not capped. Seen in Terminal-Bench: the model carried a loop into
+    /// the call the runaway stop opened and wrote it until the answer budget ran out.
+    pub(super) fn recover_cut_call(&mut self) -> bool {
+        if self.strict || !self.recover_calls {
+            return false;
+        }
+        let Frame::Call { header, json } = &self.frame else {
+            return false;
+        };
+        let Some(call) = cut_call(header, json) else {
+            return false;
+        };
+        eprintln!(
+            "[tool-codec] returning a tool call cut off at the token limit as a `{}` call with an error ({} bytes)",
+            call.name,
+            json.len()
+        );
+        self.calls.push(call);
+        self.frame = Frame::Between;
+        true
+    }
+
     pub(super) fn finish(
         mut self,
         capped: bool,
@@ -344,6 +388,87 @@ impl<'a> Decoder<'a> {
 
 fn invalid_call(reason: &str) -> Failure {
     Failure::Internal(format!("invalid Inkling tool framing: {reason}"))
+}
+
+/// `--tool-recovery`: a call the decoder can't use, returned as a call to the same tool whose
+/// arguments carry the reason and the model's raw text. An agent then reports it to the model
+/// as a failed call (Pi: "Validation failed for tool ...", with the arguments) and the model
+/// can send it again; as text, the reply would end the agent's run. Needs the tool's name,
+/// from the header or the start of the JSON; `None` without one.
+fn error_call(header: &[u8], json: &[u8], err: &Failure) -> Option<Call> {
+    let name = call_name(header, json)?;
+    let reason = match serde_json::from_slice::<Value>(json) {
+        Err(error) => format!("not valid JSON: {error}"),
+        Ok(_) => match err {
+            Failure::Internal(message) => message
+                .trim_start_matches("invalid Inkling tool framing: ")
+                .to_string(),
+            _ => "unusable arguments".to_string(),
+        },
+    };
+    Some(error_input(
+        name,
+        format!(
+            "This tool call could not be read ({reason}), so nothing was run. Send the call again with valid JSON arguments."
+        ),
+        String::from_utf8_lossy(json).into_owned(),
+    ))
+}
+
+/// Characters of a cut-off call kept in its error call: enough to show which call it was,
+/// without putting the whole runaway back into the agent's context.
+const CUT_CALL_TEXT_CHARS: usize = 1000;
+
+/// `--tool-recovery`: a call cut off at the token limit, as a call to the same tool with the
+/// reason and the start of the model's text. `None` without a name, as for `error_call`.
+fn cut_call(header: &[u8], json: &[u8]) -> Option<Call> {
+    let name = call_name(header, json)?;
+    let raw = String::from_utf8_lossy(json);
+    let total = raw.chars().count();
+    let mut text: String = raw.chars().take(CUT_CALL_TEXT_CHARS).collect();
+    if total > CUT_CALL_TEXT_CHARS {
+        text.push_str(&format!(" [... {} more characters not shown]", total - CUT_CALL_TEXT_CHARS));
+    }
+    Some(error_input(
+        name,
+        format!(
+            "This tool call was cut off after {total} characters, at the reply's token limit, so nothing was run. Send a shorter call; write a long file in several parts."
+        ),
+        text,
+    ))
+}
+
+/// The tool's name for an error call: the call header, or the start of the JSON.
+fn call_name(header: &[u8], json: &[u8]) -> Option<String> {
+    let name = if header.is_empty() {
+        leading_name(json)?
+    } else {
+        String::from_utf8(header.to_vec()).ok()?
+    };
+    (!name.is_empty() && name.len() <= 128 && !name.contains(char::is_whitespace)).then_some(name)
+}
+
+fn error_input(name: String, error: String, text: String) -> Call {
+    let mut input = serde_json::Map::new();
+    input.insert("error".into(), Value::String(error));
+    input.insert("text".into(), Value::String(text));
+    Call { name, input: Value::Object(input) }
+}
+
+/// The name at the start of a call's JSON, `{"name":"bash",...`, read without parsing the rest.
+fn leading_name(json: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(json);
+    let rest = text
+        .trim_start()
+        .strip_prefix('{')?
+        .trim_start()
+        .strip_prefix("\"name\"")?
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start()
+        .strip_prefix('"')?;
+    let end = rest.find(['"', '\\'])?;
+    (rest.as_bytes()[end] == b'"').then(|| rest[..end].to_string())
 }
 
 /// Lenient fallback repair for common LLM JSON-in-tool-call slips:
@@ -471,7 +596,9 @@ mod tests {
                 )?),
             }
         }
-        decoder.finish(true, emit)
+        // As `Protocol::reply`: a call cut off at the cap may be recovered (`--tool-recovery`).
+        let capped = !decoder.recover_cut_call();
+        decoder.finish(capped, emit)
     }
 
     fn generated_with_thinking(
@@ -811,6 +938,130 @@ mod tests {
         assert!(calls.is_empty());
         assert_eq!(text, std::str::from_utf8(unclosed).unwrap());
         assert_eq!(streamed, text);
+    }
+
+    #[test]
+    fn tool_recovery_returns_unparseable_tool_json_as_a_call_with_the_error() {
+        let tools = ["bash", "read"].map(|name| Tool {
+            name: name.into(),
+            description: String::new(),
+            input_schema: json!({}),
+        });
+        // The baseline's semver miss: the closing quote escaped one level too many.
+        let unclosed = br#"{"name":"bash","args":{"command":"sed -n '40,50p' semver.py\"}}"#;
+        let mut streamed = String::new();
+        let mut thinking = String::new();
+        let (text, calls) = generated_with_decoder(
+            Decoder::new(&tools, false).with_call_recovery(true),
+            &[Id(MODEL), Id(TEXT), Bytes(b"Fixing it."), Id(END), Id(MODEL), Id(INVOKE), Bytes(unclosed), Id(END), Id(EOS)],
+            &mut streamed,
+            &mut thinking,
+        )
+        .expect("an unparseable call should come back as a call");
+        assert_eq!(text, "Fixing it.");
+        assert_eq!(streamed, text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "bash");
+        assert_eq!(calls[0].input["text"], std::str::from_utf8(unclosed).unwrap());
+        let error = calls[0].input["error"].as_str().unwrap();
+        assert!(error.starts_with("This tool call could not be read (not valid JSON: "), "{error}");
+        assert!(calls[0].input.get("command").is_none());
+
+        // Valid JSON with the wrong shape: the decoder's reason. The header names the tool.
+        let mut sink = (String::new(), String::new());
+        let (_, calls) = generated_with_decoder(
+            Decoder::new(&tools, false).with_call_recovery(true),
+            &[Id(MODEL), Bytes(b"read"), Id(INVOKE), Bytes(br#"{"name":"read","arguments":{"path":"a"}}"#), Id(END), Id(EOS)],
+            &mut sink.0,
+            &mut sink.1,
+        )
+        .unwrap();
+        assert_eq!(calls[0].name, "read");
+        assert!(calls[0].input["error"].as_str().unwrap().contains("expected a name and an args object"));
+
+        // No name anywhere: text, as without recovery.
+        let mut sink = (String::new(), String::new());
+        let (text, calls) = generated_with_decoder(
+            Decoder::new(&tools, false).with_call_recovery(true),
+            &[Id(INVOKE), Bytes(br#"{"args":{"command":"ls"#), Id(END), Id(EOS)],
+            &mut sink.0,
+            &mut sink.1,
+        )
+        .unwrap();
+        assert!(calls.is_empty());
+        assert_eq!(text, r#"{"args":{"command":"ls"#);
+
+        // Strict mode still fails the request.
+        let mut sink = (String::new(), String::new());
+        let strict = generated_with_decoder(
+            Decoder::new(&tools, true).with_call_recovery(true),
+            &[Id(INVOKE), Bytes(unclosed), Id(END), Id(EOS)],
+            &mut sink.0,
+            &mut sink.1,
+        );
+        assert!(matches!(strict, Err(Failure::Internal(_))));
+
+        assert_eq!(leading_name(br#" { "name" : "write", "args": "#).as_deref(), Some("write"));
+        assert_eq!(leading_name(br#"{"name":"wr\"ite"}"#), None);
+        assert_eq!(leading_name(br#"{"args":{},"name":"x"}"#), None);
+    }
+
+    #[test]
+    fn tool_recovery_returns_a_call_cut_off_at_the_cap_as_a_call_with_the_error() {
+        let tools = ["bash"].map(|name| Tool {
+            name: name.into(),
+            description: String::new(),
+            input_schema: json!({}),
+        });
+        // circuit-fibsqrt (Terminal-Bench, Q28b): a heredoc that kept going until the budget ran out.
+        let long = format!(
+            r#"{{"name":"bash","args":{{"command":"cat > plan.txt << 'EOF'\n{}"#,
+            "Let me reconsider the ordering once more.\n".repeat(60)
+        );
+        let mut sink = (String::new(), String::new());
+        let (text, calls) = generated_with_decoder(
+            Decoder::new(&tools, false).with_call_recovery(true),
+            &[Id(MODEL), Id(TEXT), Bytes(b"Writing the plan."), Id(END), Id(MODEL), Id(INVOKE), Bytes(long.as_bytes())],
+            &mut sink.0,
+            &mut sink.1,
+        )
+        .expect("a cut-off call should come back as a call");
+        assert_eq!(text, "Writing the plan.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "bash");
+        let error = calls[0].input["error"].as_str().unwrap();
+        assert!(error.starts_with(&format!("This tool call was cut off after {} characters", long.len())), "{error}");
+        let shown = calls[0].input["text"].as_str().unwrap();
+        assert!(shown.starts_with(&long[..CUT_CALL_TEXT_CHARS]));
+        assert!(shown.ends_with(&format!("[... {} more characters not shown]", long.len() - CUT_CALL_TEXT_CHARS)));
+
+        // A call closed before the cut one stays; a short cut call is shown whole.
+        let mut sink = (String::new(), String::new());
+        let (_, calls) = generated_with_decoder(
+            Decoder::new(&tools, false).with_call_recovery(true),
+            &[
+                Id(MODEL), Id(INVOKE), Bytes(br#"{"name":"bash","args":{"command":"ls"}}"#), Id(END),
+                Id(MODEL), Bytes(b"bash"), Id(INVOKE), Bytes(br#"{"args":{"command":"echo"#),
+            ],
+            &mut sink.0,
+            &mut sink.1,
+        )
+        .unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].input, json!({"command": "ls"}));
+        assert_eq!(calls[1].name, "bash");
+        assert_eq!(calls[1].input["text"], r#"{"args":{"command":"echo"#);
+
+        // Without recovery, in strict mode, or without a name: dropped, as before.
+        for (decoder, events) in [
+            (Decoder::new(&tools, false), &[Id(INVOKE), Bytes(long.as_bytes())][..]),
+            (Decoder::new(&tools, true).with_call_recovery(true), &[Id(INVOKE), Bytes(long.as_bytes())][..]),
+            (Decoder::new(&tools, false).with_call_recovery(true), &[Id(INVOKE), Bytes(br#"{"args":{"command":"ls"#)][..]),
+        ] {
+            let mut sink = (String::new(), String::new());
+            let (_, calls) = generated_with_decoder(decoder, events, &mut sink.0, &mut sink.1).unwrap();
+            assert!(calls.is_empty());
+        }
     }
 
     #[test]

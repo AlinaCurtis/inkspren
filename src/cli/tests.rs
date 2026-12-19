@@ -358,6 +358,8 @@ fn runaway_stop_and_answer_forcing_flags_parse_and_validate() {
     assert!(forced.concurrency.answer_forcing);
     assert_eq!(forced.concurrency.answer_budget, 512);
     assert!(forced.concurrency.answer_forcing_cue);
+    assert!(!forced.concurrency.tool_recovery);
+    assert!(options(&["serve", "--tool-recovery"]).1.concurrency.tool_recovery);
 
     let parsed = layers(
         &["serve"],
@@ -366,6 +368,7 @@ fn runaway_stop_and_answer_forcing_flags_parse_and_validate() {
             ("INKSPREN__ANSWER_FORCING", "true"),
             ("INKSPREN__ANSWER_BUDGET", "256"),
             ("INKSPREN__ANSWER_FORCING_CUE", "true"),
+            ("INKSPREN__TOOL_RECOVERY", "true"),
         ],
         None,
     );
@@ -375,6 +378,7 @@ fn runaway_stop_and_answer_forcing_flags_parse_and_validate() {
     assert!(env_opts.concurrency.answer_forcing);
     assert_eq!(env_opts.concurrency.answer_budget, 256);
     assert!(env_opts.concurrency.answer_forcing_cue);
+    assert!(env_opts.concurrency.tool_recovery);
 
     assert_eq!(
         usage_error(&["run", "--runaway-stop", "v3"]),

@@ -1109,6 +1109,8 @@ pub(crate) struct ProtocolTokens {
     pub text: u32,
     pub thinking: u32,
     pub eos: u32,
+    /// `<|content_invoke_tool_json|>`: opens a tool call's JSON (used by `--tool-recovery`).
+    pub invoke: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1131,6 +1133,8 @@ pub(crate) struct AnswerForcer {
     ban_thinking_pending: bool,
     think_cap: Option<usize>,
     protocol: ProtocolTokens,
+    tool_recovery: bool,
+    call_opened: bool,
 }
 
 impl AnswerForcer {
@@ -1156,7 +1160,67 @@ impl AnswerForcer {
             ban_thinking_pending: false,
             think_cap,
             protocol,
+            tool_recovery: false,
+            call_opened: false,
         }
+    }
+
+    /// `--tool-recovery`: with tools declared, a runaway stop in the visible text opens a tool
+    /// call (`open_call`) instead of ending the reply, also in the answer that forcing started
+    /// (`keeps_detector`). Works without `--answer-forcing`.
+    pub(crate) fn with_tool_recovery(mut self, on: bool) -> Self {
+        self.tool_recovery = on;
+        self
+    }
+
+    pub(crate) fn can_open_call(&self, section_is_text: bool, has_calls: bool) -> bool {
+        self.tool_recovery && self.has_tools && !self.call_opened && section_is_text && !has_calls
+    }
+
+    /// After forcing out of thinking: watch the answer with a fresh detector, so a loop in it
+    /// can still open a call. Otherwise the detector stops for the rest of the turn.
+    pub(crate) fn keeps_detector(&self) -> bool {
+        self.tool_recovery && self.has_tools && !self.call_opened
+    }
+
+    /// Closes the text and opens a tool call: `<|end_message|><|message_model|><|content_invoke_tool_json|>`,
+    /// so the model's next tokens are a call's JSON. An agent ends its run on a reply without a
+    /// call, and treats a `max_tokens` reply as an overflow (Pi compacts, retries once, then stops).
+    /// The call gets the answer budget. `None` when the model is ending the turn anyway or there
+    /// is no room; the caller then ends the reply as before.
+    pub(crate) fn open_call(
+        &mut self,
+        gen_tokens: usize,
+        pos: usize,
+        pos_limit: usize,
+        max_tokens: usize,
+        pending: Option<u32>,
+    ) -> Option<ForcedPlan> {
+        if self.call_opened || pending == Some(self.protocol.eos) {
+            return None;
+        }
+        let p = self.protocol;
+        // The model already ends the text or opens the call itself: keep its token.
+        let keep = pending == Some(p.end_message) || pending == Some(p.invoke);
+        let queue: &[u32] = if pending == Some(p.invoke) {
+            &[]
+        } else if pending == Some(p.end_message) {
+            &[p.model, p.invoke]
+        } else {
+            &[p.end_message, p.model, p.invoke]
+        };
+        let total_transition = queue.len() + usize::from(keep);
+        if pos + total_transition >= pos_limit || gen_tokens + total_transition >= max_tokens {
+            return None;
+        }
+        self.queue.extend(queue.iter().copied());
+        self.forced = true;
+        self.call_opened = true;
+        self.ban_thinking_pending = false;
+        let next_pending = if keep { None } else { self.queue.pop_front() };
+        let new_max = (gen_tokens + total_transition + self.budget).min(max_tokens);
+        let budget = new_max.saturating_sub(gen_tokens + total_transition);
+        Some(ForcedPlan { next_pending, new_max, budget })
     }
 
     pub(crate) fn can_trigger(&self, section_is_thinking: bool, has_calls: bool) -> bool {
@@ -1500,7 +1564,7 @@ mod tests {
 
     #[test]
     fn answer_forcer_state_machine_handles_tools_cues_and_pending_edges() {
-        let p = ProtocolTokens { end_message: 10, model: 11, text: 12, thinking: 13, eos: 14 };
+        let p = ProtocolTokens { end_message: 10, model: 11, text: 12, thinking: 13, eos: 14, invoke: 15 };
 
         // Normal no-tools transition: queues [end_message, model, text], pops end_message immediately.
         let mut f = AnswerForcer::new(true, 512, false, 2048, vec![], p);
@@ -1547,6 +1611,77 @@ mod tests {
         assert_eq!(plan.next_pending, None);
         assert_eq!(plan.new_max, 613);
         assert_eq!(plan.budget, 512);
+    }
+
+    #[test]
+    fn tool_recovery_opens_a_call_after_a_stop_in_text() {
+        let p = ProtocolTokens { end_message: 10, model: 11, text: 12, thinking: 13, eos: 14, invoke: 15 };
+
+        // Off, no tools, in thinking or after a call: no call is opened.
+        let f = AnswerForcer::new(true, 512, true, 32768, vec![], p);
+        assert!(!f.can_open_call(true, false));
+        let f = AnswerForcer::new(true, 512, false, 32768, vec![], p).with_tool_recovery(true);
+        assert!(!f.can_open_call(true, false));
+        let f = AnswerForcer::new(true, 512, true, 32768, vec![], p).with_tool_recovery(true);
+        assert!(f.can_open_call(true, false));
+        assert!(!f.can_open_call(false, false));
+        assert!(!f.can_open_call(true, true));
+
+        // Mid-text: [end_message, model, invoke], no thinking ban, the answer budget after the transition.
+        let mut f = AnswerForcer::new(false, 8192, true, 32768, vec![], p).with_tool_recovery(true);
+        assert!(f.can_open_call(true, false));
+        let plan = f.open_call(5000, 60_000, 1 << 20, 32768, Some(99)).unwrap();
+        assert_eq!(plan.next_pending, Some(p.end_message));
+        assert_eq!(plan.new_max, 5000 + 3 + 8192);
+        assert_eq!(plan.budget, 8192);
+        assert_eq!(f.take_next_ban(), None);
+        assert_eq!(f.pop_pending(), Some(p.model));
+        assert_eq!(f.pop_pending(), Some(p.invoke));
+        assert_eq!(f.pop_pending(), None);
+        assert_eq!(f.take_next_ban(), None);
+        assert!(!f.can_open_call(true, false));
+        assert!(!f.keeps_detector());
+        assert_eq!(f.open_call(6000, 60_000, 1 << 20, 32768, Some(99)), None);
+
+        // Forced out of thinking first: the answer is still watched, and a loop in it opens a call.
+        let mut f = AnswerForcer::new(true, 1024, true, 32768, vec![], p).with_tool_recovery(true);
+        assert!(f.trigger(9000, 60_000, 1 << 20, 32768, Some(99)).is_some());
+        assert!(f.keeps_detector());
+        assert!(f.can_open_call(true, false));
+        assert!(!f.can_trigger(true, false));
+        assert_eq!(f.pop_pending(), Some(p.model));
+        assert_eq!(f.take_next_ban(), Some(p.thinking));
+        let plan = f.open_call(9500, 60_000, 1 << 20, 32768, Some(99)).unwrap();
+        assert_eq!((plan.next_pending, plan.budget), (Some(p.end_message), 1024));
+        assert!(!f.keeps_detector());
+        // Without recovery the detector stops after forcing, as before.
+        let mut f = AnswerForcer::new(true, 1024, true, 32768, vec![], p);
+        assert!(f.trigger(9000, 60_000, 1 << 20, 32768, Some(99)).is_some());
+        assert!(!f.keeps_detector());
+
+        // The model is ending the text itself: keep its end_message, then [model, invoke].
+        let mut f = AnswerForcer::new(true, 512, true, 32768, vec![], p).with_tool_recovery(true);
+        let plan = f.open_call(5000, 60_000, 1 << 20, 32768, Some(p.end_message)).unwrap();
+        assert_eq!(plan.next_pending, None);
+        assert_eq!((plan.new_max, plan.budget), (5000 + 3 + 512, 512));
+        assert_eq!(f.pop_pending(), Some(p.model));
+        assert_eq!(f.pop_pending(), Some(p.invoke));
+        assert_eq!(f.pop_pending(), None);
+
+        // It is opening a call already: nothing to inject, only the budget.
+        let mut f = AnswerForcer::new(true, 512, true, 32768, vec![], p).with_tool_recovery(true);
+        let plan = f.open_call(5000, 60_000, 1 << 20, 32768, Some(p.invoke)).unwrap();
+        assert_eq!((plan.next_pending, plan.new_max), (None, 5000 + 1 + 512));
+        assert_eq!(f.pop_pending(), None);
+
+        // Ending the turn anyway, or no room: the caller ends the reply as before.
+        let mut f = AnswerForcer::new(true, 512, true, 32768, vec![], p).with_tool_recovery(true);
+        assert_eq!(f.open_call(5000, 60_000, 1 << 20, 32768, Some(p.eos)), None);
+        assert_eq!(f.open_call(32766, 60_000, 1 << 20, 32768, Some(99)), None);
+        assert_eq!(f.open_call(5000, 60_000, 60_002, 32768, Some(99)), None);
+        // Near max_tokens the budget shrinks to what is left.
+        let plan = f.open_call(32500, 60_000, 1 << 20, 32768, Some(99)).unwrap();
+        assert_eq!((plan.new_max, plan.budget), (32768, 265));
     }
 
     #[test]

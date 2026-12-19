@@ -451,6 +451,12 @@ pub(crate) struct Settings {
     /// Prepend a short wrap-up sentence before switching out of thinking when `--answer-forcing` fires (Linux serve).
     #[facet(default)]
     pub(crate) answer_forcing_cue: bool,
+    /// For requests with tools (Linux serve): a runaway stop in the visible text opens a tool call
+    /// instead of ending the reply, and a tool call that is unparseable or cut off at the token
+    /// limit goes back as a call with the error, so an agent such as Pi reports it to the model
+    /// instead of ending the run.
+    #[facet(default)]
+    pub(crate) tool_recovery: bool,
     /// Closed-loop loop-break strength: 0=off, 1=L17 sensor only, 2=default (+CycleEscape-512->TOP16), 3=opt-in (+2nd-trigger cycle-token ban).
     #[facet(default = 2)]
     pub(crate) loop_break: u8,
@@ -649,7 +655,7 @@ pub(crate) const SETTING_FIELDS: &[&str] = &[
     "parking_device_after", "parking_disk", "parking_disk_mib", "parking_disk_after", "parking_store",
     "parking_store_mib", "parking_store_after", "parking_min_free_mib", "active_requests",
     "active_kv_mib", "active_device_kv_mib", "admitted_requests", "output_buffer_kib",
-    "serve_progress_secs", "serve_log_tokens", "serve_trace", "strict_tool_json", "runaway_stop", "answer_forcing", "answer_budget", "answer_forcing_cue", "loop_break", "patches",
+    "serve_progress_secs", "serve_log_tokens", "serve_trace", "strict_tool_json", "runaway_stop", "answer_forcing", "answer_budget", "answer_forcing_cue", "tool_recovery", "loop_break", "patches",
     "tool_prefix_files", "cartridge_dirs", "cartridge_min_tokens", "cartridge_warm_tail",
 ];
 
@@ -715,7 +721,7 @@ pub(crate) fn ignored(setting: &str, backend: Backend, command: &str) -> Option<
             | "parking_disk_mib" | "parking_disk_after" | "parking_store" | "parking_store_mib"
             | "parking_store_after" | "parking_min_free_mib" | "active_requests" | "active_kv_mib"
             | "active_device_kv_mib" | "admitted_requests" | "output_buffer_kib"
-            | "serve_progress_secs" | "serve_log_tokens" | "serve_trace" | "strict_tool_json" | "runaway_stop" | "answer_forcing" | "answer_budget" | "answer_forcing_cue" | "tool_prefix_files"
+            | "serve_progress_secs" | "serve_log_tokens" | "serve_trace" | "strict_tool_json" | "runaway_stop" | "answer_forcing" | "answer_budget" | "answer_forcing_cue" | "tool_recovery" | "tool_prefix_files"
             | "cartridge_dirs" | "cartridge_min_tokens" | "cartridge_warm_tail", "serve") => Some(Fallback::WebuiNoScheduler),
         (Backend::Metal, "tick_script", "multistream") => Some(Fallback::PromptDrivenTicks),
         (Backend::Metal, "layout" | "scheduling", "multistream") => Some(Fallback::AdapterLayout),

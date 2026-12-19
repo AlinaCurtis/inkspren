@@ -321,12 +321,13 @@ impl Protocol {
 
     fn reply(
         &self,
-        decoder: tool_codec::Decoder<'_>,
+        mut decoder: tool_codec::Decoder<'_>,
         stats: Stats,
         pending: Option<u32>,
         emit: impl FnMut(tool_codec::EmitKind, &str) -> bool,
     ) -> std::result::Result<Reply, Failure> {
-        let capped = pending != Some(self.eos);
+        // `--tool-recovery`: a call cut off at the cap goes back as a call, not `max_tokens`.
+        let capped = pending != Some(self.eos) && !decoder.recover_cut_call();
         let (text, calls) = decoder.finish(capped, emit)?;
         Ok(Reply {
             text,
@@ -706,7 +707,8 @@ impl<'a> Serial<'a> {
                 return Err(Failure::Cancelled);
             };
             let mut decoder =
-                tool_codec::Decoder::new(&request.tools, self.options.concurrency.strict_tool_json);
+                tool_codec::Decoder::new(&request.tools, self.options.concurrency.strict_tool_json)
+                    .with_call_recovery(self.options.concurrency.tool_recovery);
             let mut status = Ok(());
             let user_turns = user_turn_count(&request.messages);
             let mut detector = runaway_version(self.options.concurrency.runaway_stop).map(|version| {
@@ -736,8 +738,10 @@ impl<'a> Serial<'a> {
                     text: self.protocol.text,
                     thinking: self.protocol.thinking,
                     eos: self.tk.eos,
+                    invoke: self.protocol.invoke,
                 },
-            );
+            )
+            .with_tool_recovery(self.options.concurrency.tool_recovery);
             let mut stopped = None;
             if request.max_tokens > 0 && session.pos < session.engine.position_limit() {
                 session.pending = Some(first);
@@ -807,6 +811,13 @@ impl<'a> Serial<'a> {
                                             force_reason = Some("stop");
                                             return true;
                                         }
+                                        if forcer.can_open_call(
+                                            decoder.section() == tool_codec::Section::Text,
+                                            decoder.has_calls(),
+                                        ) {
+                                            force_reason = Some("call");
+                                            return true;
+                                        }
                                         return false;
                                     }
                                 }
@@ -848,13 +859,24 @@ impl<'a> Serial<'a> {
                         }
                         if let Some(reason) = force_reason {
                             let gen = session.stats.gen_tokens;
-                            if let Some(plan) = forcer.trigger(
-                                gen,
-                                session.pos,
-                                session.engine.position_limit(),
-                                request.max_tokens,
-                                session.pending,
-                            ) {
+                            let plan = if reason == "call" {
+                                forcer.open_call(
+                                    gen,
+                                    session.pos,
+                                    session.engine.position_limit(),
+                                    request.max_tokens,
+                                    session.pending,
+                                )
+                            } else {
+                                forcer.trigger(
+                                    gen,
+                                    session.pos,
+                                    session.engine.position_limit(),
+                                    request.max_tokens,
+                                    session.pending,
+                                )
+                            };
+                            if let Some(plan) = plan {
                                 if let Some(next) = plan.next_pending {
                                     session.pending = Some(next);
                                     session
@@ -862,7 +884,13 @@ impl<'a> Serial<'a> {
                                         .set_tokens(session.pos, &[next])
                                         .map_err(internal)?;
                                 }
-                                detector = None;
+                                // With --tool-recovery a forced answer is watched by a fresh detector.
+                                detector = if reason != "call" && forcer.keeps_detector() {
+                                    runaway_version(self.options.concurrency.runaway_stop)
+                                        .map(runaway::LazyDetector::new)
+                                } else {
+                                    None
+                                };
                                 effective_max = plan.new_max;
                                 if let Some(hit) = stopped.take() {
                                     eprintln!(
@@ -874,7 +902,7 @@ impl<'a> Serial<'a> {
                                     "[runaway] event=answer_forced request={request_id} reason={reason} gen={gen} budget={}",
                                     plan.budget
                                 );
-                            } else if reason == "stop" && session.pending != Some(self.tk.eos) {
+                            } else if reason != "cap" && session.pending != Some(self.tk.eos) {
                                 break;
                             }
                         }
