@@ -1,3 +1,41 @@
+# inkspren for CUDA: Inkling 2 Mini on an 8 GB RTX 2080
+
+This is a fork of [orual/inkspren](https://github.com/orual/inkspren) that makes its CUDA backend fast on
+an NVIDIA card that can't hold the model. It runs Thinking Machines' Inkling 2 Mini (26B parameters, 2-bit
+Unsloth IQ2_XXS, 8.5 GB) on an RTX 2080 with 8 GB of VRAM: **78 tok/s decode on a short prompt, up to
+~1,700 tok/s prefill, and 60 tok/s decode with a 322K-token prompt.** Prompts of 979K tokens run. Upstream
+targets AMD (ROCm) and Apple (Metal); its CUDA path was experimental, for kernel testing.
+
+![Where the model and its memory live, and the levers that made it fast](rtx2080/img/inkling-2080-memory-levers.png)
+
+- **Get started:** [`rtx2080/README.md`](rtx2080/README.md): build, run, the settings that matter on a
+  small card, and the tools to measure and check a change.
+- **What changed and what it gained:** [`rtx2080/docs/PERFORMANCE.md`](rtx2080/docs/PERFORMANCE.md), with
+  a lab note per lever in [`rtx2080/docs/notes/`](rtx2080/docs/notes/README.md).
+- **Benchmarks:** on the same subsets as upstream's 3-bit model, this 2-bit setup ties it on Terminal-Bench
+  2.1 and SWE-bench Verified, is close on LongBench v2, a few points lower on AIME, and half as good on HLE
+  (picture below).
+
+**Changes from upstream** (GPL-3.0 notice): modified from upstream's `0c3db63` (2026-12-02) through
+2026-12-19 by the fork's author, mostly with AI coding agents (Claude Code and Antigravity).
+`git log 0c3db63..` lists every change. In short:
+- the experts of layers 18–23 in pinned RAM, with a 127-slot expert cache in VRAM, bank uploads
+  overlapped with prefill, and expert prefetch in decode;
+- decode and prefill kernels for Turing: codebooks in shared memory, INT8 tensor-core prefill for the
+  dense and expert projections, flash-style sliding-window attention;
+- 4-bit sparse KV on CUDA: pages in pinned RAM, per-head page copies, a GPU-side page cache, a
+  tensor-core far-page fold, a k-means page scorer, and memory guards for prompts near 1M tokens;
+- the server: KV snapshots of earlier turns on disk, a loop stop with answer forcing, and tool-call
+  recovery for agents (`--tool-recovery`);
+- `rtx2080/`: launchers, measuring tools, write-ups and images.
+
+![Benchmark scores beside upstream, the full model and its peers](rtx2080/img/inkling-2080-benchmarks.png)
+
+The rest of this page is upstream's README. Its CUDA notes are out of date for this fork; for CUDA builds
+follow [`rtx2080/README.md`](rtx2080/README.md).
+
+---
+
 # Inkspren
 
 `inkspren` is a native inference engine for Thinking Machines' Inkling 2 Mini, based on Eris's [`erisinky`](https://github.com/Eriskii/erisinky). It reads GGUF model files and runs on Linux (ROCm on `gfx1201`, with experimental CUDA support for kernel testing) or Apple Silicon MacOS (Metal 4).

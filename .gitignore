@@ -14,3 +14,5 @@ __pycache__/
 .lavish/
 benchmarks/harness/.env
 benchmarks/harness/*.env
+# rtx2080 tool output
+/rtx2080/bench/results/
