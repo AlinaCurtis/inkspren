@@ -325,26 +325,7 @@ impl Engine {
     /// (lever 26, `KV_DISK.md`), as text. `INK_KV4_TOP` is not here: it changes only selection.
     pub(crate) fn store_compat(&self) -> Vec<u8> {
         use std::fmt::Write as _;
-        let g = &self.model.g;
-        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
-        ctx.update(&(g.file_len as u64).to_le_bytes());
-        let mut tensors: Vec<_> = g.tensors.values().collect();
-        tensors.sort_by(|a, b| a.name.cmp(&b.name));
-        for t in tensors {
-            ctx.update(t.name.as_bytes());
-            ctx.update(&t.ty.to_le_bytes());
-            for n in &t.ne {
-                ctx.update(&n.to_le_bytes());
-            }
-            ctx.update(&t.file_off.to_le_bytes());
-            ctx.update(&t.nbytes.to_le_bytes());
-        }
-        // The mapped file's first and last 4 MiB: header, metadata and some weights.
-        let edge = (4usize << 20).min(g.map_len / 2);
-        let map = unsafe { std::slice::from_raw_parts(g.map as *const u8, g.map_len) };
-        ctx.update(&map[..edge]);
-        ctx.update(&map[g.map_len - edge..]);
-        let model: String = ctx.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let model = model_fingerprint(&self.model.g);
         let mut out = String::new();
         let _ = writeln!(out, "store_format=1");
         let _ = writeln!(out, "model_sha256={model}");
@@ -579,6 +560,48 @@ impl Engine {
     }
 }
 
+/// Bytes hashed per slice, and slices per tensor, in [`model_fingerprint`].
+const FINGERPRINT_SLICE: usize = 4096;
+const FINGERPRINT_SLICES: usize = 4;
+
+/// Tells model files apart for `store_compat` without reading all of them (hex SHA-256): the
+/// file length, the tensor table, the first and last 4 MiB (header, metadata, some weights)
+/// and four slices spread over every tensor's data. The slices matter for a file edited in
+/// place, such as a merged LoRA: size, table and ends stay as they were. About 10 MB more are
+/// read for Inkling 2 Mini.
+fn model_fingerprint(g: &inkspren_core::gguf::Gguf) -> String {
+    // The file's own bytes: the mapping is longer, and past the last page they can't be read.
+    let map = g.span(0, g.file_len);
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(&(g.file_len as u64).to_le_bytes());
+    let mut tensors: Vec<_> = g.tensors.values().collect();
+    tensors.sort_by(|a, b| a.name.cmp(&b.name));
+    for t in &tensors {
+        ctx.update(t.name.as_bytes());
+        ctx.update(&t.ty.to_le_bytes());
+        for n in &t.ne {
+            ctx.update(&n.to_le_bytes());
+        }
+        ctx.update(&t.file_off.to_le_bytes());
+        ctx.update(&t.nbytes.to_le_bytes());
+    }
+    let edge = (4usize << 20).min(map.len() / 2);
+    ctx.update(&map[..edge]);
+    ctx.update(&map[map.len() - edge..]);
+    for t in &tensors {
+        let data = &map[t.file_off as usize..][..t.nbytes as usize];
+        if data.len() <= FINGERPRINT_SLICE * FINGERPRINT_SLICES {
+            ctx.update(data);
+            continue;
+        }
+        for i in 0..FINGERPRINT_SLICES {
+            let at = (data.len() - FINGERPRINT_SLICE) / (FINGERPRINT_SLICES - 1) * i;
+            ctx.update(&data[at..][..FINGERPRINT_SLICE]);
+        }
+    }
+    ctx.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,5 +617,62 @@ mod tests {
                 assert_eq!(tail_range(visit, 0, encoding), 0..0);
             }
         }
+    }
+
+    /// A GGUF file with one byte tensor per entry of `sizes`, all data bytes 7.
+    fn write_gguf(path: &std::path::Path, sizes: &[usize]) -> Vec<u8> {
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend((sizes.len() as u64).to_le_bytes());
+        out.extend(0u64.to_le_bytes());
+        let mut off = 0usize;
+        for (i, size) in sizes.iter().enumerate() {
+            let name = format!("blk.{i}.weight");
+            out.extend((name.len() as u64).to_le_bytes());
+            out.extend(name.as_bytes());
+            out.extend(1u32.to_le_bytes());
+            out.extend((*size as u64 / 4).to_le_bytes());
+            out.extend(inkspren_core::gguf::T_F32.to_le_bytes());
+            out.extend((off as u64).to_le_bytes());
+            off = (off + size).next_multiple_of(32);
+        }
+        out.resize(out.len().next_multiple_of(32) + off, 7);
+        std::fs::write(path, &out).unwrap();
+        out
+    }
+
+    fn fingerprint(path: &std::path::Path) -> String {
+        model_fingerprint(&inkspren_core::gguf::Gguf::open(path.to_str().unwrap()).unwrap())
+    }
+
+    /// Two model files of one size and tensor table whose weights differ only away from both
+    /// ends, as a LoRA merged in place leaves them, must not share stored checkpoints.
+    #[test]
+    fn model_fingerprint_sees_weights_changed_in_the_middle_of_the_file() {
+        const MIB: usize = 1 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.gguf"), dir.path().join("b.gguf"));
+        let base = write_gguf(&a, &[5 * MIB, 2 * MIB, 64, 5 * MIB]);
+        std::fs::write(&b, &base).unwrap();
+        assert_eq!(fingerprint(&a), fingerprint(&b));
+        // The second tensor, then the third, smaller than a slice.
+        let data = base.len() - (12 * MIB + 64);
+        for changed in [5 * MIB..7 * MIB, 7 * MIB..7 * MIB + 64] {
+            let mut other = base.clone();
+            other[data + changed.start..data + changed.end].fill(8);
+            std::fs::write(&b, &other).unwrap();
+            assert_ne!(fingerprint(&a), fingerprint(&b), "{changed:?}");
+        }
+    }
+
+    /// The mapping is rounded up to 16 KiB; its whole pages past the end of the file can't be
+    /// read (SIGBUS). A file that ends in the first page of such a unit has three of them.
+    #[test]
+    fn model_fingerprint_stays_inside_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.gguf");
+        let len = write_gguf(&path, &[16 * 16384]).len();
+        assert!((1..=4096).contains(&(len % 16384)), "{len}");
+        fingerprint(&path);
     }
 }
