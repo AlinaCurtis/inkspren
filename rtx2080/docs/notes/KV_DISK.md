@@ -40,7 +40,7 @@ All new behaviour is off unless configured. With the new options unset, output i
 - **Files:** one file per checkpoint, `DIR/<hash>.ikvs`: a 4 KiB-aligned header, then the payload of 3.1.
 - **Header:** magic, format version, payload length, CRC-32 of the payload, CRC-32 of the header, the compatibility block, and the entry's metadata (prompt tokens, image digests, TTL, anchor flag, scope, checkpoint shape).
 - **Key:** the file name hashes the compatibility block and the prompt tokens. A stored entry is used only if its compatibility block equals the running server's, byte for byte:
-  - model file: SHA-256 over the file length, the GGUF tensor table (name, type, shape, offset) and the first and last 4 MiB of the file;
+  - model file: SHA-256 over the file length, the GGUF tensor table (name, type, shape, offset), the first and last 4 MiB of the file, and four 4 KiB slices of every tensor;
   - store format version, and the derived layout constants (KV4 page bytes, page rows, summary words);
   - KV mode: cache encoding (FP16/KV8), `--kv4` (none/full/sparse), auto-sparse migration, WHT mode, `INK_KV4_V2` flags;
   - the dense prefix layout (slot shapes) and the conv-state length;
@@ -161,7 +161,7 @@ Nothing from a bad file reached the GPU.
 3. **Write volume.** With `--parking-store-after 0`, every published checkpoint is written. The game publishes one ~285 MB checkpoint per step (~9 s), up to ~100 GB/h of SSD writes. Idle gaps in the game are 8–24 s, so a 60 s delay writes only when the game stops.
 4. **Identical prompts don't restore.** Only a strict prefix is restored, as with RAM parking.
 5. **Double read.** The CRC check reads the whole file before the restore, and the restore reads it again (from the page cache).
-6. **Model fingerprint.** It hashes the tensor table and the first and last 4 MiB, not all 8 GB (that would cost startup time). A file changed only in the middle, with the same tensor table, would pass.
+6. **Model fingerprint.** It hashes the tensor table, the first and last 4 MiB and four 4 KiB slices of every tensor (about 10 MB), not all 8 GB (that would cost startup time). Until 2026-12-24 it skipped the slices, so a file edited in place, such as a merged LoRA, passed for the original and got its KV. Checkpoints stored before that are refused, not deleted.
 7. **`INK_KV4_TOP` isn't in the key.** A restore uses the running server's value: a different value changes later tokens, but the restore stays valid.
 
 ## 7. Launcher changes (made 2026-12-13, with the landing as `1d827c9`)
