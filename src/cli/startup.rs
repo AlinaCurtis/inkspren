@@ -457,6 +457,10 @@ pub(crate) struct Settings {
     /// instead of ending the run.
     #[facet(default)]
     pub(crate) tool_recovery: bool,
+    /// Checkpoint the state at the end of each reply too, so an agent's next turn prefills only
+    /// what is new instead of its last reply again (Linux serve). Changes later tokens.
+    #[facet(default)]
+    pub(crate) reply_checkpoint: bool,
     /// Closed-loop loop-break strength: 0=off, 1=L17 sensor only, 2=default (+CycleEscape-512->TOP16), 3=opt-in (+2nd-trigger cycle-token ban).
     #[facet(default = 2)]
     pub(crate) loop_break: u8,
@@ -655,7 +659,7 @@ pub(crate) const SETTING_FIELDS: &[&str] = &[
     "parking_device_after", "parking_disk", "parking_disk_mib", "parking_disk_after", "parking_store",
     "parking_store_mib", "parking_store_after", "parking_min_free_mib", "active_requests",
     "active_kv_mib", "active_device_kv_mib", "admitted_requests", "output_buffer_kib",
-    "serve_progress_secs", "serve_log_tokens", "serve_trace", "strict_tool_json", "runaway_stop", "answer_forcing", "answer_budget", "answer_forcing_cue", "tool_recovery", "loop_break", "patches",
+    "serve_progress_secs", "serve_log_tokens", "serve_trace", "strict_tool_json", "runaway_stop", "answer_forcing", "answer_budget", "answer_forcing_cue", "tool_recovery", "reply_checkpoint", "loop_break", "patches",
     "tool_prefix_files", "cartridge_dirs", "cartridge_min_tokens", "cartridge_warm_tail",
 ];
 
@@ -721,7 +725,7 @@ pub(crate) fn ignored(setting: &str, backend: Backend, command: &str) -> Option<
             | "parking_disk_mib" | "parking_disk_after" | "parking_store" | "parking_store_mib"
             | "parking_store_after" | "parking_min_free_mib" | "active_requests" | "active_kv_mib"
             | "active_device_kv_mib" | "admitted_requests" | "output_buffer_kib"
-            | "serve_progress_secs" | "serve_log_tokens" | "serve_trace" | "strict_tool_json" | "runaway_stop" | "answer_forcing" | "answer_budget" | "answer_forcing_cue" | "tool_recovery" | "tool_prefix_files"
+            | "serve_progress_secs" | "serve_log_tokens" | "serve_trace" | "strict_tool_json" | "runaway_stop" | "answer_forcing" | "answer_budget" | "answer_forcing_cue" | "tool_recovery" | "reply_checkpoint" | "tool_prefix_files"
             | "cartridge_dirs" | "cartridge_min_tokens" | "cartridge_warm_tail", "serve") => Some(Fallback::WebuiNoScheduler),
         (Backend::Metal, "tick_script", "multistream") => Some(Fallback::PromptDrivenTicks),
         (Backend::Metal, "layout" | "scheduling", "multistream") => Some(Fallback::AdapterLayout),

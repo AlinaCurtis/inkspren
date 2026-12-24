@@ -189,6 +189,10 @@ pub struct ConcurrencyOptions {
     /// carrying the error, so the client reports it to the model instead of ending its run on a
     /// text or `max_tokens` reply.
     pub tool_recovery: bool,
+    /// Also checkpoint the state at the end of each reply, and keep the generated tokens of a
+    /// reply when the client sends it back, so the next turn prefills only what is new. Off by
+    /// default: it changes later tokens (decoded state and tokens instead of prefilled ones).
+    pub reply_checkpoint: bool,
 }
 
 impl Default for ConcurrencyOptions {
@@ -208,6 +212,7 @@ impl Default for ConcurrencyOptions {
             answer_budget: 1024,
             answer_forcing_cue: false,
             tool_recovery: false,
+            reply_checkpoint: false,
         }
     }
 }

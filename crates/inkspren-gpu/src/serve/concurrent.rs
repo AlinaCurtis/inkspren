@@ -1,7 +1,7 @@
 #[cfg(feature = "cartridge")]
 use super::cartridge_store;
 use super::{
-    check_budget, prefix, quantum, tool_codec, tool_prefix, vision, Failure, Opts, Protocol,
+    check_budget, prefix, quantum, replies, tool_codec, tool_prefix, vision, Failure, Opts, Protocol,
     Result, Sampler, Tokenizer,
 };
 use super::runaway;
@@ -46,6 +46,7 @@ impl Waiting {
         effort: &str,
         files: &tool_prefix::ApprovedFiles,
         vision: &mut vision::Vision,
+        replies: Option<&replies::Replies>,
     ) -> Option<Self> {
         let queued_at = Instant::now();
         let (request, output, completion) = job.start_parts();
@@ -57,7 +58,7 @@ impl Waiting {
         let max_tokens = request.max_tokens;
         let sampling = request.sampling;
         let mut prepare = || {
-            let prompt = vision.prompt(protocol, tk, &request, effort)?;
+            let prompt = vision.prompt(protocol, tk, &request, effort, replies)?;
             check_budget(
                 prompt.tokens.len(),
                 max_tokens,
@@ -134,6 +135,7 @@ impl Waiting {
             phase: Phase::Setup,
             blocked: false,
             token_digest: 0xcbf29ce484222325,
+            generated: opts.concurrency.reply_checkpoint.then(Vec::new),
             solo_prefill_planned: false,
             solo_decode_started: false,
             width: 0,
@@ -177,6 +179,16 @@ impl Phase {
     }
 }
 
+/// A finished reply whose state is still on the device (`--reply-checkpoint`).
+struct FinishedReply {
+    live: Live,
+    slot: prefix::ReplySlot,
+    prompt: Vec<u32>,
+    bounds: prefix::Boundaries,
+    generated: Vec<u32>,
+    request_id: String,
+}
+
 struct Active {
     waiting: Waiting,
     claim: Option<prefix::RequestClaim>,
@@ -185,6 +197,8 @@ struct Active {
     phase: Phase,
     blocked: bool,
     token_digest: u64,
+    /// `--reply-checkpoint`: every token generated so far.
+    generated: Option<Vec<u32>>,
     solo_prefill_planned: bool,
     solo_decode_started: bool,
     width: usize,
@@ -462,6 +476,9 @@ impl Active {
                         |token| {
                             self.token_digest =
                                 (self.token_digest ^ u64::from(token)).wrapping_mul(0x100000001b3);
+                            if let Some(generated) = &mut self.generated {
+                                generated.push(token);
+                            }
                             if output.cancelled() || stop.requested() {
                                 return Err(Failure::Cancelled);
                             }
@@ -640,12 +657,13 @@ impl Active {
         charged: usize,
         keep_captured: bool,
         result: std::result::Result<(), Failure>,
-    ) -> Option<tool_prefix::Plan> {
+    ) -> (Option<tool_prefix::Plan>, Option<FinishedReply>) {
         let Self {
             waiting,
             claim,
             live,
             token_digest,
+            generated,
             ..
         } = self;
         let Waiting {
@@ -654,6 +672,7 @@ impl Active {
             decoder,
             pack,
             bounds,
+            tokens,
             ..
         } = waiting;
         let result = result.and_then(|()| {
@@ -674,8 +693,10 @@ impl Active {
             }
             Ok(reply)
         });
+        let mut slot = None;
         if let Some(claim) = claim {
             let revision = claim.revision();
+            slot = Some(claim.reply_slot());
             let published = (result.is_ok() || (keep_captured && claim.has_candidate()))
                 && prefix::complete_claim(claim, cache, now);
             let event = if published { "cache-put" } else { "cache-skip" };
@@ -693,18 +714,38 @@ impl Active {
         let stats = live.stats;
         let (drafter, windows, kept) = self.drafted.unwrap_or(("off", 0, 0));
         let whole_b1 = live.whole_b1_replays();
-        drop(live);
+        // Only a reply that ended by itself, with every token but the last run through the model.
+        let reply = match (generated, slot) {
+            (Some(generated), Some(slot))
+                if result.is_ok()
+                    && live.pending == Some(protocol.eos)
+                    && generated.last() == Some(&protocol.eos)
+                    && pos + 1 == tokens.len() + generated.len() =>
+            {
+                Some((live, slot, generated))
+            }
+            _ => {
+                drop(live);
+                None
+            }
+        };
         eprintln!("[concurrency] event=retire request={} active={active} outcome={outcome} pos={pos} total_charge_bytes={charged} token_digest={token_digest:016x} drafter={drafter} W4_windows={windows} W4_kept={kept} whole_B1={whole_b1} gen_tokens={} prefill_us={} decode_us={} request_us={}", completion.request_id(), stats.gen_tokens, stats.prompt_time.as_micros(), stats.gen_time.as_micros(), waiting.queued_at.elapsed().as_micros());
         let done = result.is_ok();
+        let request_id = completion.request_id().to_owned();
         completion.finish(output, result);
-        if done {
-            pack.map(|mut plan| {
-                plan.ttl = bounds.marks.last().map(|mark| mark.ttl);
-                plan
-            })
-        } else {
-            None
-        }
+        let pack = pack.filter(|_| done).map(|mut plan| {
+            plan.ttl = bounds.marks.last().map(|mark| mark.ttl);
+            plan
+        });
+        let reply = reply.map(|(live, slot, generated)| FinishedReply {
+            live,
+            slot,
+            prompt: tokens,
+            bounds,
+            generated,
+            request_id,
+        });
+        (pack, reply)
     }
 }
 
@@ -725,6 +766,8 @@ struct Scheduler<'a> {
     cartridges: cartridge_store::CartridgeStore,
     packs: VecDeque<tool_prefix::Plan>,
     packing: Option<tool_prefix::Pack>,
+    /// `--reply-checkpoint`: the generated tokens of finished replies.
+    replies: Option<replies::Replies>,
     /// Per-quantum telemetry is opt-in (`--serve-trace` / `INKSPREN__SERVE_TRACE`): it costs a formatted
     /// line on the critical path of every decode step.
     trace: bool,
@@ -741,6 +784,11 @@ impl Scheduler<'_> {
         if self.waiting.is_none() {
             match worker.try_recv() {
                 Ok(job) => {
+                    if let Some(replies) = &mut self.replies {
+                        prefix::learn_replies(&mut self.cache, self.engine, |tokens| {
+                            replies.learn(self.protocol, self.tk, tokens)
+                        });
+                    }
                     self.waiting = Waiting::start(
                         job,
                         self.engine,
@@ -750,6 +798,7 @@ impl Scheduler<'_> {
                         self.effort,
                         &self.approved,
                         &mut self.vision,
+                        self.replies.as_ref(),
                     )
                 }
                 Err(TryRecvError::Empty) => return Ok((false, false)),
@@ -1088,7 +1137,7 @@ impl Scheduler<'_> {
             }
             self.budget.release(request.waiting.charge);
             let keep_captured = self.stop.requested() && matches!(terminal, Err(Failure::Cancelled));
-            let pack = request.finish(
+            let (pack, reply) = request.finish(
                 self.protocol,
                 &mut self.cache,
                 self.origin.elapsed(),
@@ -1097,6 +1146,9 @@ impl Scheduler<'_> {
                 keep_captured,
                 terminal,
             );
+            if let Some(reply) = reply {
+                self.keep_reply(reply)?;
+            }
             if let Some(plan) = pack {
                 let patch_key = self.engine.device.patch_cache_key();
                 if self.packs.len() < 2
@@ -1110,6 +1162,41 @@ impl Scheduler<'_> {
             return Ok((true, wake));
         }
         Ok((false, wake))
+    }
+
+    /// `--reply-checkpoint`: the client has its reply; while it works on it, keep the generated
+    /// tokens and the state after them for its next turn.
+    fn keep_reply(&mut self, reply: FinishedReply) -> Result<()> {
+        let FinishedReply { mut live, slot, mut prompt, bounds, generated, request_id } = reply;
+        let Some(replies) = &mut self.replies else {
+            return Ok(());
+        };
+        let started = Instant::now();
+        let Some(rendered) = replies::rendered(self.protocol, self.tk, &generated) else {
+            eprintln!("[reply] event=skip request={request_id} reason=repaired gen={}", generated.len());
+            return Ok(());
+        };
+        let same = rendered == generated;
+        let prompt_tokens = prompt.len();
+        replies.insert(&prompt, rendered, generated.clone());
+        prompt.extend_from_slice(&generated[..generated.len() - 1]);
+        let (cache, at) = (&mut self.cache, self.origin.elapsed());
+        let saved = self.engine.with_live(&mut live, self.tk.eos, |session| {
+            prefix::capture_reply(session, cache, slot, &prompt, &bounds, &request_id, at)
+        });
+        let saved = match saved {
+            Ok(saved) => saved,
+            Err(error) => {
+                // The reply is out already: only its checkpoint is lost.
+                quantum::fail_if_context_lost(&error);
+                self.engine.device.stream.synchronize()?;
+                eprintln!("[reply] event=capture_failed request={request_id} error={error}");
+                false
+            }
+        };
+        eprintln!("[reply] event=keep request={request_id} prompt={prompt_tokens} gen={} renders_same={} saved={} remembered={} elapsed_ms={:.1}",
+            generated.len(), u8::from(same), u8::from(saved), replies.len(), started.elapsed().as_secs_f64() * 1000.);
+        Ok(())
     }
 
     fn pack_idle(&mut self) -> Result<bool> {
@@ -1265,6 +1352,7 @@ pub(super) fn run(
         cartridges,
         packs: VecDeque::new(),
         packing: None,
+        replies: cfg.reply_checkpoint.then(replies::Replies::new),
         trace: cfg.serve_trace,
         progress_interval: (cfg.serve_progress_secs > 0)
             .then(|| Duration::from_secs(cfg.serve_progress_secs)),

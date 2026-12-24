@@ -360,6 +360,8 @@ fn runaway_stop_and_answer_forcing_flags_parse_and_validate() {
     assert!(forced.concurrency.answer_forcing_cue);
     assert!(!forced.concurrency.tool_recovery);
     assert!(options(&["serve", "--tool-recovery"]).1.concurrency.tool_recovery);
+    assert!(!forced.concurrency.reply_checkpoint);
+    assert!(options(&["serve", "--reply-checkpoint"]).1.concurrency.reply_checkpoint);
 
     let parsed = layers(
         &["serve"],

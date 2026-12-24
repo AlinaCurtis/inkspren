@@ -171,6 +171,11 @@ impl Store {
             .map(|(i, _)| i)
     }
 
+    /// The prompt tokens of every stored checkpoint.
+    pub(super) fn prompts(&self) -> impl Iterator<Item = &[u32]> {
+        self.index.iter().map(|entry| &*entry.tokens)
+    }
+
     #[cfg(test)]
     pub(super) fn tokens(&self, i: usize) -> usize {
         self.index[i].tokens.len()

@@ -1,4 +1,4 @@
-use super::{encode_text, prefix, Failure, Protocol, Request, Tokenizer};
+use super::{encode_text, prefix, replies::Replies, Failure, Protocol, Request, Tokenizer};
 use crate::{ImageRows, ImageValues};
 use std::sync::Arc;
 
@@ -80,6 +80,7 @@ impl Vision {
         tk: &Tokenizer,
         request: &Request,
         effort: &str,
+        replies: Option<&Replies>,
     ) -> Result<Prompt, Failure> {
         let mut images = Vec::new();
         let mut image_rows = 0;
@@ -107,6 +108,7 @@ impl Vision {
                 tokens.resize(tokens.len() + n, placeholder);
                 Ok(())
             },
+            replies,
         )?;
         bounds.images = identities;
         // Every image block becomes an entry of `images`, in order.

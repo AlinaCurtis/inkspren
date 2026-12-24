@@ -15,6 +15,7 @@ mod parking;
 mod store;
 mod prefix;
 mod quantum;
+mod replies;
 mod runaway;
 #[cfg(all(feature = "rocm", feature = "iq3"))]
 pub(crate) mod sharing;
@@ -75,7 +76,7 @@ impl Protocol {
     ) -> std::result::Result<(Vec<u32>, prefix::Boundaries), Failure> {
         self.render_prompt(request, effort, encode_text, measure, |_, _| {
             Err(Failure::Invalid("image input requires a vision backend".into()))
-        })
+        }, None)
     }
 
     fn render_prompt(
@@ -85,6 +86,7 @@ impl Protocol {
         mut encode_text: impl FnMut(&str) -> std::result::Result<Vec<u32>, Failure>,
         mut measure: impl FnMut(&str, &[u32], usize) -> usize,
         mut stage_image: impl FnMut(&mut Vec<u32>, &inkspren_serve::media::Image) -> std::result::Result<(), Failure>,
+        replies: Option<&replies::Replies>,
     ) -> std::result::Result<(Vec<u32>, prefix::Boundaries), Failure> {
         use inkspren_serve::cache_control::Site;
         let mut tokens = Vec::new();
@@ -193,6 +195,7 @@ impl Protocol {
             None,
         )?;
         let mut turns = Vec::new();
+        let mut hashed = replies::Cursor::default();
         for (i, turn) in request.messages.iter().enumerate() {
             let site = Some(Site::Text(i));
             match turn {
@@ -233,6 +236,7 @@ impl Protocol {
                     text,
                     calls,
                 } => {
+                    let (start, marked) = (tokens.len(), bounds.len());
                     if !thinking.is_empty() {
                         message(
                             &mut tokens,
@@ -281,6 +285,14 @@ impl Protocol {
                         )?;
                     }
                     tokens.push(self.eos);
+                    // `--reply-checkpoint`: a reply this server generated keeps its own tokens.
+                    if let Some(reply) = replies.and_then(|r| r.recall(&mut hashed, &tokens, start)) {
+                        tokens.truncate(start);
+                        tokens.extend_from_slice(reply);
+                        for bound in &mut bounds[marked..] {
+                            bound.tokens = tokens.len() - 1;
+                        }
+                    }
                 }
                 Turn::Result { name, text, is_error } => {
                     message(
@@ -577,6 +589,9 @@ pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> 
     if !options.tool_prefix_files.is_empty() {
         return Err(crate::ServeGpuError::ToolPrefixRequiresConcurrent.into());
     }
+    if options.concurrency.reply_checkpoint {
+        eprintln!("[inkspren] --reply-checkpoint needs --active-requests above 1; it is off");
+    }
     let parking_limits = options.parking.limits()?;
     let with_store = parking_limits.store.is_some();
     let stop = inkspren_serve::Stop::new();
@@ -647,7 +662,7 @@ impl<'a> Serial<'a> {
         let prompt = self
             .vision
             .borrow_mut()
-            .prompt(self.protocol, self.tk, &request, self.effort)
+            .prompt(self.protocol, self.tk, &request, self.effort, None)
             .inspect_err(|error| log_refusal(request_id, error))?;
         check_budget(
             prompt.tokens.len(),

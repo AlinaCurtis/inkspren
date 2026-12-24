@@ -94,6 +94,25 @@ struct Entry<K, M, R: Payload> {
     completed: Duration,
     /// Written to the checkpoint store (`--parking-store`), or read from it.
     persisted: bool,
+    /// The state after a reply (`--reply-checkpoint`), beside its conversation's prompt-end
+    /// checkpoint. It serves the next turn only, so it never becomes an anchor.
+    reply: bool,
+    /// A reply checkpoint extends this one, so the store gets that one instead.
+    deferred: bool,
+}
+
+impl<K, M, R: Payload> Entry<K, M, R> {
+    fn unsaved(&self) -> bool {
+        !self.persisted && !self.deferred && self.image.payload.tier() == Tier::Ram
+    }
+}
+
+/// Where a finished request's reply checkpoint goes (`--reply-checkpoint`).
+pub(super) struct ReplySlot<K> {
+    key: K,
+    key_bytes: u64,
+    revision: u64,
+    fence: Option<Rc<Cell<u64>>>,
 }
 
 pub(super) struct Parking<K, M, R: Payload> {
@@ -163,7 +182,7 @@ impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
             return false;
         }
         if self.entries.len() >= self.limits.sessions {
-            let Some(i) = self.entries.iter().position(evictable) else {
+            let Some(i) = self.least_useful(evictable) else {
                 return false;
             };
             self.remove_logged(i, "session_cap");
@@ -185,6 +204,8 @@ impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
             anchor: false,
             completed: at,
             persisted: true,
+            reply: false,
+            deferred: false,
         });
         log_event("import", "store", bytes, "disk", self.ram_bytes(), self.disk_bytes(), self.entries.len());
         true
@@ -199,7 +220,7 @@ impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
         mut persist: impl FnMut(&K, &M, bool, &R) -> Result<bool, E>,
     ) -> Result<(), E> {
         for entry in &mut self.entries {
-            if entry.persisted || now < entry.completed.saturating_add(after) {
+            if !entry.unsaved() || now < entry.completed.saturating_add(after) {
                 continue;
             }
             let Residence::Ram(payload) = &entry.image.payload else {
@@ -215,7 +236,7 @@ impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
     /// Visits every RAM entry not yet written to the store (oldest first), ignoring age.
     pub(super) fn pending_ram(&self, mut visit: impl FnMut(&K, &M, bool, &R)) {
         for entry in &self.entries {
-            if entry.persisted {
+            if !entry.unsaved() {
                 continue;
             }
             if let Residence::Ram(payload) = &entry.image.payload {
@@ -231,7 +252,7 @@ impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
         mut persist: impl FnMut(&K, &M, bool, &R) -> Result<bool, E>,
     ) -> Result<(), E> {
         for entry in &mut self.entries {
-            if entry.persisted {
+            if !entry.unsaved() {
                 continue;
             }
             let Residence::Ram(payload) = &entry.image.payload else {
@@ -248,7 +269,7 @@ impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
     pub(super) fn next_persist(&self, after: Duration) -> Option<Duration> {
         self.entries
             .iter()
-            .filter(|e| !e.persisted && e.image.payload.tier() == Tier::Ram)
+            .filter(|e| e.unsaved())
             .map(|e| e.completed.saturating_add(after))
             .min()
     }
@@ -430,6 +451,75 @@ impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
         self.usage.disk.get()
     }
 
+    /// Adds the state after a finished reply beside its conversation's other checkpoints,
+    /// replacing the conversation's previous one. It must not cost anyone else a checkpoint:
+    /// without free room it takes the place of this request's own prompt-end checkpoint, which
+    /// it extends, and otherwise it is skipped.
+    pub(super) fn publish_reply<E>(
+        &mut self,
+        slot: ReplySlot<K>,
+        metadata_bytes: u64,
+        payload_bytes: u64,
+        at: Duration,
+        capture: impl FnOnce() -> Result<Option<(M, R)>, E>,
+    ) -> Result<bool, E> {
+        let skip = |parking: &Self, reason: &str| {
+            log_event("skip_reply", reason, payload_bytes, "ram", parking.ram_bytes(), parking.disk_bytes(), parking.entries.len());
+            Ok(false)
+        };
+        if slot.fence.as_ref().is_some_and(|fence| fence.get() > slot.revision) {
+            return skip(self, "newer_revision");
+        }
+        while let Some(i) = self
+            .entries
+            .iter()
+            .position(|entry| entry.reply && same_fence(&entry.fence, &slot.fence))
+        {
+            self.remove_logged(i, "superseded");
+        }
+        let own = |entry: &Entry<K, M, R>| !entry.reply && !entry.anchor && entry.revision == slot.revision;
+        let metadata_bytes = metadata_bytes + slot.key_bytes;
+        let bytes = metadata_bytes + payload_bytes;
+        let fits = |ram: u64, entries: usize| {
+            ram.checked_add(bytes).is_some_and(|ram| ram <= self.limits.ram_bytes) && entries < self.limits.sessions
+        };
+        if !fits(self.ram_bytes(), self.entries.len()) {
+            let Some(i) = self.entries.iter().position(|entry| own(entry) && evictable(entry)) else {
+                return skip(self, "no_free_room");
+            };
+            if !fits(self.ram_bytes() - self.entries[i].image.ram_bytes(), self.entries.len() - 1) {
+                return skip(self, "no_free_room");
+            }
+            self.remove_logged(i, "replaced_by_reply");
+        }
+        let Some((metadata, payload)) = capture()? else {
+            return Ok(false);
+        };
+        assert_eq!(payload.bytes(), payload_bytes);
+        self.usage.ram.set(self.ram_bytes() + bytes);
+        if let Some(entry) = self.entries.iter_mut().find(|entry| own(entry)) {
+            entry.deferred = true;
+        }
+        self.entries.push(Entry {
+            key: slot.key,
+            image: Rc::new(Image {
+                metadata,
+                metadata_bytes,
+                payload: Residence::Ram(payload),
+                usage: self.usage.clone(),
+            }),
+            revision: slot.revision,
+            fence: slot.fence,
+            anchor: false,
+            completed: at,
+            persisted: false,
+            reply: true,
+            deferred: false,
+        });
+        log_event("publish", "reply", payload_bytes, "ram", self.ram_bytes(), self.disk_bytes(), self.entries.len());
+        Ok(true)
+    }
+
     fn demote_or_evict(&mut self, mut i: usize) {
         let mut entry = self.entries.remove(i);
         let image = Rc::get_mut(&mut entry.image).unwrap();
@@ -488,15 +578,32 @@ impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
         }
     }
 
+    /// Whether a reply checkpoint of the same request holds everything `entry` does.
+    fn extended(&self, entry: &Entry<K, M, R>) -> bool {
+        !entry.reply
+            && !entry.anchor
+            && self.entries.iter().any(|other| other.reply && other.revision == entry.revision)
+    }
+
+    /// The entry to give up first: the oldest prompt end that a reply checkpoint extends, so that
+    /// keeping replies costs no other conversation its only checkpoint, then the oldest of all.
+    fn least_useful(&self, may_go: impl Fn(&Entry<K, M, R>) -> bool) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|entry| may_go(entry) && self.extended(entry))
+            .or_else(|| self.entries.iter().position(&may_go))
+    }
+
     fn make_ram_room(&mut self, bytes: u64) {
         let available = self.limits.ram_bytes - bytes;
         while self.ram_bytes() > available {
-            if let Some(i) = self
-                .entries
-                .iter()
-                .position(|e| evictable(e) && e.image.payload.tier() == Tier::Ram)
-            {
-                self.demote_or_evict(i);
+            let in_ram = |e: &Entry<K, M, R>| evictable(e) && e.image.payload.tier() == Tier::Ram;
+            if let Some(i) = self.least_useful(in_ram) {
+                if self.extended(&self.entries[i]) {
+                    self.remove_logged(i, "extended_by_reply");
+                } else {
+                    self.demote_or_evict(i);
+                }
             } else {
                 let i = self.entries.iter().position(evictable).unwrap();
                 self.remove_logged(i, "ram_full");
@@ -541,6 +648,15 @@ impl<K: Eq + Clone, M, R: Payload> Claim<K, M, R> {
         self.source
             .as_ref()
             .map(|(_, image)| (&image.metadata, &image.payload))
+    }
+
+    pub(super) fn reply_slot(&self) -> ReplySlot<K> {
+        ReplySlot {
+            key: self.key.clone(),
+            key_bytes: self.key_bytes,
+            revision: self.revision,
+            fence: self.fence.clone(),
+        }
     }
 
     pub(super) fn has_candidate(&self) -> bool {
@@ -655,6 +771,11 @@ impl<K: Eq + Clone, M, R: Payload> Claim<K, M, R> {
             .as_ref()
             .filter(|_| self.keep_level && self.used)
             .map(|(_, image)| image.clone());
+        let restored = self
+            .source
+            .as_ref()
+            .filter(|_| self.used)
+            .map(|(_, image)| image.clone());
         let source = self.source.take().and_then(|(_, image)| {
             parking
                 .entries
@@ -698,6 +819,16 @@ impl<K: Eq + Clone, M, R: Payload> Claim<K, M, R> {
             log_event("skip_publish", "newer_revision", bytes, "ram", parking.ram_bytes(), parking.disk_bytes(), parking.entries.len());
             return false;
         }
+        // A reply checkpoint serves one turn: this request's checkpoint takes over, both from
+        // the one it restored and from any other in its conversation.
+        while let Some(i) = parking.entries.iter().position(|entry| {
+            entry.reply
+                && (restored.as_ref().is_some_and(|image| Rc::ptr_eq(image, &entry.image))
+                    || same_fence(&entry.fence, &self.fence))
+        }) {
+            parking.remove_logged(i, "superseded");
+        }
+        drop(restored);
         if let Some(fence) = &self.fence {
             let belongs = |entry: &Entry<K, M, R>| {
                 entry
@@ -730,6 +861,7 @@ impl<K: Eq + Clone, M, R: Payload> Claim<K, M, R> {
                     && matches_anchor(&parking.entries[i].image.metadata, &image.metadata)
                 {
                     parking.entries[i].anchor = true;
+                    parking.entries[i].deferred = false;
                     if is_level {
                         parking.keep_root_and_level(&belongs, i, &matches_anchor);
                     }
@@ -739,7 +871,7 @@ impl<K: Eq + Clone, M, R: Payload> Claim<K, M, R> {
             }
         }
         if parking.entries.len() >= parking.limits.sessions {
-            let Some(i) = parking.entries.iter().position(evictable) else {
+            let Some(i) = parking.least_useful(evictable) else {
                 let bytes = image.payload.bytes();
                 drop(image);
                 log_event("skip_publish", "session_cap_held", bytes, "ram", parking.ram_bytes(), parking.disk_bytes(), parking.entries.len());
@@ -759,6 +891,8 @@ impl<K: Eq + Clone, M, R: Payload> Claim<K, M, R> {
             anchor: false,
             completed: at,
             persisted: false,
+            reply: false,
+            deferred: false,
         });
         log_event("publish", "complete", bytes, "ram", parking.ram_bytes(), parking.disk_bytes(), parking.entries.len());
         true
@@ -887,6 +1021,114 @@ mod tests {
         let mut words = [0; 4];
         disk(b.checkpoint().unwrap().1).read(0, &mut words).unwrap();
         assert_eq!(words, [22; 4]);
+    }
+
+    /// One request of conversation `key` that reuses its longest checkpoint (metadata is the
+    /// length here) and saves one at `len`, then a reply checkpoint at `reply`.
+    fn turn_with_reply(p: &mut Parking<&'static str, u32, Words>, key: &'static str, len: u32, reply: u32, at: u64) -> (Option<u32>, bool) {
+        let mut claim = p.claim_by(key, 0, |k, meta| (*k == key && *meta < len).then_some(*meta));
+        let source = claim.checkpoint().map(|(meta, _)| *meta);
+        if source.is_some() {
+            claim.used();
+        }
+        let slot = claim.reply_slot();
+        assert!(claim.capture(p, 0, 8, || Ok::<_, io::Error>(Some((len, Words(vec![1; 4]))))).unwrap());
+        assert!(claim.complete_with_anchor(p, secs(at), |a, b| a < b));
+        let saved = p.publish_reply(slot, 0, 8, secs(at), || Ok::<_, io::Error>(Some((reply, Words(vec![2; 4]))))).unwrap();
+        (source, saved)
+    }
+
+    fn shape(p: &Parking<&'static str, u32, Words>) -> Vec<(&'static str, u32, bool, bool)> {
+        p.entries.iter().map(|e| (e.key, e.image.metadata, e.anchor, e.reply)).collect()
+    }
+
+    #[test]
+    fn a_reply_checkpoint_sits_beside_its_prompt_end_and_serves_one_turn() {
+        let mut p = cache(1000, 8, None);
+        assert_eq!(turn_with_reply(&mut p, "A", 10, 15, 0), (None, true));
+        assert_eq!(shape(&p), [("A", 10, false, false), ("A", 15, false, true)]);
+        // The next turn restores the reply; the first prompt end becomes the anchor, not the reply.
+        assert_eq!(turn_with_reply(&mut p, "A", 20, 25, 1), (Some(15), true));
+        assert_eq!(shape(&p), [("A", 10, true, false), ("A", 20, false, false), ("A", 25, false, true)]);
+        // A client that didn't keep the reply falls back to the prompt end.
+        assert_eq!(turn_with_reply(&mut p, "A", 24, 28, 2), (Some(20), true));
+        assert_eq!(shape(&p), [("A", 10, true, false), ("A", 24, false, false), ("A", 28, false, true)]);
+        // Another conversation keeps its own.
+        assert_eq!(turn_with_reply(&mut p, "B", 5, 6, 3), (None, true));
+        assert_eq!(p.entries.len(), 5);
+        assert_eq!(p.ram_bytes(), 40);
+    }
+
+    #[test]
+    fn a_reply_checkpoint_never_evicts_another_conversation() {
+        // Room for three: B's reply takes the place of B's own prompt end.
+        let mut p = cache(24, 8, None);
+        assert_eq!(turn_with_reply(&mut p, "A", 10, 15, 0), (None, true));
+        assert_eq!(turn_with_reply(&mut p, "B", 5, 6, 1), (None, true));
+        assert_eq!(shape(&p), [("A", 10, false, false), ("A", 15, false, true), ("B", 6, false, true)]);
+        // The session cap counts too.
+        let mut p = cache(1000, 1, None);
+        assert_eq!(turn_with_reply(&mut p, "A", 10, 15, 0), (None, true));
+        assert_eq!(shape(&p), [("A", 15, false, true)]);
+        // Larger than everything of its own: skipped, and the prompt end stays.
+        let mut p = cache(12, 8, None);
+        let mut claim = p.claim("A", 0);
+        let slot = claim.reply_slot();
+        assert!(claim.capture(&mut p, 0, 8, || Ok::<_, io::Error>(Some((1, Words(vec![1; 4]))))).unwrap());
+        assert!(claim.complete(&mut p, secs(0)));
+        assert!(!p.publish_reply(slot, 0, 14, secs(0), || -> io::Result<Option<(u32, Words)>> { panic!("no room") }).unwrap());
+        assert_eq!(shape(&p), [("A", 1, false, false)]);
+    }
+
+    #[test]
+    fn a_full_cache_gives_up_extended_prompt_ends_before_another_conversations_only_checkpoint() {
+        // Room for five, by size or by the session cap: C is the oldest and has one checkpoint,
+        // A and B have two each.
+        for (ram, sessions) in [(40, 8), (1000, 5)] {
+            let mut p = cache(ram, sessions, None);
+            let mut claim = p.claim("C", 0);
+            assert!(claim.capture(&mut p, 0, 8, || Ok::<_, io::Error>(Some((3, Words(vec![1; 4]))))).unwrap());
+            assert!(claim.complete(&mut p, secs(0)));
+            assert_eq!(turn_with_reply(&mut p, "A", 10, 15, 1), (None, true));
+            assert_eq!(turn_with_reply(&mut p, "B", 5, 6, 2), (None, true));
+            assert_eq!(p.entries.len(), 5);
+            // D needs room twice: for its prompt end, and none is left for its reply.
+            assert_eq!(turn_with_reply(&mut p, "D", 7, 9, 3), (None, true));
+            assert_eq!(shape(&p), [("C", 3, false, false), ("A", 15, false, true), ("B", 5, false, false), ("B", 6, false, true), ("D", 9, false, true)]);
+            assert_eq!(turn_with_reply(&mut p, "E", 7, 9, 4), (None, true));
+            assert_eq!(shape(&p), [("C", 3, false, false), ("A", 15, false, true), ("B", 6, false, true), ("D", 9, false, true), ("E", 9, false, true)]);
+            // Only then the oldest goes, as without reply checkpoints.
+            assert_eq!(turn_with_reply(&mut p, "F", 7, 9, 5), (None, true));
+            assert_eq!(shape(&p), [("A", 15, false, true), ("B", 6, false, true), ("D", 9, false, true), ("E", 9, false, true), ("F", 9, false, true)]);
+        }
+    }
+
+    #[test]
+    fn a_reply_older_than_the_conversations_newest_request_is_not_kept() {
+        let mut p = cache(1000, 8, None);
+        let old = turn(&mut p, "A", 0);
+        let slot = old.reply_slot();
+        save(&mut p, "A", &[1; 4], 0);
+        assert!(!p.publish_reply(slot, 0, 8, secs(1), || -> io::Result<Option<(u32, Words)>> { panic!("stale") }).unwrap());
+        drop(old);
+        assert_eq!(p.entries.len(), 1);
+    }
+
+    #[test]
+    fn the_store_gets_the_reply_checkpoint_instead_of_the_prompt_end_it_extends() {
+        let mut p = cache(1000, 8, None);
+        turn_with_reply(&mut p, "A", 10, 15, 0);
+        assert_eq!(p.next_persist(secs(5)), Some(secs(5)));
+        let mut written = Vec::new();
+        let mut write = |p: &mut Parking<&'static str, u32, Words>, at| {
+            p.persist_pending(secs(at), secs(5), |_, meta, _, _| { written.push(*meta); Ok::<_, ()>(true) }).unwrap();
+        };
+        write(&mut p, 5);
+        assert_eq!(p.next_persist(secs(5)), None);
+        // As an anchor the first prompt end is worth a file of its own.
+        turn_with_reply(&mut p, "A", 20, 25, 6);
+        write(&mut p, 20);
+        assert_eq!(written, [15, 10, 25]);
     }
 
     #[test]

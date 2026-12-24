@@ -95,6 +95,7 @@ impl Payload for Checkpoint {
 }
 
 type Parked = Parking<Option<PrefixScope>, Metadata, Checkpoint>;
+pub(super) type ReplySlot = super::parking::ReplySlot<Option<PrefixScope>>;
 
 /// Parked checkpoints, plus the opt-in store that keeps them across restarts (lever 26).
 pub(super) struct Cache {
@@ -1015,6 +1016,70 @@ pub(super) fn capture_claim(
     Ok(captured)
 }
 
+/// Loads the store before the first prompt is rendered, so that conversations saved by an
+/// earlier run keep the tokens of their replies (`--reply-checkpoint`).
+pub(super) fn learn_replies(
+    cache: &mut Cache,
+    engine: &Engine,
+    mut learn: impl FnMut(&[u32]),
+) {
+    let Some(store) = cache.store.as_mut().filter(|store| !store.loaded()) else {
+        return;
+    };
+    store.load(|| engine.store_compat());
+    store.prompts().for_each(&mut learn);
+}
+
+/// Saves the state after a finished reply (`--reply-checkpoint`): `tokens` is the prompt and
+/// every generated token the state holds.
+pub(super) fn capture_reply(
+    session: &mut Session<'_>,
+    cache: &mut Cache,
+    slot: ReplySlot,
+    tokens: &[u32],
+    bounds: &Boundaries,
+    request_id: &str,
+    at: Duration,
+) -> Result<bool> {
+    let end = tokens.len();
+    if session.pos != end || !session.engine.can_capture_checkpoint() {
+        return Ok(false);
+    }
+    let payload = session.engine.checkpoint_size(end) as u64;
+    if !ram_allows(cache, payload, request_id) {
+        return Ok(false);
+    }
+    let mode = session.engine.guidance();
+    let patch_cache_key = session.engine.device.patch_cache_key();
+    let metadata_bytes = (size_of_val(tokens) + size_of_val(&*bounds.images)) as u64;
+    let started = Instant::now();
+    let saved = cache.parking.publish_reply(slot, metadata_bytes, payload, at, || -> Result<_> {
+        let Some((shape, state)) = session.engine.capture_checkpoint(end, &|| false)? else {
+            return Ok(None);
+        };
+        Ok(Some((
+            Metadata {
+                tokens: tokens.into(),
+                images: (&*bounds.images).into(),
+                mode,
+                patch_cache_key,
+                shape,
+                ttl: bounds.marks.last().map(|mark| mark.ttl),
+                anchor: false,
+                tool_start: None,
+                stored: None,
+                #[cfg(all(feature = "rocm", feature = "iq3"))]
+                draft: None,
+            },
+            state,
+        )))
+    })?;
+    if saved {
+        log_capture(request_id, end, payload, started.elapsed());
+    }
+    Ok(saved)
+}
+
 fn log_plan(request_id: &str, reused: usize, tokens: usize, at: usize, budget: u64, bytes: usize) {
     eprintln!("[parking] event=plan request={request_id} reused={reused} tokens={tokens} at={at} estimate_bytes={bytes} budget={budget}");
 }
@@ -1261,7 +1326,7 @@ mod tests {
             let (ids, bounds) = encode_request(&protocol, &tk, request, "none")
                 .map_err(|_| "prompt encoding failed")?;
             let rendered = super::super::vision::Vision::default().prompt(
-                &protocol, &tk, request, "none",
+                &protocol, &tk, request, "none", None,
             ).map_err(|_| "text-only prompt unexpectedly needed a projector")?;
             assert_eq!(rendered.tokens, ids);
             assert_eq!(rendered.bounds.turns, bounds.turns);
