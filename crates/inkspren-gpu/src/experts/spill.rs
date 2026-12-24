@@ -355,7 +355,9 @@ struct LruCache {
     zero_from: Vec<[Option<usize>; 2]>,
     lookup: [[Option<usize>; NEXP]; N_PHYS],
     tick: u64,
-    table_layer: Option<usize>,
+    /// The layer and experts the device address table was written for. It has no addresses
+    /// for that layer's other experts, cached or not.
+    table_for: Option<(usize, u128)>,
     table_dirty: bool,
     /// Hits on prefetched slots since the caller last took this count.
     prefetch_hits: u64,
@@ -368,7 +370,7 @@ impl LruCache {
             zero_from: vec![[None; 2]; cap],
             lookup: [[None; NEXP]; N_PHYS],
             tick: 0,
-            table_layer: None,
+            table_for: None,
             table_dirty: true,
             prefetch_hits: 0,
         }
@@ -380,7 +382,7 @@ impl LruCache {
         self.zero_from.fill([None; 2]);
         self.lookup = [[None; NEXP]; N_PHYS];
         self.tick = 0;
-        self.table_layer = None;
+        self.table_for = None;
         self.table_dirty = true;
         self.prefetch_hits = 0;
     }
@@ -440,6 +442,16 @@ impl LruCache {
         }
 
         (hits, miss_count, to_load)
+    }
+
+    /// Whether the device address table can serve this step as it is.
+    fn table_serves(&self, layer: usize, want: u128) -> bool {
+        self.table_for == Some((layer, want)) && !self.table_dirty
+    }
+
+    fn table_written(&mut self, layer: usize, want: u128) {
+        self.table_for = Some((layer, want));
+        self.table_dirty = false;
     }
 
     /// Assigns slots to the experts of `layer` in `experts` that are not cached, for copies
@@ -937,7 +949,7 @@ impl Spill {
                 }
             }
 
-            if cache.table_layer != Some(layer) || cache.table_dirty {
+            if !cache.table_serves(layer, want) {
                 let stage_base = {
                     let (base, _stage_borrow) = self.stage.device_ptr(stream);
                     crate::driver::address(base)
@@ -959,8 +971,7 @@ impl Spill {
                     &HostPrefix(&mut self.table_host, NEXP),
                     &mut self.table,
                 )?;
-                cache.table_layer = Some(layer);
-                cache.table_dirty = false;
+                cache.table_written(layer, want);
                 self.table_for = None;
             }
 
@@ -1358,6 +1369,25 @@ mod tests {
         // The first upload and each shrink below the known zero tail: 200 -> 160, 230 -> 160
         // (the guard-free 100 keeps the tail at 230), 160 -> 90.
         assert_eq!(clears, 4);
+    }
+
+    /// The table holds addresses only for the experts it was written for. A lone cold bank is
+    /// staged again and again with no other layer between, often with every expert cached.
+    #[test]
+    fn address_table_is_rewritten_when_the_same_layer_wants_other_cached_experts() {
+        let mut cache = LruCache::new(8);
+        cache.step(23, 0b0011);
+        assert!(!cache.table_serves(23, 0b0011));
+        cache.table_written(23, 0b0011);
+        cache.step(23, 0b1100);
+        cache.table_written(23, 0b1100);
+        // Same layer, experts 0 and 1 again: both cached, so nothing is loaded or evicted.
+        let (hits, misses, _) = cache.step(23, 0b0011);
+        assert_eq!((hits, misses), (2, 0));
+        assert!(!cache.table_serves(23, 0b0011), "the table has no addresses for experts 0 and 1");
+        cache.table_written(23, 0b0011);
+        assert!(cache.table_serves(23, 0b0011));
+        assert!(!cache.table_serves(22, 0b0011));
     }
 
     #[test]
