@@ -151,16 +151,20 @@ fn resident_needs_wide() -> bool {
 }
 
 /// `INK_EXPERT_ANNEX_MIB`: the most VRAM the expert annex may take in decode (`device::annex`);
-/// 0 turns it off.
+/// 0 or `off` turns it off.
 fn annex_limit() -> usize {
     static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
         let default = if cfg!(feature = "cuda") { 1024 } else { 0 };
-        std::env::var("INK_EXPERT_ANNEX_MIB")
-            .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .unwrap_or(default)
-            << 20
+        let mib = match std::env::var("INK_EXPERT_ANNEX_MIB") {
+            Ok(value) if value.trim() == "off" => 0,
+            Ok(value) => value.trim().parse().unwrap_or_else(|_| {
+                eprintln!("[experts] INK_EXPERT_ANNEX_MIB={value:?} is no number; using {default}");
+                default
+            }),
+            Err(_) => default,
+        };
+        mib << 20
     })
 }
 
@@ -1067,6 +1071,11 @@ impl Engine {
         self.annex_due = false;
         self.device.release_annex()?;
         let limit = annex_limit();
+        if self.pager.is_some() && limit != 0 {
+            // After a prompt under `EXT` rows the next step grows the sliding rings. That comes
+            // first (as in `prepare_range`), or the annex takes their room.
+            self.cache.reserve_swa(pos + 1, &mut self.device)?;
+        }
         let end = (pos + ROWS).min(self.position_limit());
         let Some(pager) = self.pager.as_ref().filter(|_| limit != 0 && end > pos) else {
             return Ok(());
@@ -1081,6 +1090,18 @@ impl Engine {
             self.device.install_annex(spare.min(limit), pos)?;
         }
         Ok(())
+    }
+
+    /// Whether another program has taken VRAM that KV needs while the annex holds some. Only asked
+    /// where the step at row `pos` allocates KV pages: the driver query is slow for every token.
+    fn annex_squeezed(&self, pos: usize) -> Result<bool> {
+        // An annex leaves `LIVE_HEADROOM` (192 MiB) free after everything decode allocates until
+        // its next renewal, so less than this means that somebody else took it.
+        const LOW: usize = 128 << 20;
+        if !pos.is_multiple_of(cache::pager::wht::PAGE_ROWS) || self.device.annex_bytes() == 0 {
+            return Ok(false);
+        }
+        Ok(self.device.unused_vram()? < LOW)
     }
 
     /// Prefill needs the annex's VRAM; the next decode step installs a new one.
@@ -1767,7 +1788,7 @@ impl Session<'_> {
             }
         }
         let expired = self.pos >= self.engine.annex_until && self.engine.device.annex_bytes() != 0;
-        if self.engine.annex_due || expired {
+        if self.engine.annex_due || expired || self.engine.annex_squeezed(self.pos)? {
             self.engine.renew_annex(self.pos)?;
         }
         let greedy = sampler.greedy();
@@ -1954,12 +1975,10 @@ impl InferenceSession for Session<'_> {
         }
         self.engine.device.begin_hot_turn();
         let result = self.generate_turn(first, max, sampler, on_token);
-        let annex = self
-            .engine
+        self.engine
             .device
             .finish_hot_turn(result.is_ok() && self.pending == Some(self.eos));
         result?;
-        annex?;
         #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         let elapsed = started.elapsed();
         #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]

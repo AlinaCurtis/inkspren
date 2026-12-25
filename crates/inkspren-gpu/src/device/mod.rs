@@ -1524,6 +1524,12 @@ impl Device {
         self.pager_headroom(0, reserve)
     }
 
+    /// VRAM that nobody holds right now, the annex's not included.
+    pub(super) fn unused_vram(&self) -> Result<usize> {
+        let (hip_free, pci_free) = crate::driver::device_free(&self.ctx, &self.sysfs)?;
+        Ok(hip_free.min(pci_free))
+    }
+
     pub(super) fn physical_headroom(&self, reserve: usize) -> Result<super::cache::Headroom> {
         let (hip_free, pci_free) = crate::driver::device_free(&self.ctx, &self.sysfs)?;
         // The annex is free for whoever needs it (see `annex`).

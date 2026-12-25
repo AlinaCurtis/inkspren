@@ -872,18 +872,19 @@ impl Spill {
 
     /// Gives the annex's VRAM back.
     pub(crate) fn release_annex(&mut self, stream: &Arc<Stream>) -> Result<()> {
-        let Some(annex) = self.annex.take() else {
+        if self.annex.is_none() {
             return Ok(());
-        };
-        if let StageMode::Cache(cache) = &mut self.mode {
-            cache.resize(self.cache_cap);
         }
-        // Queued kernels may still read its slots, and queued early copies write them.
+        // Queued kernels may still read its slots, and queued early copies write them. On an error
+        // the annex stays: nothing says that they are done.
         stream.synchronize()?;
         if let Some(prefetch) = &self.expert_prefetch {
             prefetch.copy.synchronize()?;
         }
-        Ok(annex.buffer.retire()?)
+        if let StageMode::Cache(cache) = &mut self.mode {
+            cache.resize(self.cache_cap);
+        }
+        Ok(self.annex.take().unwrap().buffer.retire()?)
     }
 
     pub(crate) fn pinned_host_bytes(&self) -> usize {

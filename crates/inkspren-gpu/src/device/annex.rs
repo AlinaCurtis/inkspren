@@ -6,7 +6,7 @@
 //! - `physical_headroom` counts it as free, so KV placement and prefill widths are planned as if
 //!   it weren't there;
 //! - `Engine::renew_annex` sizes it to leave room for everything decode allocates until a
-//!   given row, and renews it there;
+//!   given row, and renews it there, or earlier if another program takes the room;
 //! - whatever else allocates (prefill, a restore, a second request) releases it first.
 use super::*;
 

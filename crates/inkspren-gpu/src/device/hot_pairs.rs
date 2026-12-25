@@ -182,11 +182,15 @@ impl Device {
         }
     }
 
-    pub(crate) fn finish_hot_turn(&mut self, eos: bool) -> Result<()> {
+    /// Ends a turn that decoded alone. An error while giving the annex back only gets a log line:
+    /// it must not end the server, and the next prefill asks for the annex again.
+    pub(crate) fn finish_hot_turn(&mut self, eos: bool) {
         if let Some(hot) = self.hot() {
             hot.learning.finish(eos);
         }
-        self.release_annex()
+        if let Err(error) = self.release_annex() {
+            eprintln!("[experts] event=annex_release_failed error={error:?}");
+        }
     }
 
     pub(crate) fn install_hot_pairs(
