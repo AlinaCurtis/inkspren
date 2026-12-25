@@ -150,6 +150,20 @@ fn resident_needs_wide() -> bool {
     *ON.get_or_init(|| std::env::var("INK_RESIDENT_NEEDS_WIDE").map_or(true, |v| v != "0"))
 }
 
+/// `INK_EXPERT_ANNEX_MIB`: the most VRAM the expert annex may take in decode (`device::annex`);
+/// 0 turns it off.
+fn annex_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let default = if cfg!(feature = "cuda") { 1024 } else { 0 };
+        std::env::var("INK_EXPERT_ANNEX_MIB")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(default)
+            << 20
+    })
+}
+
 fn validate_context_cap(cap: Option<usize>) -> Result<Option<usize>> {
     if cap.is_some_and(|n| !(64..=MAX_POSITION_ROWS).contains(&n)) {
         return Err(ScheduleError::ContextCapOutOfRange {
@@ -214,6 +228,10 @@ struct Engine {
     /// Optional one-shot token ban for the next `Session::choose` (used by tool-aware answer forcing).
     #[cfg(feature = "serve")]
     next_ban: Option<u32>,
+    /// The next decode step installs an expert annex (`device::annex`), if there is room.
+    annex_due: bool,
+    /// The row up to which the installed annex leaves room for the KV cache.
+    annex_until: usize,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -585,6 +603,8 @@ impl Engine {
             prefill,
             #[cfg(feature = "serve")]
             next_ban: None,
+            annex_due: false,
+            annex_until: 0,
         })
     }
 
@@ -1040,7 +1060,40 @@ impl Engine {
         )
     }
 
+    /// Fills spare VRAM with expert cache slots for decode from row `pos`.
+    fn renew_annex(&mut self, pos: usize) -> Result<()> {
+        // Rows to leave room for. The annex is sized again when decode has written them.
+        const ROWS: usize = 4096;
+        self.annex_due = false;
+        self.device.release_annex()?;
+        let limit = annex_limit();
+        let end = (pos + ROWS).min(self.position_limit());
+        let Some(pager) = self.pager.as_ref().filter(|_| limit != 0 && end > pos) else {
+            return Ok(());
+        };
+        let Some(pool) = pager.wht.as_ref() else {
+            return Ok(());
+        };
+        let slots = (0..N_SLOT).filter(|&slot| self.cache.is_full(slot));
+        let overhead = pager.allocated_workspace().0;
+        if let Some(spare) = pool.decode_spare(&self.device, overhead, slots, end)? {
+            self.annex_until = end;
+            self.device.install_annex(spare.min(limit), pos)?;
+        }
+        Ok(())
+    }
+
+    /// Prefill needs the annex's VRAM; the next decode step installs a new one.
+    fn yield_annex(&mut self) -> Result<()> {
+        if self.device.annex_bytes() != 0 {
+            self.annex_due = true;
+            self.device.release_annex()?;
+        }
+        Ok(())
+    }
+
     fn try_wide_prefill(&mut self, end: usize, new_ids: usize, _text_only: bool) -> Result<bool> {
+        self.yield_annex()?;
         let iq3 = self.model.uses_packed_iq();
         if !prefill::wide_prefill_eligible(self.prefill, new_ids)
             || (iq3 && !self.device.supports_wide_iq3())
@@ -1375,6 +1428,7 @@ impl Engine {
         mut readout: Option<LogitReadout<'_>>,
         images: &[ImageRows],
     ) -> Result<bool> {
+        self.yield_annex()?;
         let end = pos
             .checked_add(tokens.len())
             .ok_or(ScheduleError::PositionOverflow)?;
@@ -1612,6 +1666,7 @@ impl Session<'_> {
             None => self.choose(sampler)?,
         });
         let maximum = self.stats.gen_tokens + max;
+        self.engine.annex_due = true;
         let mut first = true;
         while !self.advance_decode(maximum, first, true, sampler, &mut on_token)? {
             first = false;
@@ -1711,6 +1766,10 @@ impl Session<'_> {
                 pager.promote_for_decode(&self.engine.device)?;
             }
         }
+        let expired = self.pos >= self.engine.annex_until && self.engine.device.annex_bytes() != 0;
+        if self.engine.annex_due || expired {
+            self.engine.renew_annex(self.pos)?;
+        }
         let greedy = sampler.greedy();
         if !greedy {
             self.engine.set_tokens(self.pos, &[token])?;
@@ -1755,6 +1814,7 @@ impl Session<'_> {
             .pos
             .checked_add(input.len())
             .ok_or(ScheduleError::PositionOverflow)?;
+        self.engine.yield_annex()?;
         self.engine.reserve(end)?;
         // If this retained turn will require migration, do it while no writes from
         // the turn exist. The pending token remains outside the committed rows.
@@ -1894,10 +1954,12 @@ impl InferenceSession for Session<'_> {
         }
         self.engine.device.begin_hot_turn();
         let result = self.generate_turn(first, max, sampler, on_token);
-        self.engine
+        let annex = self
+            .engine
             .device
             .finish_hot_turn(result.is_ok() && self.pending == Some(self.eos));
         result?;
+        annex?;
         #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
         let elapsed = started.elapsed();
         #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]

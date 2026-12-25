@@ -88,6 +88,7 @@ pub(super) fn decode(
 ) -> Result<bool, Failure> {
     if begin_solo {
         session.engine.device.begin_hot_turn();
+        session.engine.annex_due = true;
     }
     let mut failure = None;
     let first = session.stats.gen_tokens == 0;

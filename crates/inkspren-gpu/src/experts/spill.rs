@@ -2,6 +2,7 @@ use crate::experts::dispatch::{stack_span, ExpertRows};
 use crate::model::{
     Iq3Experts, RuntimeModel, E, FF, LOOP_END, LOOP_START, NEXP, N_PHYS, TOPK,
 };
+use crate::cache::DedicatedBuffer;
 use crate::experts::{ExpertAddress, StackFence};
 use crate::Result;
 use crate::driver::{
@@ -387,6 +388,18 @@ impl LruCache {
         self.prefetch_hits = 0;
     }
 
+    /// Adds or drops slots at the end. The experts of dropped slots are forgotten.
+    fn resize(&mut self, cap: usize) {
+        for slot in self.slots.iter().skip(cap) {
+            if let Some((layer, expert)) = slot.entry {
+                self.lookup[layer][expert] = None;
+                self.table_dirty = true;
+            }
+        }
+        self.slots.resize(cap, EMPTY_SLOT);
+        self.zero_from.resize(cap, [None; 2]);
+    }
+
     /// Pin all current-step hits before selecting victims, then allocate/evict LRU
     /// slots for misses. Returns `(hits, misses, evicted_and_loaded_slots)` where
     /// each entry in the returned Vec is `(expert_id, slot_index)` for a newly loaded miss.
@@ -500,7 +513,7 @@ enum ExpertSource<'a> {
     Packed(&'a RuntimeModel, usize),
 }
 
-/// Queues expert `e` of `bank` into cache slot `slot` on `stream`: each stack part's bytes,
+/// Queues expert `e` of `bank` into cache slot `slot` of `stage` on `stream`: each stack part's bytes,
 /// then the guard bytes not known to be zero (see `guard_to_clear`). Returns bytes copied.
 #[allow(clippy::too_many_arguments)]
 fn upload_expert(
@@ -667,9 +680,35 @@ pub(crate) struct Staged<'a> {
     pub(crate) fence: Option<StackFence<'a>>,
 }
 
+/// An annex smaller than this isn't worth its allocation.
+const MIN_ANNEX_SLOTS: usize = 16;
+
 /// Prefill steps with at least this many live rows prefetch whole cold banks. A 256-row
 /// chunk routes to about three quarters of a bank's experts.
 pub(crate) const PREFETCH_MIN_ROWS: usize = 128;
+
+/// More slots for the decode cache in VRAM that is free for now (see `device::annex`).
+struct Annex {
+    buffer: DedicatedBuffer<u8>,
+    slots: usize,
+}
+
+/// The buffer that holds cache slot `slot`, and the slot's index in it: the stage has the first
+/// `cap` slots, the annex the rest.
+fn slot_home<'a>(
+    stage: &'a mut Buffer<u8>,
+    annex: &'a mut Option<Annex>,
+    cap: usize,
+    slot: usize,
+) -> (&'a mut Buffer<u8>, usize) {
+    match annex {
+        Some(annex) if slot >= cap => (annex.buffer.buffer_mut(), slot - cap),
+        _ => {
+            assert!(slot < cap, "cache slot without a buffer");
+            (stage, slot)
+        }
+    }
+}
 
 pub(crate) struct Spill {
     stream: Arc<Stream>,
@@ -681,7 +720,9 @@ pub(crate) struct Spill {
     table_host: HostBuffer<ExpertAddress>,
     gu_slot: usize,
     slot_bytes: usize,
+    /// Cache slots in the stage.
     cache_cap: usize,
+    annex: Option<Annex>,
     lru_enabled: bool,
     mode: StageMode,
     /// Bank-mode key `(layer, loaded)` of the address table on the device, if any.
@@ -766,6 +807,7 @@ impl Spill {
             gu_slot,
             slot_bytes,
             cache_cap,
+            annex: None,
             lru_enabled,
             mode: StageMode::Bank {
                 layer: None,
@@ -802,6 +844,48 @@ impl Spill {
     pub(crate) fn bytes(&self) -> usize {
         self.stage.len()
     }
+    pub(crate) fn annex_bytes(&self) -> usize {
+        self.annex.as_ref().map_or(0, |annex| annex.slots * self.slot_bytes)
+    }
+
+    /// Adds as many cache slots as fit into `spare` bytes of VRAM. Returns how many.
+    pub(crate) fn install_annex(&mut self, stream: &Arc<Stream>, spare: usize) -> Result<usize> {
+        assert!(self.annex.is_none());
+        if !self.lru_enabled {
+            return Ok(0);
+        }
+        // More slots than experts are never filled.
+        let experts = self.banks.iter().flatten().count() * NEXP;
+        let slots = (spare / self.slot_bytes).min(experts.saturating_sub(self.cache_cap));
+        if slots < MIN_ANNEX_SLOTS {
+            return Ok(0);
+        }
+        let Some(buffer) = DedicatedBuffer::allocate_words(stream, slots * self.slot_bytes)? else {
+            return Ok(0);
+        };
+        self.annex = Some(Annex { buffer, slots });
+        if let StageMode::Cache(cache) = &mut self.mode {
+            cache.resize(self.cache_cap + slots);
+        }
+        Ok(slots)
+    }
+
+    /// Gives the annex's VRAM back.
+    pub(crate) fn release_annex(&mut self, stream: &Arc<Stream>) -> Result<()> {
+        let Some(annex) = self.annex.take() else {
+            return Ok(());
+        };
+        if let StageMode::Cache(cache) = &mut self.mode {
+            cache.resize(self.cache_cap);
+        }
+        // Queued kernels may still read its slots, and queued early copies write them.
+        stream.synchronize()?;
+        if let Some(prefetch) = &self.expert_prefetch {
+            prefetch.copy.synchronize()?;
+        }
+        Ok(annex.buffer.retire()?)
+    }
+
     pub(crate) fn pinned_host_bytes(&self) -> usize {
         self.pinned.iter().flatten().map(|p| p.len).sum()
     }
@@ -885,8 +969,9 @@ impl Spill {
             });
 
         let want_count = want.count_ones() as usize;
-        let use_cache =
-            self.lru_enabled && count <= 16 && want_count <= self.cache_cap && self.cache_cap > 0;
+        let cap = self.cache_cap;
+        let slots = cap + self.annex.as_ref().map_or(0, |annex| annex.slots);
+        let use_cache = self.lru_enabled && count <= 16 && want_count <= cap && cap > 0;
 
         // Retire a prefetch before this stream writes the stage, unless it filled this
         // bank: then gate_up waits here and down inside the submit, before its kernels.
@@ -909,7 +994,7 @@ impl Spill {
 
         if use_cache {
             if !matches!(self.mode, StageMode::Cache(_)) {
-                self.mode = StageMode::Cache(LruCache::new(self.cache_cap));
+                self.mode = StageMode::Cache(LruCache::new(slots));
             }
             let StageMode::Cache(cache) = &mut self.mode else {
                 unreachable!()
@@ -927,14 +1012,15 @@ impl Spill {
                 };
                 let stage_res: Result<()> = (|| {
                     for &(e, slot) in &to_load {
+                        let (buffer, at) = slot_home(&mut self.stage, &mut self.annex, cap, slot);
                         self.traffic.bytes += upload_expert(
                             stream,
-                            &mut self.stage,
+                            buffer,
                             layout,
                             bank,
                             &source,
                             e,
-                            slot,
+                            at,
                             &mut cache.zero_from[slot],
                         )?;
                     }
@@ -950,19 +1036,23 @@ impl Spill {
             }
 
             if !cache.table_serves(layer, want) {
-                let stage_base = {
-                    let (base, _stage_borrow) = self.stage.device_ptr(stream);
+                let base = |buffer: &Buffer<u8>| {
+                    let (base, _borrow) = buffer.device_ptr(stream);
                     crate::driver::address(base)
                 };
+                let stage_base = base(&self.stage);
+                let annex_base = self.annex.as_ref().map(|annex| base(annex.buffer.buffer()));
                 let host_table = self.table_host.as_mut_slice()?;
                 for (expert, entry) in host_table.iter_mut().enumerate() {
                     if want & (1u128 << expert) != 0 {
                         let slot = cache.lookup[layer][expert].expect("loaded in cache");
-                        let slot_base = slot * self.slot_bytes;
-                        *entry = ExpertAddress {
-                            gu: stage_base + slot_base as u64,
-                            down: stage_base + (slot_base + self.gu_slot) as u64,
+                        let at = if slot < cap {
+                            stage_base + (slot * self.slot_bytes) as u64
+                        } else {
+                            let base = annex_base.expect("cache slot without a buffer");
+                            base + ((slot - cap) * self.slot_bytes) as u64
                         };
+                        *entry = ExpertAddress { gu: at, down: at + self.gu_slot as u64 };
                     } else {
                         *entry = ExpertAddress { gu: 0, down: 0 };
                     }
@@ -991,14 +1081,15 @@ impl Spill {
                         copy.wait(&prefetch.demand_queued)?;
                         let mut bytes = 0;
                         for &(e, slot) in &loads {
+                            let (buffer, at) = slot_home(&mut self.stage, &mut self.annex, cap, slot);
                             bytes += upload_expert(
                                 &copy,
-                                &mut self.stage,
+                                buffer,
                                 layout,
                                 next_bank,
                                 &source,
                                 e,
-                                slot,
+                                at,
                                 &mut cache.zero_from[slot],
                             )?;
                         }
@@ -1388,6 +1479,37 @@ mod tests {
         cache.table_written(23, 0b0011);
         assert!(cache.table_serves(23, 0b0011));
         assert!(!cache.table_serves(22, 0b0011));
+    }
+
+    #[test]
+    fn annex_slots_come_and_go_without_disturbing_the_stage_slots() {
+        let bits = |experts: Range<usize>| experts.fold(0u128, |all, e| all | 1 << e);
+        let mut cache = LruCache::new(8);
+        cache.step(18, bits(0..8));
+        cache.table_written(18, bits(0..8));
+        // Growing keeps every expert where it was; the next misses take the new slots.
+        cache.resize(24);
+        assert!(cache.table_serves(18, bits(0..8)));
+        let (hits, misses, loads) = cache.step(19, bits(0..16));
+        assert_eq!((hits, misses), (0, 16));
+        assert_eq!(loads.iter().map(|&(_, slot)| slot).collect::<Vec<_>>(), (8..24).collect::<Vec<_>>());
+        cache.table_written(19, bits(0..16));
+        cache.zero_from[20] = [Some(7); 2];
+        // Shrinking forgets what the dropped slots held, and the table that points to them.
+        cache.resize(8);
+        assert!(!cache.table_serves(19, bits(0..16)));
+        assert_eq!(cache.lookup[19], [None; NEXP]);
+        assert_eq!(cache.step(18, bits(0..8)).0, 8);
+        // New memory: nothing is known to be zero.
+        cache.resize(24);
+        assert_eq!(cache.zero_from[20], [None; 2]);
+        // An annex that was never filled leaves the table alone.
+        let mut cache = LruCache::new(8);
+        cache.resize(24);
+        cache.step(18, bits(0..8));
+        cache.table_written(18, bits(0..8));
+        cache.resize(8);
+        assert!(cache.table_serves(18, bits(0..8)));
     }
 
     #[test]

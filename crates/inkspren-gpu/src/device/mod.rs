@@ -251,6 +251,7 @@ fn expert_staging_coalesces_only_selected_consecutive_runs() {
     );
 }
 
+mod annex;
 mod hot_pairs;
 
 struct WeightCache {
@@ -1525,11 +1526,13 @@ impl Device {
 
     pub(super) fn physical_headroom(&self, reserve: usize) -> Result<super::cache::Headroom> {
         let (hip_free, pci_free) = crate::driver::device_free(&self.ctx, &self.sysfs)?;
-        Ok(super::cache::Headroom {
+        // The annex is free for whoever needs it (see `annex`).
+        let headroom = super::cache::Headroom {
             hip_free,
             pci_free,
             reserve_bytes: LIVE_HEADROOM + reserve,
-        })
+        };
+        Ok(headroom.with_reclaim(self.annex_bytes()))
     }
 
     pub(super) fn pager_headroom(
@@ -2878,7 +2881,7 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
-        if self.wide.is_some() || self.hot_pair_bytes() != 0 {
+        if self.wide.is_some() || self.hot_pair_bytes() != 0 || self.annex_bytes() != 0 {
             fence_for_drop(&self.stream);
         }
         if self.has_decode_graphs() {

@@ -182,10 +182,11 @@ impl Device {
         }
     }
 
-    pub(crate) fn finish_hot_turn(&mut self, eos: bool) {
+    pub(crate) fn finish_hot_turn(&mut self, eos: bool) -> Result<()> {
         if let Some(hot) = self.hot() {
             hot.learning.finish(eos);
         }
+        self.release_annex()
     }
 
     pub(crate) fn install_hot_pairs(
@@ -216,7 +217,9 @@ impl Device {
         }
     }
 
+    /// Gives back all VRAM that only makes decode faster: the hot pairs and the annex.
     pub(crate) fn release_hot_pairs(&mut self) -> Result<()> {
+        self.release_annex()?;
         if self.hot_pair_bytes() == 0 {
             return Ok(());
         }

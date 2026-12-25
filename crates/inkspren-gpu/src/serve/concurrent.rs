@@ -847,7 +847,7 @@ impl Scheduler<'_> {
                     }
                     incumbent.solo_prefill_planned = false;
                     if std::mem::take(&mut incumbent.solo_decode_started) {
-                        self.engine.device.finish_hot_turn(false);
+                        self.engine.device.finish_hot_turn(false)?;
                         self.engine.device.release_hot_pairs()?;
                     }
                 }
@@ -1129,7 +1129,7 @@ impl Scheduler<'_> {
             if request.solo_decode_started {
                 self.engine
                     .device
-                    .finish_hot_turn(terminal.is_ok() && request.live.pending == Some(self.tk.eos));
+                    .finish_hot_turn(terminal.is_ok() && request.live.pending == Some(self.tk.eos))?;
             }
             if matches!(&terminal, Err(Failure::Internal(_))) {
                 // Native expert failure status belongs to the one shared scratch owner.
@@ -1259,7 +1259,7 @@ impl Scheduler<'_> {
             self.engine.device.stream.synchronize()?;
             while let Some(request) = self.requests.pop_front() {
                 if request.solo_decode_started {
-                    self.engine.device.finish_hot_turn(false);
+                    self.engine.device.finish_hot_turn(false)?;
                 }
                 self.budget.release(request.waiting.charge);
                 request.finish(

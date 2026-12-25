@@ -1340,6 +1340,46 @@ impl Pool {
         Ok(fits && arena_room >= scratch)
     }
 
+    /// VRAM that decode from here to row `end` won't need, or `None` if this pool has spilled
+    /// pages or would spill some on the way: then its cold cache wants the VRAM.
+    pub(crate) fn decode_spare(
+        &self,
+        device: &Device,
+        overhead: usize,
+        slots: impl Iterator<Item = usize>,
+        end: usize,
+    ) -> Result<Option<usize>> {
+        if self.trial.is_some() || self.recent.is_some() || self.cold.bytes() != [0, 0] {
+            return Ok(None);
+        }
+        let mut payload = 0;
+        let mut workspace =
+            self.next_partial_bytes(end) + self.fetch_growth(end)? * size_of::<u32>();
+        if let Some(selection) = &self.selection {
+            workspace += selection.scratch_growth_bytes(end);
+        }
+        for slot in slots {
+            let (count, table) = self.page_growth(slot, end)?;
+            payload += count;
+            workspace += table * size_of::<u64>();
+            workspace += self
+                .selection
+                .as_ref()
+                .map_or(0, |s| s.summary_growth(slot, end) * size_of::<u32>());
+        }
+        let reserve = self.cold.staging_pending_bytes()
+            + self
+                .cold
+                .proportional_cache_reserve_bytes(self.pages + payload, self.payload_cap);
+        let needed = physical_prefill_bytes(workspace, payload, self.mode.page_bytes());
+        let room = device.pager_headroom(overhead + self.allocation(), reserve)?.available();
+        if needed > room || payload > self.payload_room(room - workspace) {
+            return Ok(None);
+        }
+        // The reserve is for a cold cache, which only a spill needs, so an annex may use it.
+        Ok(Some(device.physical_headroom(0)?.available() - needed))
+    }
+
     /// Physical VRAM reserve required for KV metadata, cold staging/cache, and a minimal
     /// unsealed working window when running wide prefill over a spilling prompt.
     pub fn spilling_prefill_reserve_bytes(
