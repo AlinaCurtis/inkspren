@@ -17,6 +17,9 @@ pub const T_IQ3_XXS: u32 = 18;
 pub const T_IQ1_S: u32 = 19;
 pub const T_IQ4_XS: u32 = 23;
 pub const T_Q2_0: u32 = 42;
+/// Our trellis code for routed `down` tables (prototype; kernels/routed_tcq.hip). One block is a
+/// row of 1,152 weights; the bytes of an expert's rows are interleaved.
+pub const T_TCQ9: u32 = 1009;
 pub const T_IQ4_NL: u32 = 20;
 pub const T_IQ2_S: u32 = 22;
 pub const T_NVFP4: u32 = 40;
@@ -42,6 +45,7 @@ pub fn type_block(t: u32) -> (usize, usize) {
         T_IQ1_S => (50, 256),
         T_IQ4_XS => (136, 256),
         T_Q2_0 => (18, 64),
+        T_TCQ9 => (326, 1152),
         _ => panic!("unsupported ggml type {t}"),
     }
 }
@@ -52,7 +56,7 @@ pub fn type_name(t: u32) -> &'static str {
         T_Q4_K => "Q4_K", T_Q5_K => "Q5_K", T_Q6_K => "Q6_K",
         T_IQ2_XXS => "IQ2_XXS", T_IQ2_XS => "IQ2_XS", T_IQ3_XXS => "IQ3_XXS",
         T_IQ4_NL => "IQ4_NL", T_IQ2_S => "IQ2_S", T_NVFP4 => "NVFP4",
-        T_IQ1_S => "IQ1_S", T_IQ4_XS => "IQ4_XS", T_Q2_0 => "Q2_0", _ => "?",
+        T_IQ1_S => "IQ1_S", T_IQ4_XS => "IQ4_XS", T_Q2_0 => "Q2_0", T_TCQ9 => "TCQ9", _ => "?",
     }
 }
 

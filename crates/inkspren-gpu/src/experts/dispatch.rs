@@ -19,6 +19,8 @@ pub(crate) enum DownFormat {
     Nvfp4,
     Iq4Nl,
     Q2_0,
+    /// Trellis code, kernels in `routed_tcq.hip` (CUDA only).
+    Tcq9,
 }
 
 impl GuFormat {
@@ -54,13 +56,14 @@ impl GuFormat {
 }
 
 impl DownFormat {
-    pub(crate) const ALL: [Self; 3] = [Self::Nvfp4, Self::Iq4Nl, Self::Q2_0];
+    pub(crate) const ALL: [Self; 4] = [Self::Nvfp4, Self::Iq4Nl, Self::Q2_0, Self::Tcq9];
 
     pub(crate) fn suffix(self) -> &'static str {
         match self {
             Self::Nvfp4 => "nvfp4",
             Self::Iq4Nl => "iq4_nl",
             Self::Q2_0 => "q2_0",
+            Self::Tcq9 => "tcq9",
         }
     }
 
@@ -70,6 +73,7 @@ impl DownFormat {
             T_NVFP4 => Self::Nvfp4,
             T_IQ4_NL => Self::Iq4Nl,
             T_Q2_0 => Self::Q2_0,
+            T_TCQ9 => Self::Tcq9,
             _ => unreachable!("bound routed down format {ty}"),
         }
     }

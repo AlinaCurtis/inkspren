@@ -153,15 +153,15 @@ struct PairGu {
 
 struct Q8Down {
     quantize: Function,
-    projection: [MatrixProjection; 3],
-    pair: [MatrixProjection; 3],
+    projection: [MatrixProjection; 4],
+    pair: [MatrixProjection; 4],
 }
 
 struct Matrix {
     group: Function,
     group_tail: Function,
     gu: [MatrixProjection; 5],
-    down: [MatrixProjection; 3],
+    down: [MatrixProjection; 4],
     sparse: Option<SparseProjection>,
     q8_gu: Option<Q8Gu>,
     q8_down: Option<Q8Down>,
@@ -170,7 +170,7 @@ struct Matrix {
 
 struct SparseProjection {
     gu: [MatrixProjection; 5],
-    down: [MatrixProjection; 3],
+    down: [MatrixProjection; 4],
 }
 
 struct Projection {
@@ -257,7 +257,7 @@ impl WideExpertScratch {
 pub(super) struct NativeExperts {
     stream: Arc<Stream>,
     gu: [Projection; 5],
-    down: [Projection; 3],
+    down: [Projection; 4],
     reduce: Function,
     reduce_post: Function,
     reduce_post_prefix: Function,
@@ -287,7 +287,12 @@ impl NativeExperts {
             ctx,
             include_bytes!(concat!(env!("OUT_DIR"), "/routed_gu.module")),
         )?;
+        let tcq = crate::driver::load_module(
+            ctx,
+            include_bytes!(concat!(env!("OUT_DIR"), "/routed_tcq.module")),
+        )?;
         let projection = |name: &str| -> Result<Projection> {
+            let module = if name.ends_with("tcq9") { &tcq } else { &module };
             Ok(Projection {
                 direct: module.load_function(&format!("k_routed_{name}_direct"))?,
                 indirect: module.load_function(&format!("k_routed_{name}_indirect"))?,
@@ -300,6 +305,12 @@ impl NativeExperts {
             let suffix = if bounded { "_bounded" } else { "" };
             let v2 = moe_v2_suffix(std::env::var_os("INK_MOE_V2").as_deref());
             let projection = |family: &str, name: &str| -> Result<MatrixProjection> {
+                // The trellis format has one grouped kernel for both grids and no FP16 matrix kernel.
+                let (module, family, suffix) = if name.ends_with("tcq9") {
+                    (&tcq, "grouped", "")
+                } else {
+                    (&module, family, suffix)
+                };
                 Ok(MatrixProjection {
                     direct: module.load_function(&format!("k_{family}_{name}_direct{suffix}"))?,
                     indirect: module
@@ -370,6 +381,12 @@ impl NativeExperts {
                         include_bytes!(concat!(env!("OUT_DIR"), "/routed_down_q8.module")),
                     )?;
                     let load = |t: &str, suffix: &str| -> Result<_> {
+                        let (module, suffix) = match (t, suffix) {
+                            ("tcq9", "") => (&tcq, "_v2"),
+                            ("tcq9", "_pair") => (&tcq, "_pair_v2"),
+                            ("tcq9", _) => (&tcq, suffix),
+                            _ => (&module, suffix),
+                        };
                         Ok(MatrixProjection {
                             direct: module
                                 .load_function(&format!("k_routed_down_mmq_{t}_direct{suffix}"))?,
@@ -659,8 +676,11 @@ impl NativeExperts {
             && !matrix_enabled
             && rows.tokens <= super::routed_mmvq::MAX_GROUPED_TOKENS;
         let mmvq_gu = self.mmvq.is_some() && ((generation && !grouped) || mmvq_grouped);
+        // Trellis tables: 32 output rows per block. Only down + post has a decode kernel of its own.
+        let tcq = df == DownFormat::Tcq9;
         let mmvq_down = self.mmvq.as_ref().is_some_and(|(_, full)| *full)
-            && ((generation && !grouped) || mmvq_grouped);
+            && ((generation && !grouped) || mmvq_grouped)
+            && (!tcq || (!grouped && post.is_some()));
         // All scratch belongs to this stream. Each valid reduction operand is published in its original slot.
         unsafe {
             if grouped {
@@ -872,7 +892,7 @@ impl NativeExperts {
                 } else {
                     call.arg(&row);
                 }
-                call.launch(grid((E / 4) as u32, proj_y, 1))?;
+                call.launch(grid((if tcq { E / 32 } else { E / 4 }) as u32, proj_y, 1))?;
             }
 
             if let Some(m) = matrix {
@@ -901,7 +921,15 @@ impl NativeExperts {
                     if paired {
                         call.arg(&matrix_max);
                     }
-                    call.launch(grid((E / 64) as u32, wide_matrix_y, 1))?;
+                    call.launch(if tcq {
+                        LaunchConfig {
+                            grid_dim: ((E / 128) as u32, wide_matrix_y, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        }
+                    } else {
+                        grid((E / 64) as u32, wide_matrix_y, 1)
+                    })?;
                 } else {
                     stream
                         .launch_builder(m.down[di].kernel(indirect))

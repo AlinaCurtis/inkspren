@@ -16,9 +16,9 @@ pub(crate) struct RoutedMmvq {
     /// Output rows per 128-thread block of the `gu` kernels.
     gu_rows: usize,
     grouped_gu: [Function; 5],
-    down: [Function; 3],
-    grouped_down: [Function; 3],
-    down_post: [Function; 3],
+    down: [Option<Function>; 4],
+    grouped_down: [Option<Function>; 4],
+    down_post: [Function; 4],
     /// Output rows per block of the `down_post` kernels (2 for v1).
     down_post_rows: usize,
     // GU finishes reading before down replaces the groups on the same stream.
@@ -41,6 +41,10 @@ impl RoutedMmvq {
             include_bytes!(concat!(env!("OUT_DIR"), "/routed_mmvq.module")),
         )?;
         let load = |name: &str| -> Result<Function> { Ok(module.load_function(name)?) };
+        let tcq = crate::driver::load_module(
+            ctx,
+            include_bytes!(concat!(env!("OUT_DIR"), "/routed_tcq.module")),
+        )?;
         let (gu_suffix, gu_rows) = gu_kernel();
         let (down_suffix, down_post_rows) = down_post_kernel();
         Ok(Self {
@@ -55,12 +59,19 @@ impl RoutedMmvq {
                 load(&format!("k_mmvq_grouped_gu_{}", f.suffix()))
             })?,
             down: load_formats(DownFormat::ALL, |f| {
-                load(&format!("k_mmvq_down_{}", f.suffix()))
+                (f != DownFormat::Tcq9)
+                    .then(|| load(&format!("k_mmvq_down_{}", f.suffix())))
+                    .transpose()
             })?,
             grouped_down: load_formats(DownFormat::ALL, |f| {
-                load(&format!("k_mmvq_grouped_down_{}", f.suffix()))
+                (f != DownFormat::Tcq9)
+                    .then(|| load(&format!("k_mmvq_grouped_down_{}", f.suffix())))
+                    .transpose()
             })?,
             down_post: load_formats(DownFormat::ALL, |f| {
+                if f == DownFormat::Tcq9 {
+                    return Ok(tcq.load_function("k_mmvq_down_post_tcq9")?);
+                }
                 load(&format!("k_mmvq_down_post_{}{down_suffix}", f.suffix()))
             })?,
             down_post_rows,
@@ -126,7 +137,7 @@ impl RoutedMmvq {
         self.quantize_down(act)?;
         unsafe {
             self.stream
-                .launch_builder(&self.down[format])
+                .launch_builder(self.down[format].as_ref().expect("format with a decode down kernel"))
                 .arg(&weights.stack)
                 .arg(&weights.table)
                 .arg(arena)
@@ -153,6 +164,13 @@ impl RoutedMmvq {
         post: PostOffsets,
     ) -> Result<()> {
         self.quantize_down(act)?;
+        // The trellis kernel spreads its work over one block of 512 threads per SM (RTX 2080: 46).
+        #[cfg(feature = "cuda")]
+        let (blocks, threads) = if format == DownFormat::Tcq9 as usize {
+            (46, 512)
+        } else {
+            (E / self.down_post_rows, TOPK * (FF / GROUP_COLS))
+        };
         unsafe {
             self.stream
                 .launch_builder(&self.down_post[format])
@@ -169,11 +187,11 @@ impl RoutedMmvq {
                 .arg(&post)
                 .launch(LaunchConfig {
                     #[cfg(feature = "cuda")]
-                    grid_dim: ((E / self.down_post_rows) as u32, 1, 1),
+                    grid_dim: (blocks as u32, 1, 1),
                     #[cfg(not(feature = "cuda"))]
                     grid_dim: (E as u32, 1, 1),
                     #[cfg(feature = "cuda")]
-                    block_dim: ((TOPK * (FF / GROUP_COLS)) as u32, 1, 1),
+                    block_dim: (threads as u32, 1, 1),
                     #[cfg(not(feature = "cuda"))]
                     block_dim: (TOPK as u32 * 32, 1, 1),
                     shared_mem_bytes: 0,
@@ -249,7 +267,7 @@ impl RoutedMmvq {
                 .arg(&mut self.scratch)
                 .launch(grid((FF / GROUP_COLS).div_ceil(16), assignments))?;
             self.stream
-                .launch_builder(&self.grouped_down[format])
+                .launch_builder(self.grouped_down[format].as_ref().expect("format with a grouped decode kernel"))
                 .arg(&weights.stack)
                 .arg(&weights.table)
                 .arg(&self.scratch)
@@ -755,7 +773,7 @@ mod tests {
             residual: (2 * TOPK) as u32,
             out: out_off as u32,
         };
-        for (fi, format) in DownFormat::ALL.into_iter().enumerate() {
+        for (fi, format) in DownFormat::ALL.into_iter().filter(|f| *f != DownFormat::Tcq9).enumerate() {
             let (block, rb) = match fi {
                 0 => (36usize, 648usize),
                 1 => (18, 648),

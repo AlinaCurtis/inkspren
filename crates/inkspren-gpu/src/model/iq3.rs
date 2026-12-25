@@ -1,7 +1,7 @@
 use super::*;
 use inkspren_core::gguf::{
     type_block, T_BF16, T_IQ1_S, T_IQ2_S, T_IQ2_XS, T_IQ2_XXS, T_IQ3_XXS, T_IQ4_NL, T_IQ4_XS,
-    T_NVFP4, T_Q2_0, T_Q5_K,
+    T_NVFP4, T_Q2_0, T_Q5_K, T_TCQ9,
 };
 use std::collections::HashSet;
 use smol_str::SmolStr;
@@ -287,7 +287,8 @@ fn mmq(set: &mut SetPlanner, g: &Gguf, name: &str, tys: &[u32], ne: &[u64]) -> R
     let k = t.ne[0] as usize;
     let extra = k.next_multiple_of(512) - k;
     let (bytes, elements) = type_block(t.ty);
-    assert!(extra.is_multiple_of(elements));
+    // TCQ9 kernels never read past the stack, so that type gets no padding (384 weights are less than a block).
+    assert!(t.ty == T_TCQ9 || extra.is_multiple_of(elements));
     Ok(set.place(t, extra / elements * bytes))
 }
 
@@ -321,7 +322,7 @@ pub(super) fn mixed_experts(
         set,
         g,
         &format!("{prefix}down_exps.weight"),
-        &[T_NVFP4, T_Q2_0],
+        &[T_NVFP4, T_Q2_0, T_TCQ9],
         &DOWN_SHAPE,
     )?;
     let gate_scale = format!("{prefix}gate_up_exps.scale");
