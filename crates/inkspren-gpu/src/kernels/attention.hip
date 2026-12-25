@@ -461,13 +461,30 @@ INK_KERNEL(k_verify_swa_kv_prepare) {
 #endif
 #endif
 
+// CUDA, FP16 cache, decode: a wave reads its 8 K rows and its 8 V rows of an iteration as whole rows. K goes
+// through shared memory to the lanes that score it. V loads while the scores run, and the next K while V is
+// summed. Scores and sums keep their order: bit-identical. (Loading further ahead was slower.)
+#if defined(__CUDACC__) && !defined(INK_KV8) && !defined(INK_FULL_ATTN_ONLY) && !defined(INK_SWA_ATTN_ONLY)
+#define INK_ATTN_ROWS 1
+#endif
+
 struct AttentionLds {
     float4 qs4[3][HD / 4];
     alignas(16) float rs[3][NREL];
     alignas(16) float kc[HD], vc[HD];
     float red[4][8];
     float ms[4][3], ls[4][3];
+#ifdef INK_ATTN_ROWS
+    // One wave's K rows during its loop, its partial outputs after it. Waves leave the loop at
+    // different times, so the two may only share memory within a wave.
+    union Wave {
+        hv4 k[HD / 16][32];
+        float4 os[3][32];
+        __device__ __forceinline__ Wave() {}
+    } wave[4];
+#else
     float4 os[4][3][32];
+#endif
 };
 
 struct MasterHistory {
@@ -502,6 +519,43 @@ __device__ __forceinline__ float4 load_history4(const half *base, uint d) {
 #endif
 }
 
+#ifdef INK_ATTN_ROWS
+// The K or V rows of one wave iteration, dims [4*lane, 4*lane+4) of each in every lane.
+struct WaveRows {
+    hv4 row[8];
+
+    template<bool Sliding, bool Shared>
+    __device__ __forceinline__ void load(
+        const AttnArgs &a, const half *KV, uint g, uint jb, uint j1, uint lane, bool value,
+        SlidingHistory history, MasterHistory master
+    ) {
+        const uint idx = KVIDX(a.first_pos + jb);
+#pragma unroll
+        for (uint ks = 0; ks < 8; ks++) {
+            const uint jq = jb + ks, pq = a.first_pos + jq;
+            // The same in every lane. This token's row is in kc / vc.
+            if (jq >= j1 || pq == a.pos) {
+                row[ks] = hv4{};
+                continue;
+            }
+            const half *at;
+            if constexpr (Sliding || Shared) {
+                at = history_row<Sliding, Shared>(a, KV, g, pq, value, history, master);
+            } else {
+                const uint next = idx + ks;  // one division per iteration, not one per row
+                at = KV + (value ? a.v_base : a.k_base) + KVROW(g, a.ring && next >= a.cap ? next - a.cap : next);
+            }
+            row[ks] = *reinterpret_cast<const hv4 *>(at + lane * 4);
+        }
+    }
+    // Dims [32*pp + 4*c, +4) of key kk. Rotating the keys by c spreads both the rows written and the
+    // columns read over all shared-memory banks.
+    __device__ __forceinline__ static uint column(uint kk, uint pp, uint c) {
+        return ((kk + c) & 7u) * 4u + pp;
+    }
+};
+#endif
+
 struct MsAttnArgs {
     AttnArgs attn;
     uint key_write, tick, ticks_off;
@@ -515,7 +569,11 @@ __device__ __forceinline__ void attn_partial(
     const MsAttnArgs *ms = nullptr, const int *ticks = nullptr
 ) {
     const uint tid = threadIdx.x, sg = tid >> 5, lane = tid & 31;
+#ifdef INK_ATTN_ROWS
+    auto &[qs4, rs, kc, vc, red, ms_, ls_, wave] = lds;
+#else
     auto &[qs4, rs, kc, vc, red, ms_, ls_, os_] = lds;
+#endif
 
     const uint j0 = sp * a.kps, j1 = min(a.nkeys, j0 + a.kps);
     const bool owns = (j1 == a.nkeys) && a.noown == 0;
@@ -607,7 +665,21 @@ __device__ __forceinline__ void attn_partial(
     for (int h = 0; h < 3; h++) o[h] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 rl[3];
     for (int h = 0; h < 3; h++) rl[h] = *reinterpret_cast<const float4 *>(&rs[h][pp * 4]);
+#ifdef INK_ATTN_ROWS
+    WaveRows ks_rows, vs_rows;
+    ks_rows.template load<Sliding, Shared>(a, KV, g, j0 + sg * 8, j1, lane, false, history, master);
+#endif
+#ifdef INK_ATTN_ROWS
+#pragma unroll 1
+#endif
     for (uint jb = j0 + sg * 8; jb < j1; jb += 32) {
+#ifdef INK_ATTN_ROWS
+#pragma unroll
+        for (uint ks = 0; ks < 8; ks++)
+            wave[sg].k[lane & 7u][WaveRows::column(ks, lane >> 3, lane & 7u)] = ks_rows.row[ks];
+        __syncwarp();
+        vs_rows.template load<Sliding, Shared>(a, KV, g, jb, j1, lane, true, history, master);
+#endif
         const uint j = jb + kk;
         const bool valid = j < j1;
         const uint p = a.first_pos + min(j, j1 - 1);
@@ -618,12 +690,21 @@ __device__ __forceinline__ void attn_partial(
                 for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
             }
         } else {
+#ifdef INK_ATTN_ROWS
+#pragma unroll
+            for (int c = 0; c < 8; c++) {
+                const float4 kf = to_f4(wave[sg].k[c][WaveRows::column(kk, pp, c)]);
+                for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
+            }
+        }
+#else
             const half *kr = history_row<Sliding, Shared>(a, KV, g, p, false, history, master);
             for (int c = 0; c < 8; c++) {
                 const float4 kf = load_history4(kr, pp * 32 + c * 4);
                 for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
             }
         }
+#endif
         const uint d = Multistream
             ? (p == a.pos ? 0u : ms->tick - uint(ticks[ms->ticks_off + p]))
             : a.pos - p;
@@ -644,20 +725,38 @@ __device__ __forceinline__ void attn_partial(
             m[h] = mx;
             o[h] = scale4(o[h], sc_[h]);
         }
+#ifdef INK_ATTN_ROWS
+        ks_rows.template load<Sliding, Shared>(a, KV, g, jb + 32, j1, lane, false, history, master);
+#endif
         // V: lane owns dims [4*lane, 4*lane+4); 8 keys of this block
+#ifdef INK_ATTN_ROWS
+#pragma unroll
+#endif
         for (uint ks = 0; ks < 8; ks++) {
             const uint jq = jb + ks;
             if (jq >= j1) break;                    // true in every lane
             const uint pq = a.first_pos + jq;
             const float4 v = (pq == a.pos)
                 ? *reinterpret_cast<const float4 *>(&vc[lane * 4])
+#ifdef INK_ATTN_ROWS
+                : to_f4(vs_rows.row[ks]);
+#else
                 : load_history4(history_row<Sliding, Shared>(a, KV, g, pq, true, history, master), lane * 4);
+#endif
             for (int h = 0; h < 3; h++) o[h] = fma4(o[h], simd_shuffle(pr[h], (int) (ks * 4)), v);
         }
+#ifdef INK_ATTN_ROWS
+        __syncwarp();  // every lane has read its K columns before the next rows replace them
+#endif
     }
     // ---- merge the 4 waves' partial softmax states
     if (lane == 0) for (int h = 0; h < 3; h++) { ms_[sg][h] = m[h]; ls_[sg][h] = l[h]; }
-    for (int h = 0; h < 3; h++) os_[sg][h][lane] = o[h];
+#ifdef INK_ATTN_ROWS
+#define os_(s, h) wave[s].os[h]
+#else
+#define os_(s, h) os_[s][h]
+#endif
+    for (int h = 0; h < 3; h++) os_(sg, h)[lane] = o[h];
     __syncthreads();
     for (int h = 0; h < 3; h++) {
         float M = -INFINITY;
@@ -666,12 +765,13 @@ __device__ __forceinline__ void attn_partial(
         for (int s2 = 0; s2 < 4; s2++) {
             const float w = ms_[s2][h] == -INFINITY ? 0.0f : expf(ms_[s2][h] - M);
             L += w * ls_[s2][h];
-            O += w * reinterpret_cast<const float *>(os_[s2][h])[tid];
+            O += w * reinterpret_cast<const float *>(os_(s2, h))[tid];
         }
         float *P = A + a.part_off + ((g * 3 + h) * a.nsplit + a.sp0 + sp) * (HD + 2);
         if (tid == 0) { P[0] = M; P[1] = L; }
         P[2 + tid] = O;
     }
+#undef os_
 }
 
 #if defined(INK_TENSOR_ATTN_ONLY)
