@@ -453,8 +453,8 @@ impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
 
     /// Adds the state after a finished reply beside its conversation's other checkpoints,
     /// replacing the conversation's previous one. It must not cost anyone else a checkpoint:
-    /// without free room it takes the place of this request's own prompt-end checkpoint, which
-    /// it extends, and otherwise it is skipped.
+    /// without free room it takes the place of the conversation's own prompt-end checkpoint
+    /// (this request's, or an earlier one if this request saved none), and otherwise it is skipped.
     pub(super) fn publish_reply<E>(
         &mut self,
         slot: ReplySlot<K>,
@@ -477,7 +477,9 @@ impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
         {
             self.remove_logged(i, "superseded");
         }
-        let own = |entry: &Entry<K, M, R>| !entry.reply && !entry.anchor && entry.revision == slot.revision;
+        let own = |entry: &Entry<K, M, R>| {
+            !entry.reply && !entry.anchor && (entry.revision == slot.revision || same_fence(&entry.fence, &slot.fence))
+        };
         let metadata_bytes = metadata_bytes + slot.key_bytes;
         let bytes = metadata_bytes + payload_bytes;
         let fits = |ram: u64, entries: usize| {
@@ -657,6 +659,23 @@ impl<K: Eq + Clone, M, R: Payload> Claim<K, M, R> {
             revision: self.revision,
             fence: self.fence.clone(),
         }
+    }
+
+    /// Whether this request continues from the state after a reply.
+    pub(super) fn restored_reply(&self, parking: &Parking<K, M, R>) -> bool {
+        self.used
+            && self.source.as_ref().is_some_and(|(_, image)| {
+                parking.entries.iter().any(|entry| entry.reply && Rc::ptr_eq(&entry.image, image))
+            })
+    }
+
+    /// The conversation's saved prompt ends (not its replies).
+    pub(super) fn prompt_ends<'a>(&'a self, parking: &'a Parking<K, M, R>) -> impl Iterator<Item = &'a M> {
+        parking
+            .entries
+            .iter()
+            .filter(|entry| !entry.reply && same_fence(&entry.fence, &self.fence))
+            .map(|entry| &entry.image.metadata)
     }
 
     pub(super) fn has_candidate(&self) -> bool {
@@ -1057,6 +1076,46 @@ mod tests {
         assert_eq!(turn_with_reply(&mut p, "B", 5, 6, 3), (None, true));
         assert_eq!(p.entries.len(), 5);
         assert_eq!(p.ram_bytes(), 40);
+    }
+
+    /// A turn that continues from a reply and saves only its own reply, not its prompt end.
+    fn turn_in_one_piece(p: &mut Parking<&'static str, u32, Words>, key: &'static str, len: u32, reply: Option<u32>, at: u64) -> (bool, Vec<u32>, bool) {
+        let mut claim = p.claim_by(key, 0, |k, meta| (*k == key && *meta < len).then_some(*meta));
+        claim.used();
+        let (after_reply, ends) = (claim.restored_reply(p), claim.prompt_ends(p).copied().collect());
+        let slot = claim.reply_slot();
+        assert!(!claim.complete_with_anchor(p, secs(at), |a, b| a < b));
+        let saved = reply.is_some_and(|reply| {
+            p.publish_reply(slot, 0, 8, secs(at), || Ok::<_, io::Error>(Some((reply, Words(vec![2; 4]))))).unwrap()
+        });
+        (after_reply, ends, saved)
+    }
+
+    #[test]
+    fn turns_in_one_piece_keep_the_last_prompt_end_and_one_reply() {
+        let mut p = cache(1000, 8, None);
+        assert_eq!(turn_with_reply(&mut p, "A", 10, 15, 0), (None, true));
+        assert_eq!(turn_in_one_piece(&mut p, "A", 20, Some(25), 1), (true, vec![10], true));
+        assert_eq!(shape(&p), [("A", 10, false, false), ("A", 25, false, true)]);
+        // A reply that isn't kept: the next turn continues from the one before.
+        assert_eq!(turn_in_one_piece(&mut p, "A", 30, None, 2), (true, vec![10], false));
+        assert_eq!(turn_in_one_piece(&mut p, "A", 40, Some(45), 3), (true, vec![10], true));
+        assert_eq!(shape(&p), [("A", 10, false, false), ("A", 45, false, true)]);
+        // A client that changed the reply falls back to the prompt end, which isn't a reply.
+        assert_eq!(turn_with_reply(&mut p, "A", 44, 48, 4), (Some(10), true));
+        assert_eq!(shape(&p), [("A", 10, true, false), ("A", 44, false, false), ("A", 48, false, true)]);
+        let claim = p.claim_by("B", 0, |k, meta| (*k == "B").then_some(*meta));
+        assert!(!claim.restored_reply(&p) && claim.prompt_ends(&p).next().is_none());
+        drop(claim);
+        // Without room for both, the reply takes the place of the earlier prompt end.
+        let mut p = cache(16, 8, None);
+        assert_eq!(turn_with_reply(&mut p, "A", 10, 15, 0), (None, true));
+        let mut claim = p.claim_by("A", 0, |_, meta| (*meta < 20).then_some(*meta));
+        claim.used();
+        let slot = claim.reply_slot();
+        assert!(!claim.complete_with_anchor(&mut p, secs(1), |a, b| a < b));
+        assert!(p.publish_reply(slot, 0, 12, secs(1), || Ok::<_, io::Error>(Some((25, Words(vec![2; 6]))))).unwrap());
+        assert_eq!(shape(&p), [("A", 25, false, true)]);
     }
 
     #[test]

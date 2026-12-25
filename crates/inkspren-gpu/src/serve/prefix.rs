@@ -862,6 +862,36 @@ fn read_snapshot(
 
 pub(super) type RequestClaim = super::parking::Claim<Option<PrefixScope>, Metadata, Checkpoint>;
 
+/// With `--reply-checkpoint`: how far a conversation may grow before a turn saves its prompt end again.
+///
+/// A turn that continues from a reply's checkpoint normally leaves one of its own, which replaces
+/// its prompt end as the place to continue from. The prompt end is then only the fallback for a
+/// reply that isn't kept or that the client changes, yet it costs ~0.1 s to save, and stopping
+/// the prefill there adds a piece, ~0.3 s however short. So such turns run in one piece, and the
+/// fallback is at most this many tokens behind. A turn that reads more than half of it saves its
+/// prompt end too: then the piece hardly matters, or earlier replies weren't kept.
+fn prompt_end_every() -> usize {
+    static EVERY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("INK_PROMPT_END_EVERY").ok().and_then(|value| value.parse().ok()).unwrap_or(8192)
+    })
+}
+
+/// Whether a turn may leave out its prompt-end checkpoint: it continues from a reply, everything
+/// its inner cache marks share is already saved, and one of its `prompt_ends` is near enough.
+fn may_skip_prompt_end(
+    reused: usize,
+    tokens: &[u32],
+    bounds: &Boundaries,
+    every: usize,
+    mut prompt_ends: impl Iterator<Item = usize>,
+) -> bool {
+    let inner = bounds.marks.split_last().map_or(&[][..], |(_, inner)| inner);
+    tokens.len() - reused <= every / 2
+        && inner.iter().all(|mark| mark.tokens <= reused)
+        && prompt_ends.any(|end| tokens.len() - end <= every)
+}
+
 pub(super) struct PlannedPrefix {
     pub reused: usize,
     pub tool_reused: usize,
@@ -944,8 +974,17 @@ pub(super) fn prepare_claim(
         }) {
             claim.keep_source_as_level();
         }
-        log_plan(request_id, reused, tokens.len(), plan.at, budget, parking.planned_size(session.engine, plan.at));
-        (plan.at > reused).then_some(plan)
+        let skip = plan.at > reused
+            && claim.restored_reply(parking)
+            && may_skip_prompt_end(
+                reused,
+                tokens,
+                bounds,
+                prompt_end_every(),
+                claim.prompt_ends(parking).filter(|meta| strict_match(&meta.tokens, tokens)).map(|meta| meta.tokens.len()),
+            );
+        log_plan(request_id, reused, tokens.len(), if skip { 0 } else { plan.at }, budget, parking.planned_size(session.engine, plan.at));
+        (plan.at > reused && !skip).then_some(plan)
     });
     session.pos = reused;
     Ok(Some(PlannedPrefix {
@@ -1353,6 +1392,26 @@ mod tests {
             root.len()
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_turn_after_a_reply_skips_its_prompt_end_while_an_earlier_one_is_near() {
+        let marks = |ends: &[usize]| Boundaries {
+            marks: ends.iter().map(|&tokens| Bound { tokens, ttl: Ttl::OneHour }).collect(),
+            turns: Vec::new(),
+            tool_bodies: Vec::new(),
+            images: Vec::new(),
+        };
+        let tokens = vec![0; 10_000];
+        let skip = |reused, ends: &[usize], every, saved: &[usize]| {
+            may_skip_prompt_end(reused, &tokens, &marks(ends), every, saved.iter().copied())
+        };
+        assert!(skip(9_000, &[1_000, 9_990], 8192, &[1_000, 2_000]));
+        assert!(!skip(9_000, &[1_000, 9_990], 8192, &[1_000])); // the fallback is too far behind
+        assert!(!skip(9_000, &[1_000, 9_990], 8192, &[])); // or missing
+        assert!(!skip(5_000, &[1_000, 9_990], 8192, &[4_000])); // a long read
+        assert!(!skip(9_000, &[9_500, 9_990], 8192, &[8_000])); // a shared level isn't saved yet
+        assert!(!skip(9_000, &[1_000, 9_990], 0, &[8_000])); // switched off
     }
 
     #[test]
