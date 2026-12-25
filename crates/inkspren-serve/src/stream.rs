@@ -1,5 +1,5 @@
 use super::{message, tool_block, with_request_id, ApiError, Failure, Outcome, Reply};
-use axum::response::sse::{Event, Sse};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
@@ -11,6 +11,9 @@ use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 
 const DELTA_CAPACITY: usize = 8;
 const STALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// A tool call goes out in one piece when it is complete, so a long one leaves the stream silent for
+/// minutes. Node's fetch, which Pi uses, hangs up after five.
+const PING_EVERY: Duration = Duration::from_secs(30);
 
 type Startup = Result<usize, Failure>;
 
@@ -276,7 +279,7 @@ impl Consumer {
             .chain(content)
             .map(Ok::<_, Infallible>);
         Ok(with_request_id(
-            Sse::new(events).into_response(),
+            Sse::new(events).keep_alive(pings(PING_EVERY)).into_response(),
             &request_id,
         ))
     }
@@ -366,6 +369,11 @@ fn block_stop(index: usize) -> Event {
     event("content_block_stop", json!({ "index": index }))
 }
 
+/// The Messages API's `ping`, whenever nothing else was sent for `every`.
+fn pings(every: Duration) -> KeepAlive {
+    KeepAlive::new().interval(every).event(event("ping", json!({})))
+}
+
 fn event(kind: &'static str, mut fields: Value) -> Event {
     fields["type"] = Value::from(kind);
     Event::default().event(kind).data(fields.to_string())
@@ -387,6 +395,30 @@ mod tests {
         };
         assert_eq!(producer.ready(deadline), OutputReady::Cancelled);
         assert!(producer.cancelled());
+    }
+
+    #[tokio::test]
+    async fn a_silent_stream_sends_pings_until_the_next_event() {
+        let (sender, receiver) = oneshot::channel::<()>();
+        let events = stream::once(async move {
+            receiver.await.unwrap();
+            Ok::<_, Infallible>(event("message_stop", json!({})))
+        });
+        let response = Sse::new(events).keep_alive(pings(Duration::from_millis(5))).into_response();
+        let mut body = response.into_body().into_data_stream();
+        for _ in 0..2 {
+            let frame = body.next().await.unwrap().unwrap();
+            assert_eq!(&frame[..], b"event: ping\ndata: {\"type\":\"ping\"}\n\n");
+        }
+        sender.send(()).unwrap();
+        loop {
+            let frame = body.next().await.unwrap().unwrap();
+            if !frame.starts_with(b"event: ping") {
+                assert!(frame.starts_with(b"event: message_stop"));
+                break;
+            }
+        }
+        assert!(body.next().await.is_none());
     }
 
     #[test]
