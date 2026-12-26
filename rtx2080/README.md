@@ -59,6 +59,9 @@ server API and the flags (also [`docs/cli.md`](../docs/cli.md)); every setting c
 | `--effort` | `low` for agents | Thinking is most of an agent's time; low gave 1.51× the verified completions per hour of medium at the same pass rate. |
 | `INK_KV4_SCORER` | `kmeans` for agents | A better far-page scorer: 94 % of the quality gain of reading 96 pages while reading 48 (`INK_KV4_TOP`, default 48). |
 | `--runaway-stop v4`, `--answer-forcing`, `--tool-recovery` | on for agents | End thinking loops with an answer, and hand broken or cut-off tool calls back to the agent instead of ending its run. |
+| `--reply-checkpoint` | on for agents | Keeps the state after a reply, so the next turn doesn't read that reply again: 3–4.5 % less wall time in our coding sessions. Works for clients that stream and send the thinking back, as Pi does. Replies can differ slightly. |
+| `INK_EXPERT_ANNEX_MIB` | default `1024`, `0` = off | The most VRAM the larger expert cache may use while one request is writing. Same text with and without. |
+| `INK_LONG_ANNEX` | default `262144`, `0` = off | Up to how many tokens that larger cache also works once KV pages are in RAM. In a chat it needs the disk store (`--parking-store`, on in `agent-server.sh`). |
 
 More knobs, with what each one changed: the "New knobs" section of
 [`docs/notes/LONGCTX_IQ2.md`](docs/notes/LONGCTX_IQ2.md) and the appendix of
@@ -75,10 +78,10 @@ More knobs, with what each one changed: the "New knobs" section of
 Each takes `INKSPREN_BIN` (or `--bin`) to test another build, and writes to `rtx2080/bench/results/`.
 
 Our numbers to compare with (RTX 2080 at its default 245 W, engine as on this branch):
-- `synthetic.sh`: decode 77.8 tok/s at 160 tokens; 12K prompt with 8-bit KV 842 tok/s prefill and
-  57.2 decode, with 4-bit sparse KV 1,728 and 64.9; 31K with 4-bit sparse KV 1,538 and 64.2.
-- `speed_sweep.py` on one LongBench v2 book: 4-bit sparse prefill peaks at 1,657 tok/s (6.4K tokens)
-  and is 1,116 at 322K; decode runs 77.8 tok/s on a short prompt and 59.9 at 322K.
+- `synthetic.sh`: decode 78.2 tok/s at 160 tokens (8-bit KV); 12K prompt with 8-bit KV 841 tok/s prefill
+  and 57.3 decode, with 4-bit sparse KV 1,726 and 77.3; 31K with 4-bit sparse KV 1,534 and 74.6.
+- `speed_sweep.py` on one LongBench v2 book: 4-bit sparse prefill peaks at 1,667 tok/s (6.4K tokens)
+  and is 1,121 at 322K; decode runs 87.6 tok/s on a short prompt, 76.8 at 12K and 61.6 at 322K.
 
 ## How we kept changes honest
 

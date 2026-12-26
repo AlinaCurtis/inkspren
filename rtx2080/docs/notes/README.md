@@ -26,3 +26,20 @@ Start with [`../PERFORMANCE.md`](../PERFORMANCE.md) for the overview.
 | [`KV_DISK.md`](KV_DISK.md) | KV4 checkpoints to disk, a store that survives serve restarts, save on stop (lever 26). |
 | [`RUNAWAY.md`](RUNAWAY.md) | Runaway detection v2–v4 and answer forcing, in the eval client and in serve (lever 25). |
 | [`TOKENS.md`](TOKENS.md) | Literal special-token strings in prompts (`serve-literal-specials`). |
+| [`EXPERT_ANNEX.md`](EXPERT_ANNEX.md) | A larger expert cache in VRAM that is free while writing, since 2026-12-26 also in long chats. |
+| [`REPLY_CHECKPOINT.md`](REPLY_CHECKPOINT.md) | Keep the state after a reply, so the next turn doesn't read it again (lever 31, `--reply-checkpoint`). |
+| [`BETTER_CODE.md`](BETTER_CODE.md) | `TCQ9`, a trellis code for the loop's 2-bit `down` tables. The kernels are here; the model file isn't published. |
+
+**Commit names.** The notes name commits of our working copy. Up to `9661f25` they are the same here; the later ones have other names:
+
+| In the notes | Here | What |
+|---|---|---|
+| `eba6800`, `4e8e12b` | `91df0bd`, `5ac55b7` | fixes in the disk store and the expert cache |
+| `15de8f9` | `2964e07` | `--reply-checkpoint` |
+| `9345084` | `00efa3e` | whole key and value rows in attention |
+| `8641134` | `1d23531` | larger expert cache while writing |
+| `a48c4e8` | `52c1556` | gives its VRAM back to other programs |
+| `620e12e` | `4c304b2` | ping after 30 s of silence |
+| `9b8c9f6` | `bf3dd3e` | follow-up turns read in one piece |
+| `a6ef1a7` | `e344320` | `TCQ9` kernels |
+| `0528e02` | `71374fa` | larger expert cache in long chats |

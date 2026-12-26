@@ -2,8 +2,8 @@
 
 This is a fork of [orual/inkspren](https://github.com/orual/inkspren) that makes its CUDA backend fast on
 an NVIDIA card that can't hold the model. It runs Thinking Machines' Inkling 2 Mini (26B parameters, 2-bit
-Unsloth IQ2_XXS, 8.5 GB) on an RTX 2080 with 8 GB of VRAM: **78 tok/s decode on a short prompt, up to
-~1,700 tok/s prefill, and 60 tok/s decode with a 322K-token prompt.** Prompts of 979K tokens run. Upstream
+Unsloth IQ2_XXS, 8.5 GB) on an RTX 2080 with 8 GB of VRAM: **88 tok/s decode on a short prompt, up to
+~1,700 tok/s prefill, and 62 tok/s decode with a 322K-token prompt.** Prompts of 979K tokens run. Upstream
 targets AMD (ROCm) and Apple (Metal); its CUDA path was experimental, for kernel testing.
 
 ![Where the model and its memory live, and the levers that made it fast](rtx2080/img/inkling-2080-memory-levers.png)
@@ -17,16 +17,19 @@ targets AMD (ROCm) and Apple (Metal); its CUDA path was experimental, for kernel
   (picture below).
 
 **Changes from upstream** (GPL-3.0 notice): modified from upstream's `0c3db63` (2026-12-02) through
-2026-12-19 by the fork's author, mostly with AI coding agents (Claude Code and Antigravity).
+2026-12-26 by the fork's author, mostly with AI coding agents (Claude Code and Antigravity).
 `git log 0c3db63..` lists every change. In short:
-- the experts of layers 18–23 in pinned RAM, with a 127-slot expert cache in VRAM, bank uploads
-  overlapped with prefill, and expert prefetch in decode;
+- the experts of layers 18–23 in pinned RAM, with a 127-slot expert cache in VRAM that grows into
+  free VRAM while a reply is written, bank uploads overlapped with prefill, and expert prefetch in decode;
 - decode and prefill kernels for Turing: codebooks in shared memory, INT8 tensor-core prefill for the
-  dense and expert projections, flash-style sliding-window attention;
+  dense and expert projections, flash-style sliding-window attention, and
+  attention that reads whole key and value rows ahead of their use in decode;
 - 4-bit sparse KV on CUDA: pages in pinned RAM, per-head page copies, a GPU-side page cache, a
   tensor-core far-page fold, a k-means page scorer, and memory guards for prompts near 1M tokens;
-- the server: KV snapshots of earlier turns on disk, a loop stop with answer forcing, and tool-call
-  recovery for agents (`--tool-recovery`);
+- the server: KV snapshots of earlier turns on disk, the state after a reply kept for the next turn
+  (`--reply-checkpoint`), a loop stop with answer forcing, tool-call recovery for agents
+  (`--tool-recovery`), and a ping after 30 s of silence so clients don't hang up during a long prefill;
+- `TCQ9`, a trellis code for 2-bit expert tables (kernels only; no model file that uses it is published);
 - `rtx2080/`: launchers, measuring tools, write-ups and images.
 
 ![Benchmark scores beside upstream, the full model and its peers](rtx2080/img/inkling-2080-benchmarks.png)

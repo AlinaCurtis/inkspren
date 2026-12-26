@@ -24,6 +24,9 @@ export INKSPREN__RUNAWAY_STOP="${INKSPREN__RUNAWAY_STOP:-v4}"
 export INKSPREN__ANSWER_FORCING="${INKSPREN__ANSWER_FORCING:-true}"
 export INKSPREN__ANSWER_BUDGET="${INKSPREN__ANSWER_BUDGET:-8192}"
 export INKSPREN__TOOL_RECOVERY="${INKSPREN__TOOL_RECOVERY:-true}"
+# The next turn goes on from the reply just written instead of reading it again: 3-4.5 % less wall time in our
+# coding sessions. Replies can differ slightly from a run without it.
+export INKSPREN__REPLY_CHECKPOINT="${INKSPREN__REPLY_CHECKPOINT:-true}"
 # The k-means page scorer: 94 % of the quality gain of reading 96 far pages, while still reading 48.
 export INK_KV4_SCORER="${INK_KV4_SCORER:-kmeans}"
 
