@@ -630,6 +630,10 @@ struct WideScratch {
 }
 
 pub(super) struct Device {
+    /// Bytes of VRAM that cold KV caches have lent to the annex, over all pools (see `annex`).
+    lent: Arc<std::sync::atomic::AtomicUsize>,
+    /// Whether they may start to: one request decodes, without a drafter.
+    pub(super) lends: bool,
     // Drop graph handles before the functions, stream, or captured allocations.
     decode_graphs: Option<Box<[Option<DecodeGraph>; N_SLOT]>>,
     #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
@@ -1050,6 +1054,8 @@ impl Device {
                 selection: Selection::new(&stream, model.n_vocab)?,
                 #[cfg(feature = "serve")]
                 live_device_capacity: None,
+                lent: Arc::default(),
+                lends: false,
                 #[cfg(feature = "serve")]
                 live_packed_capacity: None,
                 #[cfg(feature = "serve")]
@@ -1538,7 +1544,7 @@ impl Device {
             pci_free,
             reserve_bytes: LIVE_HEADROOM + reserve,
         };
-        Ok(headroom.with_reclaim(self.annex_bytes()))
+        Ok(headroom.with_reclaim(self.annex_bytes()).without(self.lent_bytes()))
     }
 
     pub(super) fn pager_headroom(

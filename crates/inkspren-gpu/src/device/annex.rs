@@ -8,6 +8,11 @@
 //! - `Engine::renew_annex` sizes it to leave room for everything decode allocates until a
 //!   given row, and renews it there, or earlier if another program takes the room;
 //! - whatever else allocates (prefill, a restore, a second request) releases it first.
+//!
+//! Once KV pages have spilled to RAM, the cold KV cache used to take all spare VRAM. It now lends
+//! what it would grow by to the annex (`cache::pager::wht::cold::Lent`). Old KV pages rarely miss,
+//! experts miss with every token. `physical_headroom` counts the loan as used, annex or not, so
+//! again no other decision changes.
 use super::*;
 
 impl Device {
@@ -25,6 +30,28 @@ impl Device {
             WeightStorage::Iq3 { spill: Some(spill), .. } => spill.annex_bytes(),
             _ => 0,
         }
+    }
+
+    pub(crate) fn lent_bytes(&self) -> usize {
+        self.lent.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How much of the loan nobody else has taken. Asked while there is no annex.
+    pub(crate) fn lent_unused(&self) -> Result<usize> {
+        match self.lent_bytes() {
+            0 => Ok(0),
+            lent => Ok(lent.min(self.unused_vram()?.saturating_sub(LIVE_HEADROOM))),
+        }
+    }
+
+    /// Where a cold KV cache adds what it lends, if an annex could use it.
+    pub(crate) fn annex_loan(&self) -> Option<&Arc<std::sync::atomic::AtomicUsize>> {
+        let usable = match &self.weights {
+            #[cfg(feature = "iq3")]
+            WeightStorage::Iq3 { spill: Some(spill), .. } => spill.takes_annex(),
+            _ => false,
+        };
+        (self.lends && usable && crate::annex_limit() != 0).then_some(&self.lent)
     }
 
     /// Installs an annex of at most `spare` bytes for decode from row `pos`.

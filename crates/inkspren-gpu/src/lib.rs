@@ -236,6 +236,8 @@ struct Engine {
     annex_due: bool,
     /// The row up to which the installed annex leaves room for the KV cache.
     annex_until: usize,
+    /// VRAM lent by cold KV caches when the annex was sized last; `None` after a prefill.
+    annex_lent: Option<usize>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -609,6 +611,7 @@ impl Engine {
             next_ban: None,
             annex_due: false,
             annex_until: 0,
+            annex_lent: None,
         })
     }
 
@@ -1067,26 +1070,44 @@ impl Engine {
     /// Fills spare VRAM with expert cache slots for decode from row `pos`.
     fn renew_annex(&mut self, pos: usize) -> Result<()> {
         // Rows to leave room for. The annex is sized again when decode has written them.
-        const ROWS: usize = 4096;
+        const ROWS: usize = cache::pager::wht::ANNEX_ROWS;
         self.annex_due = false;
         self.device.release_annex()?;
         let limit = annex_limit();
+        self.annex_until = pos + ROWS;
+        self.annex_lent = Some(self.device.lent_bytes());
+        // Draft steps don't ask for a renewal, so with a drafter nothing is lent.
+        #[cfg(all(any(feature = "rocm", feature = "cuda"), feature = "iq3"))]
+        {
+            self.device.lends = self.draft.is_none();
+        }
         if self.pager.is_some() && limit != 0 {
             // After a prompt under `EXT` rows the next step grows the sliding rings. That comes
             // first (as in `prepare_range`), or the annex takes their room.
             self.cache.reserve_swa(pos + 1, &mut self.device)?;
         }
         let end = (pos + ROWS).min(self.position_limit());
-        let Some(pager) = self.pager.as_ref().filter(|_| limit != 0 && end > pos) else {
+        let Some(pager) = self.pager.as_mut().filter(|_| limit != 0 && end > pos) else {
             return Ok(());
         };
-        let Some(pool) = pager.wht.as_ref() else {
+        let overhead = pager.allocated_workspace().0;
+        let Some(pool) = pager.wht.as_mut() else {
             return Ok(());
         };
         let slots = (0..N_SLOT).filter(|&slot| self.cache.is_full(slot));
-        let overhead = pager.allocated_workspace().0;
-        if let Some(spare) = pool.decode_spare(&self.device, overhead, slots, end)? {
-            self.annex_until = end;
+        #[cfg(any(feature = "rocm", feature = "cuda"))]
+        let keep = pool.lent_spare(&self.device, slots.clone(), end)?;
+        #[cfg(not(any(feature = "rocm", feature = "cuda")))]
+        let keep = None;
+        let spare = match (pool.decode_spare(&self.device, overhead, slots, end)?, keep) {
+            (Some(spare), _) => spare,
+            // Spilled: only the loan is spare, and only as much as nobody else has taken.
+            (None, Some(keep)) => self.device.lent_unused()?.saturating_sub(keep),
+            (None, None) => 0,
+        };
+        self.annex_until = end;
+        self.annex_lent = Some(self.device.lent_bytes());
+        if spare != 0 {
             self.device.install_annex(spare.min(limit), pos)?;
         }
         Ok(())
@@ -1106,10 +1127,20 @@ impl Engine {
 
     /// Prefill needs the annex's VRAM; the next decode step installs a new one.
     fn yield_annex(&mut self) -> Result<()> {
-        if self.device.annex_bytes() != 0 {
+        if self.annex_lent.take().is_some() || self.device.annex_bytes() != 0 {
             self.annex_due = true;
             self.device.release_annex()?;
         }
+        Ok(())
+    }
+
+    /// No annex and no new loans while several requests are active. The next turn or the next
+    /// step alone (`quantum::decode`) starts them again.
+    #[cfg(feature = "serve")]
+    fn stop_annex(&mut self) -> Result<()> {
+        self.yield_annex()?;
+        self.annex_due = false;
+        self.device.lends = false;
         Ok(())
     }
 
@@ -1787,8 +1818,12 @@ impl Session<'_> {
                 pager.promote_for_decode(&self.engine.device)?;
             }
         }
-        let expired = self.pos >= self.engine.annex_until && self.engine.device.annex_bytes() != 0;
-        if self.engine.annex_due || expired || self.engine.annex_squeezed(self.pos)? {
+        let lent = self.engine.device.lent_bytes();
+        let expired = self.pos >= self.engine.annex_until
+            && (self.engine.device.annex_bytes() != 0 || self.engine.annex_lent.is_some_and(|l| l != 0));
+        // The cold KV cache decides about its growth inside a step, so the loan shows at the next.
+        let loan = self.engine.annex_lent.is_some_and(|l| l != lent);
+        if self.engine.annex_due || expired || loan || self.engine.annex_squeezed(self.pos)? {
             self.engine.renew_annex(self.pos)?;
         }
         let greedy = sampler.greedy();

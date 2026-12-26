@@ -470,7 +470,9 @@ impl Active {
                     session.engine.next_ban = forcer.take_next_ban();
                     // A request that ended on its first token leaves the flag set. It must not
                     // install an annex while two requests are active.
-                    session.engine.annex_due &= solo;
+                    if !solo {
+                        session.engine.stop_annex().map_err(quantum::internal)?;
+                    }
                     let decode_res = quantum::decode(
                         session,
                         effective_max,

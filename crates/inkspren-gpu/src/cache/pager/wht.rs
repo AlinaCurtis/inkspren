@@ -940,6 +940,19 @@ pub(crate) struct Visit {
     pub(crate) table: Option<Buffer<u64>>,
 }
 
+/// The expert annex leaves room for this many rows of decode, then it is sized again.
+pub(crate) const ANNEX_ROWS: usize = 4096;
+
+/// `INK_LONG_ANNEX`: the row up to which a spilled KV cache lends VRAM to the expert annex; 0
+/// turns it off.
+#[cfg(any(feature = "rocm", feature = "cuda"))]
+fn lend_rows() -> usize {
+    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| {
+        std::env::var("INK_LONG_ANNEX").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(262_144)
+    })
+}
+
 pub(crate) struct Recent {
     pub states: Buffer<f32>,
     scratch: DevicePage,
@@ -1431,7 +1444,56 @@ impl Pool {
         let free = device
             .pager_headroom(overhead + self.allocation(), self.headroom_reserve() + keep + MARGIN)?
             .available();
-        self.cold.grow_cache(&device.stream, free)
+        let can_lend = self.can_lend(rows + ANNEX_ROWS);
+        if !can_lend && device.annex_bytes() == 0 {
+            // `Engine::renew_annex` does the same, but only runs while one request is active.
+            self.cold.reclaim_lent(&device.stream)?;
+        }
+        let lend = can_lend.then(|| device.annex_loan()).flatten();
+        self.cold.grow_cache(&device.stream, free, lend)
+    }
+
+    /// Whether the expert annex gets the VRAM that the cold cache would grow by. Up to
+    /// `lend_rows` the kept frames hold what decode reads, or nearly.
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
+    fn can_lend(&self, rows: usize) -> bool {
+        self.trial.is_none()
+            && self.recent.is_none()
+            && self.pinned_pages.is_none()
+            // Decode must never want more pages of a head than the kept frames.
+            && self.selection.as_ref().is_some_and(|s| s.top <= cold::LEND_FROM_PAGES)
+            && rows <= lend_rows()
+    }
+
+    /// VRAM that the expert annex must leave of the loan for decode up to row `end`; `None` where
+    /// the cold cache needs the loan itself and has taken it back. Asked without an annex.
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
+    pub(crate) fn lent_spare(
+        &mut self,
+        device: &Device,
+        slots: impl Iterator<Item = usize>,
+        end: usize,
+    ) -> Result<Option<usize>> {
+        if !self.can_lend(end) {
+            self.cold.reclaim_lent(&device.stream)?;
+            return Ok(None);
+        }
+        // `shrink_cache` can pop the loan inside a step, and that step allocates its KV metadata
+        // and at most one page per slot while the annex is still there.
+        let mut metadata =
+            self.next_partial_bytes(end) + self.fetch_growth(end)? * size_of::<u32>();
+        if let Some(selection) = &self.selection {
+            metadata += selection.scratch_growth_bytes(end);
+        }
+        for slot in slots {
+            metadata += self.mode.page_bytes()
+                + self.page_growth(slot, end)?.1 * size_of::<u64>()
+                + self
+                    .selection
+                    .as_ref()
+                    .map_or(0, |s| s.summary_growth(slot, end) * size_of::<u32>());
+        }
+        Ok(Some(metadata))
     }
 
     fn fetch_growth(&self, end: usize) -> Result<usize> {

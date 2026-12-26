@@ -8,7 +8,10 @@ use crate::model::NKV;
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -672,6 +675,49 @@ const MIN_CACHE_GROWTH: usize = 256;
 pub(super) const MAX_CACHE_SEGMENTS: usize = 8;
 const CACHE_GROWTH_INTERVAL: u32 = 256;
 
+/// Frames the cache keeps for itself before it lends its growth (264 MiB of KV4 pages).
+pub(super) const LEND_FROM_PAGES: usize = 2048;
+
+/// Growth of the cache that the expert annex uses instead (docs/engine/EXPERT_ANNEX.md, 5): the
+/// frames are not allocated, but every memory decision counts them as if they were, so KV
+/// placement and prefill widths stay the same. `total` is the device's sum over all pools.
+struct Lent {
+    /// Pages of each segment that would have been added, oldest first.
+    segments: Vec<usize>,
+    page_bytes: usize,
+    total: Arc<AtomicUsize>,
+}
+
+impl Lent {
+    fn pages(&self) -> usize {
+        self.segments.iter().sum()
+    }
+
+    fn push(&mut self, pages: usize) {
+        self.segments.push(pages);
+        self.total.fetch_add(pages * self.page_bytes, Ordering::Relaxed);
+    }
+
+    fn pop(&mut self) -> Option<usize> {
+        let pages = self.segments.pop()?;
+        self.total.fetch_sub(pages * self.page_bytes, Ordering::Relaxed);
+        Some(pages)
+    }
+}
+
+impl Lent {
+    fn pop_oldest(&mut self) {
+        let pages = self.segments.remove(0);
+        self.total.fetch_sub(pages * self.page_bytes, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        while self.pop().is_some() {}
+    }
+}
+
 struct ColdCache {
     /// Owns the first frames; kernels reach them through `pool_base`.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1064,6 +1110,7 @@ impl Drop for GpuClockCache {
 pub(crate) struct Cold {
     stages: Option<[Stage; 2]>,
     cache: Option<ColdCache>,
+    lent: Option<Lent>,
     gpu_cache: Option<GpuClockCache>,
     gpu_active: bool,
     cache_reserve_pages: usize,
@@ -1105,6 +1152,7 @@ impl Cold {
         Self {
             stages: None,
             cache: None,
+            lent: None,
             gpu_cache: None,
             gpu_active: false,
             cache_reserve_pages: 0,
@@ -1219,7 +1267,7 @@ impl Cold {
             .as_ref()
             .map_or([0, 0], |c| c.bytes(self.backing.page_bytes));
         let gdev = self.gpu_cache.as_ref().map_or(0, GpuClockCache::bytes);
-        [staged + cdev + gdev, staged + chost]
+        [staged + cdev + gdev + self.lent_bytes(), staged + chost]
     }
 
     fn stage_bytes(&self) -> usize {
@@ -1275,7 +1323,11 @@ impl Cold {
     /// True once every `CACHE_GROWTH_INTERVAL` calls while a cache exists that could grow.
     pub(crate) fn cache_growth_due(&mut self) -> bool {
         let Some(cache) = &self.cache else { return false };
-        if cache.segments.len() >= MAX_CACHE_SEGMENTS || cache.cap >= MAX_CACHE_PAGES {
+        let (segments, pages) =
+            self.lent.as_ref().map_or((0, 0), |lent| (lent.segments.len(), lent.pages()));
+        if cache.segments.len() + segments >= MAX_CACHE_SEGMENTS
+            || cache.cap + pages >= MAX_CACHE_PAGES
+        {
             return false;
         }
         self.growth_check = self.growth_check.wrapping_add(1);
@@ -1283,21 +1335,66 @@ impl Cold {
     }
 
     /// Grows the cache by up to `free_bytes` of device memory, never past the number of cold
-    /// pages, in steps of at least `MIN_CACHE_GROWTH` pages.
-    pub(crate) fn grow_cache(&mut self, stream: &Arc<Stream>, free_bytes: usize) -> Result<()> {
+    /// pages, in steps of at least `MIN_CACHE_GROWTH` pages. With `lend` (the device's sum of
+    /// lent bytes) a cache of `LEND_FROM_PAGES` leaves the growth to the expert annex. A cache
+    /// that has lent some lends the rest too: `shrink_cache` must find the newest growth last.
+    pub(crate) fn grow_cache(
+        &mut self,
+        stream: &Arc<Stream>,
+        free_bytes: usize,
+        lend: Option<&Arc<AtomicUsize>>,
+    ) -> Result<()> {
         let n = self.backing.page_bytes;
         let [ram, file] = self.bytes();
         let cold_pages = ((ram + file) / n as u64) as usize;
+        let lent = self.lent.as_ref().map_or(0, Lent::pages);
         let Some(cache) = self.cache.as_mut() else { return Ok(()) };
         let pages = cold_pages
             .min(MAX_CACHE_PAGES)
-            .saturating_sub(cache.cap)
+            .saturating_sub(cache.cap + lent)
             .min(free_bytes / n);
         if pages < MIN_CACHE_GROWTH {
             return Ok(());
         }
+        if let Some(lent) = self.lent.as_mut() {
+            lent.push(pages);
+            return Ok(());
+        }
+        if let Some(total) = lend.filter(|_| cache.cap >= LEND_FROM_PAGES) {
+            let mut lent =
+                Lent { segments: Vec::new(), page_bytes: n, total: Arc::clone(total) };
+            lent.push(pages);
+            self.lent = Some(lent);
+            return Ok(());
+        }
+        self.add_segment(stream, pages).map(drop)
+    }
+
+    /// Bytes the cache has lent to the expert annex.
+    pub(crate) fn lent_bytes(&self) -> usize {
+        self.lent.as_ref().map_or(0, |lent| lent.pages() * lent.page_bytes)
+    }
+
+    /// Takes the lent growth back as real frames, oldest first. The annex must be gone. What
+    /// finds no room (another program took it) stays lent, so it stays counted.
+    pub(crate) fn reclaim_lent(&mut self, stream: &Arc<Stream>) -> Result<()> {
+        while let Some(pages) = self.lent.as_ref().and_then(|lent| lent.segments.first().copied()) {
+            if !self.add_segment(stream, pages)? {
+                return Ok(());
+            }
+            self.lent.as_mut().expect("a lent segment").pop_oldest();
+        }
+        self.lent = None;
+        Ok(())
+    }
+
+    /// `false` when the device has no room.
+    fn add_segment(&mut self, stream: &Arc<Stream>, pages: usize) -> Result<bool> {
+        let n = self.backing.page_bytes;
+        let Some(cache) = self.cache.as_mut() else { return Ok(false) };
         let old_cap = cache.cap;
-        if cache.grow(stream, pages, n / size_of::<u16>())? {
+        let grown = cache.grow(stream, pages, n / size_of::<u16>())?;
+        if grown {
             eprintln!(
                 "[wht] cold cache grown by {pages} pages to {} ({:.1} MiB)",
                 cache.cap,
@@ -1309,7 +1406,7 @@ impl Cold {
                 }
             }
         }
-        Ok(())
+        Ok(grown)
     }
 
     /// Gives the cache's newest segment back to the device, for KV metadata that must grow
@@ -1318,6 +1415,14 @@ impl Cold {
     /// pool is left.
     pub(crate) fn shrink_cache(&mut self, stream: &Arc<Stream>) -> Result<usize> {
         let n = self.backing.page_bytes;
+        // What was lent is newer than the frames. The annex holds its VRAM until the next step
+        // renews it; until then the room that `Pool::lent_spare` left free has to do.
+        if let Some(pages) = self.lent.as_mut().and_then(Lent::pop) {
+            if self.lent.as_ref().is_some_and(|lent| lent.segments.is_empty()) {
+                self.lent = None;
+            }
+            return Ok(pages * n);
+        }
         let Some(cache) = self.cache.as_mut() else { return Ok(0) };
         if cache.segments.is_empty() {
             return Ok(0);
@@ -1680,6 +1785,16 @@ impl Cold {
         mut gather: impl FnMut(GatherArgs, usize) -> Result<()>,
     ) -> Result<Option<&Buffer<u64>>> {
         self.deactivate_gpu_cache(stream)?;
+        if self.lent.is_some() {
+            // A prefill chunk may want more pages of a head than the kept frames (from 262K
+            // tokens on). Decode never does, so there is no annex now.
+            let cap = self.cache_pages();
+            let wanted =
+                |g: usize| selected.iter().filter(|&&(_, _, heads)| heads >> g & 1 != 0).count();
+            if selected.len() > cap && (0..NKV).any(|g| wanted(g) > cap) {
+                self.reclaim_lent(stream)?;
+            }
+        }
         let Some(cache) = self.cache.as_mut() else {
             return Ok(None);
         };
@@ -1763,7 +1878,9 @@ impl Cold {
         let n = self.backing.page_bytes;
         let table_len = range_len * NKV;
         let len = table_len + 2 * misses.len();
-        cache.ensure_table(stream, len)?;
+        // Room for as many misses as there could be: the table's size counts in memory decisions,
+        // which must not depend on how many frames are lent.
+        cache.ensure_table(stream, table_len + 2 * demand.iter().sum::<usize>())?;
         let tslot = cache.table_stage % 2;
         cache.table_stage += 1;
         let started = Instant::now();
@@ -2092,6 +2209,30 @@ fn recency_list_matches_ranked_lru() {
             head.touch(frame, now);
         }
     }
+}
+
+#[test]
+fn a_loan_counts_until_it_is_popped_or_dropped() {
+    let total = Arc::new(AtomicUsize::new(0));
+    let lend = |pages: &[usize]| {
+        let mut lent = Lent { segments: Vec::new(), page_bytes: 10, total: Arc::clone(&total) };
+        pages.iter().for_each(|&pages| lent.push(pages));
+        lent
+    };
+    let mut a = lend(&[300, 256]);
+    let b = lend(&[400]);
+    assert_eq!(total.load(Ordering::Relaxed), 9560);
+    assert_eq!((a.pop(), a.pages()), (Some(256), 300));
+    a.push(256);
+    a.pop_oldest();
+    assert_eq!((a.pages(), total.load(Ordering::Relaxed)), (256, 6560));
+    a.pop_oldest();
+    a.push(300);
+    drop(b);
+    assert_eq!(total.load(Ordering::Relaxed), 3000);
+    assert_eq!((a.pop(), a.pop()), (Some(300), None));
+    drop(a);
+    assert_eq!(total.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -2719,7 +2860,7 @@ fn gpu_clock_cache_matches_reference_and_handles_grow_shrink() -> Result<()> {
     }
 
     // Phase 2: grow 256 -> 512, verify new frames 256..512 fill first.
-    cold.grow_cache(&stream, 256 * WORDS * size_of::<u16>())?;
+    cold.grow_cache(&stream, 256 * WORDS * size_of::<u16>(), None)?;
     assert_eq!(cold.cache_pages(), 512);
     for r in &mut refs {
         r.grow(512);
@@ -2778,6 +2919,33 @@ fn gpu_clock_cache_matches_reference_and_handles_grow_shrink() -> Result<()> {
     assert_eq!(cold.traffic.cache_hits - hits_before, 16 * NKV as u64);
     assert_eq!(cold.traffic.cache_misses - misses_before, 8 * NKV as u64);
     assert!(cold.gpu_active);
+
+    // Phase 5: lent growth is counted, but only becomes frames when it is taken back.
+    let bytes = 256 * WORDS * size_of::<u16>();
+    let total = Arc::new(AtomicUsize::new(0));
+    let used = cold.workspace()[0];
+    for take_back in [false, true] {
+        let page_bytes = WORDS * size_of::<u16>();
+        cold.lent = Some(Lent { segments: Vec::new(), page_bytes, total: Arc::clone(&total) });
+        cold.grow_cache(&stream, bytes, None)?;
+        assert_eq!((cold.cache_pages(), cold.lent_bytes()), (256, bytes));
+        assert_eq!((cold.workspace()[0], total.load(Ordering::Relaxed)), (used + bytes, bytes));
+        if take_back {
+            cold.reclaim_lent(&stream)?;
+        } else {
+            assert_eq!(cold.shrink_cache(&stream)?, bytes);
+        }
+        assert!(cold.lent.is_none() && total.load(Ordering::Relaxed) == 0);
+    }
+    assert_eq!((cold.cache_pages(), cold.workspace()[0]), (512, used + bytes));
+    for r in &mut seeded_refs {
+        r.grow(512);
+    }
+    for step in 0..8usize {
+        let per_head: [Vec<usize>; NKV] =
+            std::array::from_fn(|g| (0..24).map(|k| 300 + step * 19 + g * 5 + k).collect());
+        verify_visit(&mut cold, &mut seeded_refs, &per_head)?;
+    }
     Ok(())
 }
 

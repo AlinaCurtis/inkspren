@@ -848,6 +848,10 @@ impl Spill {
         self.annex.as_ref().map_or(0, |annex| annex.slots * self.slot_bytes)
     }
 
+    pub(crate) fn takes_annex(&self) -> bool {
+        self.lru_enabled
+    }
+
     /// Adds as many cache slots as fit into `spare` bytes of VRAM. Returns how many.
     pub(crate) fn install_annex(&mut self, stream: &Arc<Stream>, spare: usize) -> Result<usize> {
         assert!(self.annex.is_none());

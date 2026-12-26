@@ -30,6 +30,15 @@ impl Headroom {
         }
     }
 
+    /// Counts `bytes` that are free as used.
+    pub(crate) fn without(self, bytes: usize) -> Self {
+        Self {
+            hip_free: self.hip_free.saturating_sub(bytes),
+            pci_free: self.pci_free.saturating_sub(bytes),
+            ..self
+        }
+    }
+
     pub(crate) fn available(self) -> usize {
         self.hip_free
             .min(self.pci_free)
